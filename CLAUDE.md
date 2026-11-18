@@ -191,8 +191,8 @@ with 0xFF (NaN) instead of zeros, so a step reading another buffer's leftovers s
 output; with it set the output must match a normal run. Either way it becomes a `Step::NATIVE`, run by `run_steps` like a TensorRT `MODEL` step
 (same fp16 NCHW RGB in and out), so graph capture, RIFE, temporal steps and mixed chains are
 unchanged. Nothing is built: configure takes tens of milliseconds for a lowered model, 0.1–0.5 s
-for FDAT / ESRGAN and ~1 s for HAT-L / DAT-2 (reading and parsing the file, the probe, timing the
-kernel variants). The log gets
+for FDAT / ESRGAN and ~1 s for HAT-L / DAT-2 (reading and parsing the file, the probe; the kernel
+variants come from the shapes, nothing is timed). The log gets
 `Native kernels: <model> (<what>)` before the usual `Applied Model` line (`..., whole frame
 [padded to WxH], <n> MB` for the image builders), or `Native kernels not used for <model>: <why>;
 using TensorRT` (e.g. `a whole 2560x1440 frame needs ~N GB, M GB free (keeping K GB)`), and the
@@ -253,8 +253,8 @@ PReLU, SiLU; LeakyReLU = PReLU with a constant slope), SPAN gates with the resid
 conv fed straight from the accumulators, sigmoid−0.5, plain residual), NCHW / pixel-unshuffled
 model input, and depth-to-space output with SRVGG's upsampled-input add. `k_concat1x1` is
 `conv_cat` without the concat buffer. `native/conv.h` is the API; `conv.cu`'s `kConv` table is the
-set of instantiated shapes (32/48/64 channels), each with two tile variants that `pick_variant`
-times on the running GPU. Needs sm_80+ (the kernels trap below it; `device_supported` says so).
+set of instantiated shapes (32/48/64 channels), each with four tile variants; `tile_variant` picks
+one from the op's shape (nothing is timed at load; `pick_variant` times them for benchmarks). Needs sm_80+ (the kernels trap below it; `device_supported` says so).
 
 `aji_native_conv_test` (gpu) checks every table entry and variant at a ragged and an aligned size
 against a CPU reference, with guard bands. `aji_native_bench` (built on request) assembles whole
