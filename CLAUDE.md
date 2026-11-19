@@ -254,7 +254,8 @@ conv fed straight from the accumulators, sigmoid−0.5, plain residual), NCHW / 
 model input, and depth-to-space output with SRVGG's upsampled-input add. `k_concat1x1` is
 `conv_cat` without the concat buffer. `native/conv.h` is the API; `conv.cu`'s `kConv` table is the
 set of instantiated shapes (32/48/64 channels), each with four tile variants; `tile_variant` picks
-one from the op's shape (nothing is timed at load; `pick_variant` times them for benchmarks). Needs sm_80+ (the kernels trap below it; `device_supported` says so).
+one from the op's shape and the GPU generation (Ampere / Ada / Blackwell: a table measured on an RTX
+3090 / 4090 / 5090; nothing is timed at load; `pick_variant` times them for benchmarks). Needs sm_80+ (the kernels trap below it; `device_supported` says so).
 
 `aji_native_conv_test` (gpu) checks every table entry and variant at a ragged and an aligned size
 against a CPU reference, with guard bands. `aji_native_bench` (built on request) assembles whole
