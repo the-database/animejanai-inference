@@ -32,8 +32,8 @@ for c in "${cases[@]}"; do set -- $c
   off=$(h $2 $3 $4 $5 12 off $6 --output $D/o_off.raw)
   on=$(h $2 $3 $4 $5 12 on $6 --output $D/o_on.raw)
   dims=$(echo "$on" | grep -oE 'configured: [0-9]+x[0-9]+ [a-z0-9]+ -> [0-9]+x[0-9]+' | grep -oE '[0-9]+x[0-9]+$')
-  nat=$(echo "$on" | grep -cE 'Native kernels: ')
-  not=$(echo "$on" | grep -oE 'Native kernels not used[^;]*' | head -1)
+  nat=$(echo "$on" | grep -ciE 'native kernels: ')
+  not=$(echo "$on" | grep -oiE 'native kernels not used[^;)]*' | head -1)
   err=$(echo "$on$off" | grep -iE 'error|failed' | head -1)
   r=$( [ -n "$dims" ] && $R/venv/bin/python -I $D/cmp.py $D/o_off.raw $D/o_on.raw ${dims%x*} ${dims#*x} $5 )
   t_off=$(echo "$off" | grep -oE 'device chain time: [0-9.]+' | grep -oE '[0-9.]+'); t_on=$(echo "$on" | grep -oE 'device chain time: [0-9.]+' | grep -oE '[0-9.]+')
@@ -41,6 +41,6 @@ for c in "${cases[@]}"; do set -- $c
 done
 rm -f $D/o_off.raw $D/o_on.raw
 echo "== RIFE chain (upscale then RIFE 2x), timing only"
-for cf in off on; do echo "$cf: $(h ninja1080_nv12 1920 1080 nv12 12 $cf 8 --rife-chain | grep -E 'Native kernels:|rife-chain:|device chain time|rror' | tr '\n' ' ')"; done
+for cf in off on; do echo "$cf: $(h ninja1080_nv12 1920 1080 nv12 12 $cf 8 --rife-chain | grep -iE 'native kernels:|rife-chain:|device chain time|rror' | tr '\n' ' ')"; done
 echo "== async build mode"
 echo "on: $(h ninja1080_nv12 1920 1080 nv12 12 on 2 --async-build | grep -E 'Native|timing: async|configured|chain time|rror' | tr '\n' ' ')"

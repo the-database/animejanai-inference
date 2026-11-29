@@ -101,10 +101,12 @@ class Backend:
         stack.callback(bind(lib, 'aji_destroy', None, C.POINTER(P)), C.byref(self.ctx))
 
     def shape(self, w, h, family, spatial_status=1):
+        """family: text the configure log must hold, or a tuple of alternatives."""
         ow, oh = I(), I()
         rc = self.configure(self.ctx, w, h, 24, C.byref(ow), C.byref(oh))
         log = self.log(self.ctx).decode(errors='replace')
-        if rc != spatial_status or (ow.value, oh.value) != (w, h) or family not in log:
+        families = family if isinstance(family, tuple) else (family,)
+        if rc != spatial_status or (ow.value, oh.value) != (w, h) or not any(f in log for f in families):
             raise RuntimeError(f'configure {w}x{h} returned {rc}: {self.error(self.ctx)!r}\n{log}')
 
     def ok(self, rc):
@@ -181,10 +183,16 @@ def temporal(device, backends):
     return count
 
 
+def rife_native(model_name):
+    """RIFE on the native kernels, as the log says it: the detail line under the RIFE step, or (libaji
+    0.33 and older) a step of its own."""
+    return ('\n   native kernels: ', f'Native kernels: {model_name} (')
+
+
 def rife(device, backends, use_ids, model_name):
     w, h = 1920, 1080
     for api in backends:
-        api.shape(w, h, f'Native kernels: {model_name} (', spatial_status=0)  # RIFE-only spatial passthrough
+        api.shape(w, h, rife_native(model_name), spatial_status=0)  # RIFE-only spatial passthrough
     with ExitStack() as surfaces:
         a, b = [device.frame(w, h, 1, surfaces) for _ in range(2)]
         outs = [device.frame(w, h, 1, surfaces) for _ in backends]
@@ -231,7 +239,7 @@ def rife(device, backends, use_ids, model_name):
     # This larger P010 pair exposed it. Force interpolation of the independent textures.
     w, h = 3840, 2160
     for api in backends:
-        api.shape(w, h, f'Native kernels: {model_name} (', spatial_status=0)
+        api.shape(w, h, rife_native(model_name), spatial_status=0)
     with ExitStack() as surfaces:
         a, b, ref, result = [device.frame(w, h, 2, surfaces) for _ in range(4)]
         for seed, frame in enumerate((a, b)):

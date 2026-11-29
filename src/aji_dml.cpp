@@ -151,7 +151,8 @@ struct DmlModel {
 #ifdef AJI_VULKAN
     std::shared_ptr<ajivk::ImgNet> vk;    // the native kernels run this model (no session)
     std::shared_ptr<ajivk::TemporalNet> vkt;  // a temporal model on them (TemporalFix)
-    std::string vk_onnx, vk_name;         // to reopen it on DirectML
+    std::string vk_onnx;                  // to reopen it on DirectML
+    size_t log_step = 0;                  // its step in c->log_steps
 #endif
 };
 
@@ -179,7 +180,8 @@ struct aji_ctx {
     bool active = false;
     int in_w = 0, in_h = 0, out_w = 0, out_h = 0;
     std::string current_log;
-    std::vector<std::string> log_info, log_steps;
+    std::vector<std::string> log_info;
+    std::vector<AjiLogStep> log_steps;
     std::string gpu_name;   // the adapter's name, for the "GPU:" line of the log
 
     // D3D11 side (caller's device)
@@ -475,9 +477,7 @@ void finalize_log(aji_ctx *c)
     for (auto &l : c->log_info)
         out += l + "\n";
     out += "\n";
-    for (size_t i = 0; i < c->log_steps.size(); i++)
-        out += std::to_string(i + 1) + ". " + c->log_steps[i] + "\n";
-    c->current_log = out;
+    c->current_log = out + aji_format_steps(c->log_steps);
 }
 
 ComPtr<ID3D12Resource> make_buffer(ID3D12Device *dev, uint64_t bytes,
@@ -1472,9 +1472,9 @@ bool model_open(aji_ctx *c, DmlModel *m, const std::string &onnx_path,
 #ifdef AJI_VULKAN
 // The model on the Vulkan native kernels at w x h (unless native=off): a conv
 // net the lowering takes on the executor, else an image model (ESRGAN) on the
-// whole frame when it fits in memory; logs either way. False: open it on
-// DirectML.
-bool vk_model_open(aji_ctx *c, DmlModel *m, const std::string &onnx, const std::string &name, int w, int h)
+// whole frame when it fits in memory. *detail gets the line for under the
+// model's step either way. False: open it on DirectML.
+bool vk_model_open(aji_ctx *c, DmlModel *m, const std::string &onnx, int w, int h, std::string *detail)
 {
     if (!c->conf.native)
         return false;
@@ -1505,14 +1505,13 @@ bool vk_model_open(aji_ctx *c, DmlModel *m, const std::string &onnx, const std::
                 m->out_h = ex->out_h();
                 m->vk = std::move(ex);
                 m->vk_onnx = onnx;
-                m->vk_name = name;
                 c->vk->save_caches();
-                c->log_steps.push_back("Native kernels: " + name + " (" + m->vk->describe() + ")");
+                *detail = aji_native_detail(m->vk->describe());
                 return true;
             }
         }
     }
-    c->log_steps.push_back("Native kernels not used for " + name + ": " + why + "; using DirectML");
+    *detail = aji_fallback_detail("DirectML", why);
     return false;
 }
 
@@ -1562,8 +1561,8 @@ bool vk_run_model(aji_ctx *c, const DmlModel &m, int in_buf)
 }
 
 // RIFE on Vulkan at the padded size (unless native=off or the device can't
-// run it); logs either way. False: open it on DirectML.
-bool vk_rife_open(aji_ctx *c, const std::string &onnx, const std::string &name, int w, int h)
+// run it); *detail as vk_model_open's. False: open it on DirectML.
+bool vk_rife_open(aji_ctx *c, const std::string &onnx, int w, int h, std::string *detail)
 {
     if (!c->conf.native)
         return false;
@@ -1579,18 +1578,18 @@ bool vk_rife_open(aji_ctx *c, const std::string &onnx, const std::string &name, 
             c->rife.vk = ajivk::Rife::create(*c->vk, g, w, h, &why);
             if (c->rife.vk) {
                 c->vk->save_caches();
-                c->log_steps.push_back("Native kernels: " + name + " (" + c->rife.vk->describe() + ")");
+                *detail = aji_native_detail(c->rife.vk->describe());
                 return true;
             }
         }
     }
-    c->log_steps.push_back("Native kernels not used for " + name + ": " + why + "; using DirectML");
+    *detail = aji_fallback_detail("DirectML", why);
     return false;
 }
 
 // A temporal model (TemporalFix, TFDAT) on the Vulkan native kernels at w x h (the
-// padded size), t frames; logs either way. False: open it on DirectML.
-bool vk_temporal_open(aji_ctx *c, DmlModel *m, const std::string &onnx, const std::string &name, int w, int h, int t)
+// padded size), t frames; *detail as vk_model_open's. False: open it on DirectML.
+bool vk_temporal_open(aji_ctx *c, DmlModel *m, const std::string &onnx, int w, int h, int t, std::string *detail)
 {
     if (!c->conf.native)
         return false;
@@ -1616,12 +1615,12 @@ bool vk_temporal_open(aji_ctx *c, DmlModel *m, const std::string &onnx, const st
                 m->out_h = h * n->scale();
                 m->vkt = std::move(n);
                 c->vk->save_caches();
-                c->log_steps.push_back("Native kernels: " + name + " (" + m->vkt->describe() + ")");
+                *detail = aji_native_detail(m->vkt->describe());
                 return true;
             }
         }
     }
-    c->log_steps.push_back("Native kernels not used for " + name + ": " + why + "; using DirectML");
+    *detail = aji_fallback_detail("DirectML", why);
     return false;
 }
 
@@ -1727,8 +1726,9 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
         return false;
     }
     const std::string onnx = c->rife_model_dir + "\\" + model + ".onnx";
+    std::string detail;  // under the RIFE step: native kernels, or why not
 #ifdef AJI_VULKAN
-    const bool on_vk = vk_rife_open(c, onnx, model, R.pw, R.ph);
+    const bool on_vk = vk_rife_open(c, onnx, R.pw, R.ph, &detail);
 #else
     const bool on_vk = false;
 #endif
@@ -1838,9 +1838,9 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     // pushed at index 0); the default (rife-after) appends it last.
     if (before_upscale)
         c->log_steps.insert(c->log_steps.begin() + (c->has_pre_resize ? 1 : 0),
-                            buf);
+                            AjiLogStep(buf, detail));
     else
-        c->log_steps.push_back(buf);
+        c->log_steps.push_back(AjiLogStep(buf, detail));
     R.enabled = true;
     return true;
 }
@@ -2382,9 +2382,10 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         const int bh = t > 1 ? (ch + 31) / 32 * 32 : ch;
         DmlModel dm;
         const std::string onnx = c->model_dir + "\\" + m.name + ".onnx";
+        std::string detail;  // under the model's step: native kernels, or why not
 #ifdef AJI_VULKAN
-        const bool on_vk = t == 1 ? vk_model_open(c, &dm, onnx, m.name, cw, ch)
-                                  : vk_temporal_open(c, &dm, onnx, m.name, bw, bh, t);
+        const bool on_vk = t == 1 ? vk_model_open(c, &dm, onnx, cw, ch, &detail)
+                                  : vk_temporal_open(c, &dm, onnx, bw, bh, t, &detail);
 #else
         const bool on_vk = false;
 #endif
@@ -2438,12 +2439,15 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                      "Applied Model: %s;    New Video Resolution: %dx%d",
                      m.name.c_str(), cw, ch);
         }
+#ifdef AJI_VULKAN
+        dm.log_step = c->log_steps.size();
+#endif
         c->models.push_back(std::move(dm));
         st.out_w = cw;
         st.out_h = ch;
         c->steps.push_back(std::move(st));
         any_model = true;
-        c->log_steps.push_back(buf);
+        c->log_steps.push_back(AjiLogStep(buf, detail));
     }
 
 #ifdef AJI_VULKAN
@@ -2457,13 +2461,14 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         for (DmlModel &m : c->models) {
             if (!any32 || !m.vk)
                 continue;
-            const std::string onnx = m.vk_onnx, name = m.vk_name;
+            const std::string onnx = m.vk_onnx;
             const int mw = m.in_w, mh = m.in_h;
+            const size_t step = m.log_step;
             model_release(&m);
             m = DmlModel{};
-            c->log_steps.push_back("Native kernels not used for " + name +
-                                   ": another model in the chain runs in fp32 on "
-                                   "DirectML; using DirectML");
+            m.log_step = step;
+            c->log_steps[step].detail = aji_fallback_detail(
+                "DirectML", "another model in the chain runs in fp32 on DirectML");
             if (!model_open(c, &m, onnx, mw, mh, 3)) {
                 finalize_log(c);
                 return AJI_ERR_ENGINE;
