@@ -343,6 +343,27 @@ void apply_sharp_presets(AjiConf *conf, const Section &global)
 
 } // namespace
 
+std::string aji_native_detail(const std::string &what)
+{
+    return "native kernels: " + what;
+}
+
+std::string aji_fallback_detail(const std::string &backend, const std::string &why)
+{
+    return backend + " (native kernels not used: " + why + ")";
+}
+
+std::string aji_format_steps(const std::vector<AjiLogStep> &steps)
+{
+    std::string out;
+    for (size_t i = 0; i < steps.size(); i++) {
+        out += std::to_string(i + 1) + ". " + steps[i].text + "\n";
+        if (!steps[i].detail.empty())
+            out += "   " + steps[i].detail + "\n";
+    }
+    return out;
+}
+
 std::string aji_rife_model_name(int code, bool ensemble)
 {
     if (code == 4262)

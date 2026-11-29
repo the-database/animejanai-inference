@@ -136,7 +136,8 @@ struct aji_ctx {
     bool active = false;
     int in_w = 0, in_h = 0, out_w = 0, out_h = 0;
     std::string current_log;
-    std::vector<std::string> log_info, log_steps;
+    std::vector<std::string> log_info;
+    std::vector<AjiLogStep> log_steps;
 
     // direct mode
     ModelEngine direct;
@@ -788,7 +789,7 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
         " --inputIOFormats=fp16:chw --outputIOFormats=fp16:chw"
         " --tacticSources=-CUDNN,-CUBLAS,-CUBLAS_LT --skipInference";
     // Native kernels first (native=on, the default): no engine to build.
-    std::string native_line;
+    std::string detail;  // under the RIFE step: native kernels, or why not
     if (c->conf.native) {
         std::string why;
         const std::string path =
@@ -811,15 +812,17 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
                 why = "cannot create a CUDA stream";
             }
         }
-        native_line = R.native ? "Native kernels: " + model + " (" + R.native->describe() + ")"
-                               : "Native kernels not used for " + model + ": " + why +
-                                     "; using " AJI_TRT_PRODUCT;
+        detail = R.native ? aji_native_detail(R.native->describe())
+                          : aji_fallback_detail(AJI_TRT_PRODUCT, why);
     }
     if (!R.native) {
         const std::string epath =
             engine_path_for(c->rife_model_dir, model, settings, c->cuda_dev);
+        const size_t logged = c->log_steps.size();
         int er = ensure_engine(c, model, settings, epath, &R.engine, R.pw, R.ph,
                                11, &c->rife_model_dir);
+        if (er <= 0 && c->log_steps.size() > logged)
+            c->log_steps.back().detail = detail;  // under its "Building ..." step
         if (er < 0)
             return false;
         if (er == 0)
@@ -858,14 +861,11 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     // RIFE-first runs after any hoisted pre-RIFE resize but before the upscale
     // models, so its step goes right after the pre-resize line (if one was
     // pushed at index 0); the default (rife-after) appends it last.
-    if (before_upscale) {
-        auto at = c->log_steps.begin() + (c->has_pre_resize ? 1 : 0);
-        at = c->log_steps.insert(at, buf);
-        if (!native_line.empty()) c->log_steps.insert(at, native_line);
-    } else {
-        if (!native_line.empty()) c->log_steps.push_back(native_line);
-        c->log_steps.push_back(buf);
-    }
+    if (before_upscale)
+        c->log_steps.insert(c->log_steps.begin() + (c->has_pre_resize ? 1 : 0),
+                            AjiLogStep(buf, detail));
+    else
+        c->log_steps.push_back(AjiLogStep(buf, detail));
     R.enabled = true;
     return true;
 }
@@ -990,9 +990,7 @@ void finalize_log(aji_ctx *c)
     for (auto &l : c->log_info)
         out += l + "\n";
     out += "\n";
-    for (size_t i = 0; i < c->log_steps.size(); i++)
-        out += std::to_string(i + 1) + ". " + c->log_steps[i] + "\n";
-    c->current_log = out;
+    c->current_log = out + aji_format_steps(c->log_steps);
 }
 
 // Input frame count of <model_dir>/<name>.onnx (1 = single-frame model),
@@ -1483,12 +1481,13 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         // scale), and the output is cropped back.
         const int t = model_frames[mi].frames;
 
-        // The native kernels when they can run this model (unless native=off), else TensorRT below
+        // The native kernels when they can run this model (unless native=off), else TensorRT below.
+        // detail goes under the model's step: which of the two runs it, and why not native.
+        std::string detail;
         if (c->conf.native && t <= 1) {
             std::string why, what;
             auto ex = try_native(c, m.name, cw, ch, &why, &what);
             if (ex) {
-                c->log_steps.push_back("Native kernels: " + m.name + " (" + what + ")");
                 cw = ex->out_w(); ch = ex->out_h();
                 c->natives.push_back(std::move(ex));
                 c->steps.push_back({Step::NATIVE, cw, ch, (int)c->natives.size() - 1});
@@ -1496,12 +1495,11 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                          "Applied Model: %s;    New Video Resolution: %dx%d",
                          m.name.c_str(), cw, ch);
                 any_model = true;
-                c->log_steps.push_back(buf);
+                c->log_steps.push_back(AjiLogStep(buf, aji_native_detail(what)));
                 max_bytes = std::max(max_bytes, (size_t)3 * cw * ch * 2);
                 continue;
             }
-            c->log_steps.push_back("Native kernels not used for " + m.name + ": " + why +
-                                   "; using " AJI_TRT_PRODUCT);
+            detail = aji_fallback_detail(AJI_TRT_PRODUCT, why);
         }
 
         const bool rank5 = t > 1 && model_frames[mi].rank5;
@@ -1512,8 +1510,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         if (c->conf.native && t > 1) {
             std::string why;
             tnative = try_native_temporal(c, m.name, bw, bh, t, &why);
-            c->log_steps.push_back(tnative ? "Native kernels: " + m.name + " (" + tnative->describe() + ")"
-                                           : "Native kernels not used for " + m.name + ": " + why + "; using " AJI_TRT_PRODUCT);
+            detail = tnative ? aji_native_detail(tnative->describe()) : aji_fallback_detail(AJI_TRT_PRODUCT, why);
         }
         if (tnative) {
             const int sc = tnative->scale();
@@ -1542,7 +1539,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                          "New Video Resolution: %dx%d",
                          m.name.c_str(), t, cw, ch);
             any_model = true;
-            c->log_steps.push_back(buf);
+            c->log_steps.push_back(AjiLogStep(buf, detail));
             continue;
         }
         char dims[64];
@@ -1560,8 +1557,11 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         const std::string epath =
             engine_path_for(c->model_dir, m.name, settings, c->cuda_dev);
         ModelEngine me;
+        const size_t logged = c->log_steps.size();
         int er = ensure_engine(c, m.name, settings, epath, &me, bw, bh, 3 * t,
                                nullptr, rank5 ? t : 0);
+        if (er <= 0 && c->log_steps.size() > logged)
+            c->log_steps.back().detail = detail;  // under its "Building ..." step
         if (er < 0) {
             finalize_log(c);
             return AJI_ERR_ENGINE;
@@ -1619,7 +1619,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                      m.name.c_str(), cw, ch);
         }
         any_model = true;
-        c->log_steps.push_back(buf);
+        c->log_steps.push_back(AjiLogStep(buf, detail));
         max_bytes = std::max(max_bytes, (size_t)3 * cw * ch * 2);
     }
 

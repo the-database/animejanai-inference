@@ -470,7 +470,8 @@ def dispatch(lib, conf, slot):
     log = reply.get('dispatch') if isinstance(reply, dict) else None
     if not isinstance(log, str):
         raise Failed(f'{lib.parent.name} could not be probed, its worker printed no model log:\n' + (done.stdout.strip()[-300:] or 'no output'))
-    if 'Native kernels: ' not in log or 'Native kernels not used' in log:
+    said = log.lower()  # "native kernels: ..." under each step; a step of its own up to libaji 0.33
+    if 'native kernels: ' not in said or 'native kernels not used' in said:
         raise Failed(f'{lib.parent.name} did not run this slot on the native kernels:\n' + (log.strip() or 'empty model log'))
     return log
 

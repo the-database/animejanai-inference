@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "native/ops.h"
@@ -59,6 +60,25 @@ struct AjiConf {
                                                // (aji_held_*); [global] reuse_held_frames=no
     std::map<int, AjiSlotConf> slots;
 };
+
+// One step of a chain's log (aji_current_log): a numbered line, and an optional detail printed
+// under it, indented and unnumbered, saying how the step runs ("native kernels: <what>", or the
+// backend a model uses instead and why). Only steps are numbered, so one model is one number.
+struct AjiLogStep {
+    std::string text, detail;
+    AjiLogStep(std::string t, std::string d = {}) : text(std::move(t)), detail(std::move(d)) {}
+    AjiLogStep(const char *t) : text(t) {}
+};
+
+// A step's detail when the native kernels run it: "native kernels: <what>".
+std::string aji_native_detail(const std::string &what);
+// ... and when they don't: "<backend> (native kernels not used: <why>)".
+std::string aji_fallback_detail(const std::string &backend, const std::string &why);
+// The steps as the log shows them, one line each, the detail under its step:
+//   1. Applied Model: <model>;    New Video Resolution: WxH
+//      native kernels: <what>
+//   2. Applied RIFE v422 Interpolation 2.000x;    New Video FPS: 47.952
+std::string aji_format_steps(const std::vector<AjiLogStep> &steps);
 
 // ONNX basename for a RIFE selector. An empty result means the combination is unsupported.
 std::string aji_rife_model_name(int code, bool ensemble);

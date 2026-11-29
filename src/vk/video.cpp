@@ -120,8 +120,7 @@ void VkVideo::finalize_log()
     std::string out;
     for (auto &l : log_info_) out += l + "\n";
     out += "\n";
-    for (size_t i = 0; i < log_steps_.size(); i++) out += std::to_string(i + 1) + ". " + log_steps_[i] + "\n";
-    log_ = out;
+    log_ = out + aji_format_steps(log_steps_);
 }
 
 std::unique_ptr<VkVideo> VkVideo::create(const aji_create_params *p, const aji_vk_device *d, std::string *why)
@@ -225,9 +224,9 @@ bool VkVideo::rife_setup(const AjiChainConf &chain, int w, int h, double fps)
                       R.pw, R.ph, chain.rife_model, factor, w, h, fps * factor);
     else
         std::snprintf(buf, sizeof buf, "Applied RIFE v%d Interpolation %.3fx;    New Video FPS: %.3f", chain.rife_model, factor, fps * factor);
-    const std::string kernels = "Native kernels: " + model + " (" + R.net->describe() + ")";
-    if (R.before) log_steps_.insert(log_steps_.begin() + (pre_.on ? 1 : 0), {buf, kernels});
-    else log_steps_.insert(log_steps_.end(), {buf, kernels});
+    const AjiLogStep step(buf, aji_native_detail(R.net->describe()));
+    if (R.before) log_steps_.insert(log_steps_.begin() + (pre_.on ? 1 : 0), step);
+    else log_steps_.push_back(step);
     R.on = true;
     return true;
 }
@@ -608,7 +607,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
             }
             if (!tn)
                 return passthrough("Native kernels not used for " + m.name + ": " + why + "; Vulkan frames have no DirectML to fall back to: passthrough");
-            log_steps_.push_back("Native kernels: " + m.name + " (" + tn->describe() + ")");
+            const std::string detail = aji_native_detail(tn->describe());
             Stage T;
             T.t = t;
             T.r = (t - 1) / 2;
@@ -637,7 +636,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
                               m.name.c_str(), t, T.threshold, cw, ch);
             else
                 std::snprintf(buf, sizeof buf, "Applied Temporal Model: %s (%d frames);    New Video Resolution: %dx%d", m.name.c_str(), t, cw, ch);
-            log_steps_.push_back(buf);
+            log_steps_.push_back(AjiLogStep(buf, detail));
             stages_.push_back(std::move(T));
             steps_.push_back(std::move(s));
             continue;
@@ -655,7 +654,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
         }
         if (!net)
             return passthrough("Native kernels not used for " + m.name + ": " + why + "; Vulkan frames have no DirectML to fall back to: passthrough");
-        log_steps_.push_back("Native kernels: " + m.name + " (" + net->describe() + ")");
+        const std::string detail = aji_native_detail(net->describe());
         Step s;
         s.in_w = cw;
         s.in_h = ch;
@@ -666,7 +665,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
         ch = s.out_h;
         char buf[256];
         std::snprintf(buf, sizeof buf, "Applied Model: %s;    New Video Resolution: %dx%d", m.name.c_str(), cw, ch);
-        log_steps_.push_back(buf);
+        log_steps_.push_back(AjiLogStep(buf, detail));
         steps_.push_back(std::move(s));
     }
     if (steps_.empty()) {

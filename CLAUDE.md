@@ -192,11 +192,22 @@ output; with it set the output must match a normal run. Either way it becomes a 
 (same fp16 NCHW RGB in and out), so graph capture, RIFE, temporal steps and mixed chains are
 unchanged. Nothing is built: configure takes tens of milliseconds for a lowered model, 0.1–0.5 s
 for FDAT / ESRGAN and ~1 s for HAT-L / DAT-2 (reading and parsing the file, the probe; the kernel
-variants come from the shapes, nothing is timed). The log gets
-`Native kernels: <model> (<what>)` before the usual `Applied Model` line (`..., whole frame
-[padded to WxH], <n> MB` for the image builders), or `Native kernels not used for <model>: <why>;
-using TensorRT` (e.g. `a whole 2560x1440 frame needs ~N GB, M GB free (keeping K GB)`), and the
-model goes through `ensure_engine` as before. The lowering, and an image-builder refusal that is
+variants come from the shapes, nothing is timed). The log puts the outcome on an indented,
+unnumbered line under the model's step (`AjiLogStep::detail`, `aji_format_steps`; only steps are
+numbered, so one model is one number):
+
+```
+1. Applied Model: <model>;    New Video Resolution: 3840x2160
+   native kernels: <what>
+```
+
+(`..., whole frame [padded to WxH], <n> MB` for the image builders), or `   TensorRT (native
+kernels not used: <why>)` (e.g. `a whole 2560x1440 frame needs ~N GB, M GB free (keeping K GB)`),
+and the model goes through `ensure_engine` as before; while its engine builds, that line sits under
+the `Building ...` step. RIFE and temporal steps get the same line. Up to 0.33.0 the outcome was a
+numbered step of its own before the model's (`N. Native kernels: <model> (<what>)`, `N. Native
+kernels not used for <model>: <why>; using TensorRT`); consumers (VideoJaNai, the mpv-AnimeJaNai
+benchmark and add-ons) read both. The lowering, and an image-builder refusal that is
 not about the frame size or memory, are cached per ONNX path for the context's life. Temporal
 models: `try_native_temporal` (`native/vidnet`).
 
@@ -313,8 +324,8 @@ Linux and Android). Plan, phases and measurements: animejan.ai-site
   the ticket API. Each model step that lowers runs on the Vulkan executor, and an ESRGAN step on
   the whole frame (`ImgNet::frame`, the memory rule of CUDA's `FrameNet::image`: refused unless
   weights plus buffers fit in free memory less 1 GiB + 10% of the device); the others run on
-  DirectML, so the fallback is per model. The log line is `Native kernels: <model> (...; Vulkan
-  cm16)`, or `Native kernels not used for <model>: <why>; using DirectML`.
+  DirectML, so the fallback is per model. The line under the model's step is `native kernels: ...; Vulkan
+  cm16`, or `DirectML (native kernels not used: <why>)`.
   - The chain buffers are shared D3D12 buffers imported into Vulkan (`import_d3d12_buffer`).
   - Hand-offs use a shared D3D12 fence imported as a timeline semaphore: D3D12 signals, Vulkan
     waits, runs the model and signals, and D3D12 waits.
@@ -394,8 +405,8 @@ Linux and Android). Plan, phases and measurements: animejan.ai-site
   with their warps, the ensemble merge, the output blend) in `rife.comp`, ports of
   `native/rife_kernels.cu` with the same fp16 roundings, the gather specialized like CUDA's
   template (`rife_gather_f<F>_m<NM>_k<KV>_t<NT>_b<B0>_r<REV>`). The timestep comes from the input's
-  plane 6. In `aji_vk`, `setup_rife` opens it unless `native=off` (log: `Native kernels:
-  rife_v4.14 (...; Vulkan cm16)`; else DirectML, with the reason); the 11-channel input and the
+  plane 6. In `aji_vk`, `setup_rife` opens it unless `native=off` (under the RIFE step:
+  `native kernels: ...; Vulkan cm16`; else DirectML, with the reason); the 11-channel input and the
   output tensors are shared D3D12 buffers, and the step goes through the same fence hand-off
   (`vk_submit`). 1080p on an RTX 5090: 4.1 ms of GPU time (CUDA native 2.6-2.9); 7.2 ms per
   interpolated frame through `aji_infer_rife` (DirectML 10.6). Output vs CUDA native: 74.6 dB,

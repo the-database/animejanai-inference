@@ -163,7 +163,8 @@ private:
     // tickets
     VkSemaphore tl_ = VK_NULL_HANDLE;
     uint64_t ticket_ = 0;
-    std::vector<std::string> log_info_, log_steps_;
+    std::vector<std::string> log_info_;
+    std::vector<AjiLogStep> log_steps_;
     std::string log_, error_;
 };
 

@@ -23,7 +23,7 @@ vid() {  # vid NAME CLIP W H FRAMES CONF SLOT MODELDIR [harness args]
   if [ "$1" = "--rife" ]; then dims=${w}x$h; fi
   t_off=$(echo "$off" | grep -oE 'device chain time: [0-9.]+|rife time: [0-9.]+' | head -1 | grep -oE '[0-9.]+' | head -1)
   t_on=$(echo "$on" | grep -oE 'device chain time: [0-9.]+|rife time: [0-9.]+' | head -1 | grep -oE '[0-9.]+' | head -1)
-  nat=$(echo "$on" | grep -cE 'Native kernels: ')
+  nat=$(echo "$on" | grep -ciE 'native kernels: ')
   err=$(echo "$on$off" | grep -iE 'error|failed|not used' | head -1)
   r=$( [ -n "$dims" ] && $PY -I $C/cmp.py $O/o_off.raw $O/o_on.raw ${dims%x*} ${dims#*x} nv12 )
   echo "$name | ${w}x$h -> $dims | native steps $nat | TensorRT $t_off ms | native $t_on ms | $(python3 -c "print('%.2fx' % ($t_off / $t_on))" 2>/dev/null) | $r ${err:+| NOTE: $err}"
