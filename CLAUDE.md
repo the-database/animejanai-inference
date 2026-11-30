@@ -309,13 +309,48 @@ Linux and Android). Plan, phases and measurements: animejan.ai-site
   - **plain:** sg16's blocking with no subgroup operations and no subgroup size: a thread owns two
     output channels and reads its inputs from shared memory. For what has neither of the others
     (Adreno's 64/128-lane waves); within 1 level of sg16, about 2x slower than it on a UHD 770.
+    Tuned on an Adreno 750 (Snapdragon 8 Gen 3), where three things decide its speed:
+    - **No `fma()` in fp16 hot loops.** Adreno has no fused fp16 multiply-add, so its compiler
+      emulates `fma()` in fp32 (the pipeline statistics show almost no 16-bit ALU instructions);
+      the plain conv, concat and gconv write `a * b + c`, which contracts to the native fp16
+      multiply-add: 1.5x on its own, within the same level of the reference.
+    - **Registers decide occupancy.** A thread's fp32 per-tap sums dominate its footprint; the
+      compiler's "shader processor utilization" goes 25% (38+ registers), 37% (~30), 50% (~22).
+      Plain has four conv tile variants: 8 and 4 rows, and 4 and 2 rows in half-row segments
+      (`SEG=2`, `_t4r1s2` / `_t2r1s2`: a thread group per 8 pixels of a row, half the sums).
+      The half-row tiles win on the Adreno 750 (2.76 vs 3.94 ms a 48-channel conv at 320x180).
+      The gated conv's (SPAN's tanh gate) attention conv keeps `o` as fp16 pairs and runs 4
+      pixels at a time, so it stops spilling.
+    - **Workgroups stay at 256 invocations or fewer.** Larger ones leave too few registers per
+      thread: the gated conv at 8 rows of half rows (384 invocations) spilled and hung the GPU,
+      so there is no such variant.
+    Measured there and not kept: vector fp16 math (`f16vec2`/`f16vec4` add no throughput, 5.5
+    TFLOPS either way; `aji_vk_model_test alu`), fp16 sums over all taps (no faster, 2.4 levels),
+    fp16-typed shared memory (twice the load instructions, slower), and a subgroup-per-channel-
+    group kernel with lanes over pixels (its uniform weight loads go through the texture path).
+    **Adreno ends a submit that runs longer than 2-3 seconds** (on the 750: 2.1 s ran, 3.0 s
+    didn't), silently: the fence still signals, but the commands after the cut never ran, so their
+    timestamps are never written and a `VK_QUERY_RESULT_WAIT_BIT` read of them polls forever (the
+    process hung in the driver's nanosleep). Timestamps are therefore read with
+    `Device::timestamps`, without the wait bit: once `submit_wait` returns they are all written, or
+    the submit was cut short and it fails with that reason. A cut frame's output is just wrong, with
+    no error. One frame per submit stays under the limit (SPANF3 Balanced at 1920x1080 input is
+    ~1.5 s there), but `aji_vk_model_test`'s timed batch is a warm-up frame plus `--iters` frames in
+    one submit: use `--iters 1` at large sizes. `submit_wait` gives up after 30 s (or on a lost
+    device): the Device then counts as hung, later submits fail at once, and it and its executors
+    leak instead of blocking in `vkDeviceWaitIdle`. A screen that turns off stalls the GPU too (a
+    stall, not a cut); keep it on (`input keyevent KEYCODE_WAKEUP` in a loop) while benchmarking by
+    adb.
+    SPANF3 on the Adreno 750, ms a frame before / after (input size; 62-63 dB from the fp32
+    reference either way): Performance 640x360 126.8 / 56.5, 960x540 285.6 / 127.1, 1280x720
+    504.2 / 224.6; Balanced 640x360 305.1 / 167.7, 960x540 and 1280x720 hung / 378.4 and 667.3.
 
   `shaders.txt` lists the modules built: the CUDA native kernel table (`native/conv.cu` kConv,
   kConcat: 32/48/64 channels, every activation and gate, the heads and tails, concats of 2..4) in
   each family; a step whose module isn't there refuses the model. Where 64-pixel concat blocks
   pass the 32 KB of shared memory of Intel and phones (64 channels x 4 sources), sg16 and plain
   take 32-pixel ones (`_b2`). `aji_vk_conv_test` (`ctest -L gpu`) checks every entry against the
-  CPU reference on the device's family, both tile variants.
+  CPU reference on the device's family, every tile variant.
 - **`vk/executor`:** the `Plan` on the device, from the shared `native/layout`. Each kernel's tile
   variant is timed once per size (identical steps share the timing) and stored. `bind_io` points
   the model input and output at caller-owned buffers.
@@ -490,7 +525,13 @@ Linux and Android). Plan, phases and measurements: animejan.ai-site
   report, and `--seconds S` keeps the model running and prints its time per second (thermal
   throttling). It builds for android-arm64 (NDK, `-DANDROID_ABI=arm64-v8a`, `AJI_CUDA=OFF`
   `AJI_VULKAN=ON`) and runs from an `adb shell`. `aji_harness_dml --adapter N` runs a chain on
-  another GPU, e.g. the iGPU.
+  another GPU, e.g. the iGPU. `alu` measures multiply-add throughput (fp32, fp16 scalars and
+  vectors, each subgroup size the device can require: `alu_bench.comp`), the ceiling to tune
+  against. With `AJI_VK_RETUNE=1` it prints each step's timed variant and time (the first create).
+  `AJI_VK_PIPESTATS=1` (any program) prints each new pipeline's compiler statistics
+  (`VK_KHR_pipeline_executable_properties`: instructions by kind, registers, scratch, i.e.
+  spills, and the expected utilization); `AJI_VK_PIPESTATS=<dir>` also writes its internal
+  representations there, where the driver has any (Adreno's has none).
 
 ## Build system
 

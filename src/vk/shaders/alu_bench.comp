@@ -1,0 +1,33 @@
+#version 450
+// ALU throughput (aji_vk_model_test alu): 8 independent multiply-add chains per invocation, of
+// T = 0 float, 1 float16_t, 2 f16vec2, 3 f16vec4. pc.n outer iterations of 16 unrolled steps each.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;
+layout(push_constant) uniform PC { int n; int a; int b; int c; } pc;
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+#if T == 0
+#define V float
+#define SUM(q) (q)
+#elif T == 1
+#define V float16_t
+#define SUM(q) float(q)
+#elif T == 2
+#define V f16vec2
+#define SUM(q) (float(q.x) + float(q.y))
+#else
+#define V f16vec4
+#define SUM(q) (float(q.x) + float(q.y) + float(q.z) + float(q.w))
+#endif
+void main()
+{
+    const V a = V(float(pc.a) * 1e-4), m = V(float(gl_LocalInvocationIndex) * 1e-4 + float(pc.b) * 1e-3);
+    V acc[8];
+    [[unroll]] for (int i = 0; i < 8; i++) acc[i] = V(float(i) * 0.01 + float(pc.c));
+    [[dont_unroll]] for (int it = 0; it < pc.n; it++)
+        [[unroll]] for (int j = 0; j < 16; j++)
+            [[unroll]] for (int i = 0; i < 8; i++) acc[i] = acc[i] * a + m;
+    float s = 0.0;
+    [[unroll]] for (int i = 0; i < 8; i++) s += SUM(acc[i]);
+    o[gl_GlobalInvocationID.x] = s;
+}

@@ -37,7 +37,10 @@ struct Dispatch {
     int tile_px = 0;          // concat: pixels per workgroup
 };
 
-constexpr int kConvVariants = 2;
+// The fused 3x3 conv's tile variants: two on every family, and on plain two more (the same tile
+// rows in half-row segments: half the accumulators per thread, for Adreno's register file). A
+// family without a variant fails its dispatch, so a step has the first nvar of them.
+constexpr int kConvVariants = 4;
 
 // The dispatch for variant v (0 .. kConvVariants-1) of a conv / concat on family f, or false
 // (and *why) when no embedded module implements it or the device can't run it.

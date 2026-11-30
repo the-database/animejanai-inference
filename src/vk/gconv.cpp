@@ -23,14 +23,14 @@ struct Tile {
     const char *name;
     int a, b;  // cm16: subgroups, rows per subgroup; sg16 / plain: rows, rows per group
 };
-const Tile kCm1[kConvVariants] = {{"w8r2", 8, 2}, {"w4r4", 4, 4}}, kCm2[kConvVariants] = {{"w4r2", 4, 2}, {"w2r4", 2, 4}};
-const Tile kSg[kConvVariants] = {{"t8r1", 8, 1}, {"t4r1", 4, 1}};
+const Tile kCm1[kGconvVariants] = {{"w8r2", 8, 2}, {"w4r4", 4, 4}}, kCm2[kGconvVariants] = {{"w4r2", 4, 2}, {"w2r4", 2, 4}};
+const Tile kSg[kGconvVariants] = {{"t8r1", 8, 1}, {"t4r1", 4, 1}};
 
 }  // namespace
 
 bool gconv_dispatch(const Device &dev, const GConvShape &s, int cinp, int v, Dispatch *d, int *kch, std::string *why)
 {
-    if (v < 0 || v >= kConvVariants) return fail(why, "no such variant");
+    if (v < 0 || v >= kGconvVariants) return fail(why, "no such variant");
     if (cinp < 16 || cinp % 16) return fail(why, "input channels not a multiple of 16");
     *d = Dispatch{};
     const std::string ops = "_o" + std::to_string(s.coutp) + "_n" + std::to_string(s.in) + "a" + std::to_string(s.act) + "r" +
@@ -134,7 +134,7 @@ std::vector<uint16_t> gconv_bias_slices(const float *b, int cout, int coutp, int
 bool gconv_prepare(const Device &dev, GConvOp *o, std::string *why)
 {
     o->nvar = 0;
-    for (int v = 0; v < kConvVariants; v++) {
+    for (int v = 0; v < kGconvVariants; v++) {
         std::string w;
         int kch = 16;
         if (!gconv_dispatch(dev, o->s, o->p.cinp, v, &o->disp[v], &kch, &w)) {
@@ -198,7 +198,7 @@ bool gconv_choose(Device &dev, const std::vector<GConvOp *> &ops, std::string *w
                     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
                     if (!(ok = dev.submit_wait(cb, why))) break;
                     uint64_t t[2];
-                    vkGetQueryPoolResults(dev.device(), qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    if (!(ok = dev.timestamps(qp, 2, t, why))) break;
                     const double ms = (double)(t[1] - t[0]);
                     if (best < 0 || ms < best) {
                         best = ms;

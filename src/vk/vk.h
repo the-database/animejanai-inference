@@ -43,9 +43,14 @@
 #define AJI_VK_INSTANCE_EXT_FUNCS(X)                     \
     X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) \
     X(vkGetMemoryWin32HandlePropertiesKHR)               \
-    X(vkImportSemaphoreWin32HandleKHR)
+    X(vkImportSemaphoreWin32HandleKHR)                   \
+    X(vkGetPipelineExecutableStatisticsKHR)              \
+    X(vkGetPipelineExecutableInternalRepresentationsKHR)
 #else
-#define AJI_VK_INSTANCE_EXT_FUNCS(X) X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+#define AJI_VK_INSTANCE_EXT_FUNCS(X)                     \
+    X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) \
+    X(vkGetPipelineExecutableStatisticsKHR)              \
+    X(vkGetPipelineExecutableInternalRepresentationsKHR)
 #endif
 
 #define AJI_VK_DEVICE_FUNCS(X)          \

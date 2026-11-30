@@ -1,7 +1,8 @@
 #version 450
 // General 3x3 conv with no subgroup operations (plain), for the image and frame networks
 // (gconv_common.glsl): gconv_sg16's blocking with the inputs read straight from the shared tile; a
-// thread owns two adjacent output channels for a row of 16 pixels. Same accumulation as sg16.
+// thread owns two adjacent output channels for a row of 16 pixels. Same accumulation as sg16; a * b
+// + c, not fma(), as conv3x3_plain (Adreno emulates fp16 fma()).
 // Defines: COUTP, IN, ACT, NRES, UP2, STRIDE, OUT, KMAX, TH (tile rows), RPS (rows per thread group).
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -34,10 +35,10 @@ void fma_px(int ai, float16_t w0[16], float16_t w1[16], inout float16_t acc0, in
     const uint a[8] = uint[8](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w);
     [[unroll]] for (int kp = 0; kp < 8; kp++) {
         const f16vec2 v = unpackFloat2x16(a[kp]);
-        acc0 = fma(v.x, w0[2 * kp], acc0);
-        acc0 = fma(v.y, w0[2 * kp + 1], acc0);
-        acc1 = fma(v.x, w1[2 * kp], acc1);
-        acc1 = fma(v.y, w1[2 * kp + 1], acc1);
+        acc0 = v.x * w0[2 * kp] + acc0;
+        acc0 = v.y * w0[2 * kp + 1] + acc0;
+        acc1 = v.x * w1[2 * kp] + acc1;
+        acc1 = v.y * w1[2 * kp + 1] + acc1;
     }
 }
 

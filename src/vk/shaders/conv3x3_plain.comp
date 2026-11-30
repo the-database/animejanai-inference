@@ -7,7 +7,11 @@
 // channels for a row of 16 pixels, so it writes the staging tile's fp16 pairs itself. Every output
 // accumulates in sg16's order (fp16 per tap, k ascending, then fp32); compilers still round the two
 // differently (within 1 level of sg16 on a UHD 770).
-// Defines: CINP, COUTP, IN, ACT, GATE, OUT, TH (tile rows), RPS (rows per thread group).
+// Multiply-adds are written a * b + c, not fma(): Adreno has no fused fp16 multiply-add, so its
+// compiler emulates fma() in fp32 (about 1.5x slower on an Adreno 750); a * b + c may contract to
+// its native fp16 multiply-add.
+// Defines: CINP, COUTP, IN, ACT, GATE, OUT, TH (tile rows), RPS (rows per thread group), SEG (row
+// segments: 2 gives a thread group 8 pixels of a row instead of 16).
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
@@ -16,8 +20,13 @@
 const int SM_EXTRA = 0;
 #include "conv_common.glsl"
 
-// GT threads per 16-channel group, each with channels 2*lane and 2*lane + 1
-const int GT = 8, NG = COUTP / 16, KC = CINP / 16, NGR = NG * (TH / RPS);
+// GT threads per 16-channel group, each with channels 2*lane and 2*lane + 1, for PXW pixels of a
+// row: SEG segments per tile row (1, or 2: half the accumulators, so fewer registers, more waves)
+#ifndef SEG
+#define SEG 1
+#endif
+const int PXW = 16 / SEG;
+const int GT = 8, NG = COUTP / 16, KC = CINP / 16, NGR = NG * (TH / RPS) * SEG;
 layout(local_size_x = GT * NGR) in;
 
 layout(std430, binding = 3) readonly buffer Wt { uvec4 wp[]; };     // [9][KC][NG][16 lanes][16 k], as sg16
@@ -45,10 +54,10 @@ void fma_px(int ai, float16_t w0[16], float16_t w1[16], inout float16_t acc0, in
     const uint a[8] = uint[8](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w);
     [[unroll]] for (int kp = 0; kp < 8; kp++) {
         const f16vec2 v = unpackFloat2x16(a[kp]);
-        acc0 = fma(v.x, w0[2 * kp], acc0);
-        acc0 = fma(v.y, w0[2 * kp + 1], acc0);
-        acc1 = fma(v.x, w1[2 * kp], acc1);
-        acc1 = fma(v.y, w1[2 * kp + 1], acc1);
+        acc0 = v.x * w0[2 * kp] + acc0;
+        acc0 = v.y * w0[2 * kp + 1] + acc0;
+        acc1 = v.x * w1[2 * kp] + acc1;
+        acc1 = v.y * w1[2 * kp + 1] + acc1;
     }
 }
 
@@ -62,17 +71,17 @@ void main()
     fill_halo(tid, nth, tx0, ty0, H, W);
     barrier();
 
-    const int g = grp % NG, row0 = (grp / NG) * RPS, ch = g * 16 + 2 * lane;
-    float tot0[RPS][16], tot1[RPS][16];
-    float16_t acc0[RPS][16], acc1[RPS][16];
-    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++) {
+    const int g = grp % NG, row0 = (grp / NG) % (TH / RPS) * RPS, x0 = (grp / NG) / (TH / RPS) * PXW, ch = g * 16 + 2 * lane;
+    float tot0[RPS][PXW], tot1[RPS][PXW];
+    float16_t acc0[RPS][PXW], acc1[RPS][PXW];
+    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++) {
         tot0[r][m] = 0.0;
         tot1[r][m] = 0.0;
     }
 
     [[dont_unroll]] for (int t = 0; t < 9; t++) {
         const int dy = t / 3, dx = t % 3;
-        [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++) {
+        [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++) {
             acc0[r][m] = float16_t(0.0);
             acc1[r][m] = float16_t(0.0);
         }
@@ -82,10 +91,10 @@ void main()
             unpack16(wp[wi], wp[wi + 1], w0);
             unpack16(wp[wi + 2], wp[wi + 3], w1);
             [[unroll]] for (int r = 0; r < RPS; r++)
-                [[unroll]] for (int m = 0; m < 16; m++)
-                    fma_px(((row0 + r + dy) * (TW + 2) + m + dx) * (CP / 8) + kc * 2, w0, w1, acc0[r][m], acc1[r][m]);
+                [[unroll]] for (int m = 0; m < PXW; m++)
+                    fma_px(((row0 + r + dy) * (TW + 2) + x0 + m + dx) * (CP / 8) + kc * 2, w0, w1, acc0[r][m], acc1[r][m]);
         }
-        [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++) {
+        [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++) {
             tot0[r][m] += float(acc0[r][m]);
             tot1[r][m] += float(acc1[r][m]);
         }
@@ -94,41 +103,48 @@ void main()
 
     const float b0 = float(bias_h[ch]), b1 = float(bias_h[ch + 1]);
 #if GATE == 2
-    // stage o (biased, fp16), then the 1x1 attention conv over all channels of each pixel
-    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++)
-        sm_set_pair(((row0 + r) * TW + m) * SP + ch, packFloat2x16(f16vec2(float16_t(tot0[r][m] + b0), float16_t(tot1[r][m] + b1))));
+    // stage o (biased, fp16), then the 1x1 attention conv over all channels of each pixel. From
+    // here a pixel's pair is one register (o, then its gated output): the fp32 sums are dead, and
+    // the attention conv runs over AC pixels at a time, so its sums stay few (no spills on Adreno).
+    const int AC = 4;
+    uint op[RPS][PXW];
+    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++) {
+        op[r][m] = packFloat2x16(f16vec2(float16_t(tot0[r][m] + b0), float16_t(tot1[r][m] + b1)));
+        sm_set_pair(((row0 + r) * TW + x0 + m) * SP + ch, op[r][m]);
+    }
     barrier();
-    float ga0[RPS][16], ga1[RPS][16];
-    [[unroll]] for (int r = 0; r < RPS; r++) {
-        [[unroll]] for (int m = 0; m < 16; m++) {
-            ga0[r][m] = 0.0;
-            ga1[r][m] = 0.0;
+    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int mh = 0; mh < PXW; mh += AC) {
+        float ga0[AC], ga1[AC];
+        [[unroll]] for (int m = 0; m < AC; m++) {
+            ga0[m] = 0.0;
+            ga1[m] = 0.0;
         }
         [[unroll]] for (int kc = 0; kc < COUTP / 16; kc++) {
             const int wi = ((kc * NG + g) * 16 + 2 * lane) * 2;
             float16_t w0[16], w1[16];
             unpack16(wpa[wi], wpa[wi + 1], w0);
             unpack16(wpa[wi + 2], wpa[wi + 3], w1);
-            [[unroll]] for (int m = 0; m < 16; m++) {
+            [[unroll]] for (int m = 0; m < AC; m++) {
                 float16_t p0 = float16_t(0.0), p1 = float16_t(0.0);
-                fma_px(((row0 + r) * TW + m) * (SP / 8) + kc * 2, w0, w1, p0, p1);
-                ga0[r][m] += float(p0);
-                ga1[r][m] += float(p1);
+                fma_px(((row0 + r) * TW + x0 + mh + m) * (SP / 8) + kc * 2, w0, w1, p0, p1);
+                ga0[m] += float(p0);
+                ga1[m] += float(p1);
             }
+        }
+        [[unroll]] for (int m = 0; m < AC; m++) {
+            const int oy = ty0 + row0 + r, ox = tx0 + x0 + mh + m;
+            const vec2 o = vec2(unpackFloat2x16(op[r][mh + m]));
+            op[r][mh + m] = packFloat2x16(f16vec2(float16_t(tanh_gate(o.x, ga0[m], ch, oy, ox, H, W)),
+                                                  float16_t(tanh_gate(o.y, ga1[m], ch + 1, oy, ox, H, W))));
         }
     }
     barrier();  // every thread has read o
-    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++) {
-        const int oy = ty0 + row0 + r, ox = tx0 + m;
-        const float o0 = float(float16_t(tot0[r][m] + b0)), o1 = float(float16_t(tot1[r][m] + b1));
-        sm_set_pair(((row0 + r) * TW + m) * SP + ch,
-                    packFloat2x16(f16vec2(float16_t(tanh_gate(o0, ga0[r][m], ch, oy, ox, H, W)),
-                                          float16_t(tanh_gate(o1, ga1[r][m], ch + 1, oy, ox, H, W)))));
-    }
+    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++)
+        sm_set_pair(((row0 + r) * TW + x0 + m) * SP + ch, op[r][m]);
 #else
-    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < 16; m++) {
-        const int oy = ty0 + row0 + r, ox = tx0 + m;
-        sm_set_pair(((row0 + r) * TW + m) * SP + ch,
+    [[unroll]] for (int r = 0; r < RPS; r++) [[unroll]] for (int m = 0; m < PXW; m++) {
+        const int oy = ty0 + row0 + r, ox = tx0 + x0 + m;
+        sm_set_pair(((row0 + r) * TW + x0 + m) * SP + ch,
                     packFloat2x16(f16vec2(float16_t(epilogue(tot0[r][m] + b0, ch, oy, ox, H, W)),
                                           float16_t(epilogue(tot1[r][m] + b1, ch + 1, oy, ox, H, W)))));
     }

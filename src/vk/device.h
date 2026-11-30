@@ -109,9 +109,14 @@ public:
     void destroy(Buffer &b);
 
     // One-shot work on the queue, serialized: begin() returns a recording command buffer,
-    // submit_wait() runs it and waits.
+    // submit_wait() runs it and waits, at most 30 s: past that the device counts as hung and
+    // every later submit fails.
     VkCommandBuffer begin();
     bool submit_wait(VkCommandBuffer cb, std::string *why);
+    bool hung() const { return hung_; }
+    // Timestamp queries 0..n-1 of a submit that submit_wait ran, without waiting: false (and *why)
+    // when they aren't all written, i.e. the driver stopped the submit before its end.
+    bool timestamps(VkQueryPool qp, uint32_t n, uint64_t *t, std::string *why);
     bool upload(const Buffer &dst, const void *data, size_t bytes, std::string *why)
     {
         return copy_staged(dst, const_cast<void *>(data), bytes, true, why);
@@ -215,6 +220,11 @@ private:
     int next_frame_ = 0;
     std::mutex frame_mu_;
     bool interop_ = false;
+    bool stats_ = false;  // AJI_VK_PIPESTATS: print each pipeline's compiler statistics (VK_KHR_pipeline_executable_properties)
+    // A one-shot submit's longest wait. Past it (or on a lost device) the device is hung: later
+    // submits fail at once and the destructor leaks instead of waiting.
+    static constexpr uint64_t kSubmitTimeoutNs = 30ull * 1000 * 1000 * 1000;
+    std::atomic<bool> hung_{false};
     Buffer dummy_;
     Buffer stage_;  // upload/download staging, grown on demand
     std::atomic<uint64_t> allocated_{0};

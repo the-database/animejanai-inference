@@ -38,6 +38,7 @@ void step_barrier(VkCommandBuffer cb)
 
 Executor::~Executor()
 {
+    if (dev_.hung()) return;  // its wait-idle would never return: leak, as the Device does
     VkDevice d = dev_.device();
     vkDeviceWaitIdle(d);
     if (pool_) vkDestroyDescriptorPool(d, pool_, nullptr);
@@ -291,7 +292,7 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
                     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
                     if (!dev.submit_wait(cb, &reason)) return bail("timing the tile variants: " + reason);
                     uint64_t t[2] = {0, 0};
-                    vkGetQueryPoolResults(dev.device(), qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    if (!dev.timestamps(qp, 2, t, &reason)) return bail("timing the tile variants: " + reason);
                     const double cms = (double)(t[1] - t[0]) * tick_ns * 1e-6 / kRuns;
                     if (v < 0 || cms < ms) {
                         ms = cms;

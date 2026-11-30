@@ -400,6 +400,16 @@ std::unique_ptr<Device> Device::create(int index, const uint8_t *luid, std::stri
         exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
     }
 #endif
+    // AJI_VK_PIPESTATS (a tuning aid): print the compiler's statistics of each pipeline (registers, instructions)
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    if (std::getenv("AJI_VK_PIPESTATS") && vkGetPipelineExecutableStatisticsKHR &&
+        has_ext(d->phys_, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        pe.pipelineExecutableInfo = VK_TRUE;
+        pe.pNext = f.f2.pNext;
+        f.f2.pNext = &pe;
+        exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        d->stats_ = true;
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f.f2};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -601,6 +611,10 @@ VkResult Device::queue_submit(const VkSubmitInfo *si, VkFence fence)
 Device::~Device()
 {
     if (!dev_) return;
+    // a hung device's wait-idle never returns, and destroying objects its pending work uses
+    // is invalid: leak them (the process is about to report the failure) and keep no caches
+    // timed on it
+    if (hung_) return;
     if (external()) {
         // only this Device's work: the caller's device keeps running
         if (ext_.lock) ext_.lock(ext_.opaque, ext_.family, ext_.index);
@@ -926,17 +940,50 @@ bool Device::submit_wait(VkCommandBuffer cb, std::string *why)
 
 bool Device::submit_locked(VkCommandBuffer cb, std::string *why)
 {
+    if (hung_) {
+        vkEndCommandBuffer(cb);
+        if (why) *why = "the GPU stopped answering on an earlier submit";
+        return false;
+    }
     VkResult r = vkEndCommandBuffer(cb);
     if (r == VK_SUCCESS) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         r = queue_submit(&si, fence_);
-        if (r == VK_SUCCESS) r = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX);
+        if (r == VK_SUCCESS) {
+            // bounded: Adreno's driver kills a submit that runs ~2-3 s and its fence never
+            // signals, so an unbounded wait would hang the process for good
+            r = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, kSubmitTimeoutNs);
+            if (r != VK_SUCCESS) {
+                // the fence may still be pending: it can't be reset, and nothing on this
+                // device can be trusted to finish, so every later submit fails at once
+                hung_ = true;
+                if (why)
+                    *why = r == VK_TIMEOUT ? "GPU work did not finish within " +
+                                                 std::to_string(kSubmitTimeoutNs / 1000000000) +
+                                                 " s (the driver may have killed a long submit)"
+                                           : err("waiting for the GPU", r);
+                return false;
+            }
+        }
         vkResetFences(dev_, 1, &fence_);
     }
     if (r != VK_SUCCESS && why) *why = err("queue submit", r);
     return r == VK_SUCCESS;
+}
+
+bool Device::timestamps(VkQueryPool qp, uint32_t n, uint64_t *t, std::string *why)
+{
+    // no WAIT_BIT: after submit_wait every query of the submit is written, unless the driver cut
+    // the submit short (Adreno stops one that runs ~2-3 s and still signals its fence), and then
+    // a waiting read polls forever
+    const VkResult r = vkGetQueryPoolResults(dev_, qp, 0, n, n * sizeof(uint64_t), t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (r == VK_SUCCESS) return true;
+    if (why)
+        *why = r == VK_NOT_READY ? "the GPU did not finish the submit (the driver may have stopped a long one)"
+                                 : err("reading timestamps", r);
+    return false;
 }
 
 bool Device::copy_staged(const Buffer &buf, void *data, size_t bytes, bool up, std::string *why)
@@ -996,6 +1043,7 @@ VkPipeline Device::pipeline(const char *module, uint32_t local_size, uint32_t su
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     cpi.layout = pipe_layout_;
+    if (stats_) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline p = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     r = vkCreateComputePipelines(dev_, cache_, 1, &cpi, nullptr, &p);
@@ -1006,6 +1054,49 @@ VkPipeline Device::pipeline(const char *module, uint32_t local_size, uint32_t su
     if (r != VK_SUCCESS) {
         if (why) *why = err((std::string("pipeline ") + module).c_str(), r);
         return VK_NULL_HANDLE;
+    }
+    if (stats_) {
+        VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        ei.pipeline = p;
+        uint32_t ns = 0;
+        if (vkGetPipelineExecutableStatisticsKHR(dev_, &ei, &ns, nullptr) == VK_SUCCESS && ns) {
+            std::vector<VkPipelineExecutableStatisticKHR> st(ns, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+            vkGetPipelineExecutableStatisticsKHR(dev_, &ei, &ns, st.data());
+            std::string line = std::string("aji_vk: stats ") + module + ":";
+            char v[64];
+            for (uint32_t i = 0; i < ns; i++) {
+                switch (st[i].format) {
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::snprintf(v, sizeof v, "%u", st[i].value.b32); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::snprintf(v, sizeof v, "%lld", (long long)st[i].value.i64); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::snprintf(v, sizeof v, "%llu", (unsigned long long)st[i].value.u64); break;
+                default: std::snprintf(v, sizeof v, "%g", st[i].value.f64); break;
+                }
+                line += std::string(" ") + st[i].name + "=" + v;
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+        // AJI_VK_PIPESTATS=<dir>: also the driver's internal representations (its disassembly), one file each
+        const char *dir = std::getenv("AJI_VK_PIPESTATS");
+        uint32_t nr = 0;
+        if (vkGetPipelineExecutableInternalRepresentationsKHR && std::strcmp(dir, "1") &&
+            vkGetPipelineExecutableInternalRepresentationsKHR(dev_, &ei, &nr, nullptr) == VK_SUCCESS && nr) {
+            std::vector<VkPipelineExecutableInternalRepresentationKHR> ir(nr, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR});
+            vkGetPipelineExecutableInternalRepresentationsKHR(dev_, &ei, &nr, ir.data());
+            std::vector<std::vector<char>> data(nr);
+            for (uint32_t i = 0; i < nr; i++) {
+                data[i].resize(ir[i].dataSize + 1, 0);
+                ir[i].pData = data[i].data();
+            }
+            vkGetPipelineExecutableInternalRepresentationsKHR(dev_, &ei, &nr, ir.data());
+            for (uint32_t i = 0; i < nr; i++) {
+                const std::string path = std::string(dir) + "/" + module + "." + std::to_string(i) + ".txt";
+                if (FILE *fp = std::fopen(path.c_str(), "wb")) {
+                    std::fprintf(fp, "%s: %s\n", ir[i].name, ir[i].description);
+                    std::fwrite(data[i].data(), 1, ir[i].dataSize, fp);
+                    std::fclose(fp);
+                }
+            }
+        }
     }
     pipelines_[key] = p;
     pipelines_dirty_ = true;

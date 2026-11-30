@@ -38,15 +38,17 @@ bool finish(const Device &dev, Dispatch *d, std::string *why)
 
 const char *conv_variant_name(Family f, int v)
 {
-    static const char *cm[kConvVariants] = {"8 subgroups x 2 rows", "4 subgroups x 4 rows"};
-    static const char *sg[kConvVariants] = {"8 rows", "4 rows"};
+    static const char *cm[kConvVariants] = {"8 subgroups x 2 rows", "4 subgroups x 4 rows", "", ""};
+    static const char *sg[kConvVariants] = {"8 rows", "4 rows", "", ""};
+    static const char *pl[kConvVariants] = {"8 rows", "4 rows", "4 rows of half rows", "2 rows of half rows"};
     if (v < 0 || v >= kConvVariants) return "";
-    return f == Family::CM16 ? cm[v] : f == Family::SG16 || f == Family::PLAIN ? sg[v] : "";
+    return f == Family::CM16 ? cm[v] : f == Family::SG16 ? sg[v] : f == Family::PLAIN ? pl[v] : "";
 }
 
 bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std::string *why)
 {
     if (v < 0 || v >= kConvVariants) return fail(why, "no such variant");
+    if (v >= 2 && dev.family() != Family::PLAIN) return fail(why, "no such variant on this family");
     *d = Dispatch{};
     const std::string ops = "_i" + std::to_string(k.cinp) + "_o" + std::to_string(k.coutp) + "_n" + std::to_string(k.in) + "a" +
                             std::to_string(k.act) + "g" + std::to_string(k.gate) + "o" + std::to_string(k.out);
@@ -69,12 +71,19 @@ bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std:
         d->shared_bytes = conv_shared(k, d->tile_h, 0);
         break;
     case Family::PLAIN:
-        d->module = "c3_plain" + ops + "_t" + std::to_string(kSgRows[v]) + "r1";
-        d->subgroup = 0;  // any
-        d->tile_h = kSgRows[v];
-        d->threads = (uint32_t)(8 * (k.coutp / 16) * d->tile_h);  // 8 threads (2 channels each) per row and 16-channel group
-        d->shared_bytes = conv_shared(k, d->tile_h, 0);
-        break;
+        {
+            // variants 2, 3: tiles of 4 and 2 rows in two half-row segments (SEG=2). Not 8 rows: on
+            // Adreno a workgroup that large leaves too few registers per thread, and the gated conv
+            // spills (and has hung the GPU)
+            const int seg = v >= 2 ? 2 : 1, rows = v >= 2 ? kSgRows[1] >> (v - 2) : kSgRows[v];
+            d->module = "c3_plain" + ops + "_t" + std::to_string(rows) + "r1" + (seg == 2 ? "s2" : "");
+            d->subgroup = 0;  // any
+            d->tile_h = rows;
+            // 8 threads (2 channels each) per row segment and 16-channel group
+            d->threads = (uint32_t)(8 * (k.coutp / 16) * d->tile_h * seg);
+            d->shared_bytes = conv_shared(k, d->tile_h, 0);
+            break;
+        }
     default:
         return fail(why, "no kernel family");
     }

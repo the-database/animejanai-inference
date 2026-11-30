@@ -135,7 +135,10 @@ int main(int argc, char **argv)
             timed++;
             if (qp) {
                 uint64_t t[2];
-                vkGetQueryPoolResults(dev->device(), qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                if (!dev->timestamps(qp, 2, t, &why)) {
+                    std::fprintf(stderr, "frame %d: %s\n", n, why.c_str());
+                    return 1;
+                }
                 gpu_ms += (double)(t[1] - t[0]) * dev->info().timestamp_ns * 1e-6;
             }
         }

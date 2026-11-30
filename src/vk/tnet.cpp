@@ -710,9 +710,8 @@ std::string TNet::profile(Device &dev) const
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, (uint32_t)i + 1);
     }
     std::string why, out;
-    if (dev.submit_wait(cb, &why)) {
-        std::vector<uint64_t> t(n);
-        vkGetQueryPoolResults(dev.device(), qp, 0, n, n * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    std::vector<uint64_t> t(n);
+    if (dev.submit_wait(cb, &why) && dev.timestamps(qp, n, t.data(), &why)) {
         std::map<std::string, double> agg;
         for (size_t i = 0; i < steps_.size(); i++) agg[steps_[i].label] += (double)(t[i + 1] - t[i]) * dev.info().timestamp_ns / 1e6;
         double tot = 0;

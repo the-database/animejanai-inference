@@ -73,6 +73,7 @@ int main()
     }
     CHECK(spirv_find("c3_cm16_i48_o48_n0a1g0o0_w4r4") && spirv_find("c3_sg16_i64_o64_n0a2g0o0_t8r1"));
     CHECK(spirv_find("c3_plain_i48_o48_n0a0g2o0_t4r1") && spirv_find("cat_plain_c48_s4_b4"));
+    CHECK(spirv_find("c3_plain_i48_o48_n0a0g2o0_t4r1s2") && spirv_find("c3_plain_i64_o64_n0a2g0o0_t2r1s2"));
     CHECK(spirv_find("tile_extract") && spirv_find("tile_blend") && spirv_find("band_flush"));
     CHECK(!spirv_find("no_such_module"));
     std::printf("vk spirv: %zu modules, all checks passed\n", kSpirvModuleCount);

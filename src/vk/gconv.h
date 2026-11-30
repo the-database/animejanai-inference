@@ -46,7 +46,9 @@ struct GConvParams {
 };
 static_assert(sizeof(GConvParams) == 128, "one Params entry");
 
-// The module and geometry of variant v (kConvVariants of them) of shape s on dev's family, and
+constexpr int kGconvVariants = 2;  // the general conv's tile variants on every family
+
+// The module and geometry of variant v (kGconvVariants of them) of shape s on dev's family, and
 // the halo chunk (*kch) for cinp input channels.
 bool gconv_dispatch(const Device &dev, const GConvShape &s, int cinp, int v, Dispatch *d, int *kch, std::string *why);
 // The weights of output channels [co0, co0 + coutp) for the family: w [9][cin][cout] fp16 bits,
@@ -71,8 +73,8 @@ struct GConvOp {
     int entry = 0;  // its entry in the Params buffer the set binds at 7
     int nz = 1;     // output slices (dispatch z): channels z*coutp.. of a conv nz*coutp wide
     VkDescriptorSet set = VK_NULL_HANDLE;
-    Dispatch disp[kConvVariants];
-    VkPipeline pipe[kConvVariants] = {};
+    Dispatch disp[kGconvVariants];
+    VkPipeline pipe[kGconvVariants] = {};
     int nvar = 0, variant = 0;
 };
 // The op's variants (disp, nvar) and halo chunk (p.kch) for p.cinp; false and *why when variant

@@ -202,7 +202,9 @@ int main(int argc, char **argv)
         const std::vector<float> ref = ajiref::run_plan(cs.plan, in, w, h);
         std::vector<uint16_t> hin(in.size());
         for (size_t i = 0; i < in.size(); i++) hin[i] = float_to_half_bits(in[i]);
-        for (int v = 0; v < ajivk::kConvVariants; v++) {
+        // the variants this family has: two, and plain's half-row ones
+        const int nvar = dev->family() == ajivk::Family::PLAIN ? ajivk::kConvVariants : 2;
+        for (int v = 0; v < nvar; v++) {
             set_variant(v);
             auto ex = ajivk::Executor::create(*dev, cs.plan, w, h, &why);
             if (!ex) {

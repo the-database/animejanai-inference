@@ -777,3 +777,116 @@ g3_sg16_o32_n3a0r0u0s1o0_t8r1  gconv_sg16.comp  COUTP=32 IN=3 ACT=0 NRES=0 UP2=0
 g3_sg16_o32_n3a0r0u0s1o0_t4r1  gconv_sg16.comp  COUTP=32 IN=3 ACT=0 NRES=0 UP2=0 STRIDE=1 OUT=0 KMAX=64 TH=4 RPS=1
 g3_plain_o32_n3a0r0u0s1o0_t8r1  gconv_plain.comp  COUTP=32 IN=3 ACT=0 NRES=0 UP2=0 STRIDE=1 OUT=0 KMAX=64 TH=8 RPS=1
 g3_plain_o32_n3a0r0u0s1o0_t4r1  gconv_plain.comp  COUTP=32 IN=3 ACT=0 NRES=0 UP2=0 STRIDE=1 OUT=0 KMAX=64 TH=4 RPS=1
+
+
+
+# The plain family's half-row tiles (SEG=2): a thread group per 8 pixels of a row, so half the
+# accumulators (Adreno: fewer registers, more waves in flight).
+c3_plain_i32_o32_n0a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a3g0o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=3 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a3g0o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=3 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g1o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=1 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g1o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=1 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g2o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=2 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g2o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=2 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g3o0_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=3 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g3o0_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=3 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a3g0o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=3 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a3g0o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=3 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g1o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=1 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g1o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=1 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g2o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=2 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g2o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=2 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g3o0_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=3 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g3o0_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=3 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a3g0o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=3 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a3g0o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=3 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g1o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=1 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g1o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=1 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g2o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=2 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g2o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=2 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g3o0_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=3 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i64_o64_n0a0g3o0_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=64 IN=0 ACT=0 GATE=3 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n1a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n1a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n1a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n1a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n1a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n1a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=1 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n2a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n2a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n2a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n2a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o32_n2a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o32_n2a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=32 IN=2 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n1a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n1a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n1a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n1a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n1a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n1a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=1 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n2a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n2a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n2a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n2a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o48_n2a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o48_n2a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=48 IN=2 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n1a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n1a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n1a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n1a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n1a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n1a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=1 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n2a0g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=0 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n2a0g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=0 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n2a1g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=1 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n2a1g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=1 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i16_o64_n2a2g0o0_t2r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=2 GATE=0 OUT=0 TH=2 RPS=1 SEG=2
+c3_plain_i16_o64_n2a2g0o0_t4r1s2  conv3x3_plain.comp  CINP=16 COUTP=64 IN=2 ACT=2 GATE=0 OUT=0 TH=4 RPS=1 SEG=2
+c3_plain_i32_o16_n0a0g0o1_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=2 RPS=1 SEG=2
+c3_plain_i32_o16_n0a0g0o1_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=4 RPS=1 SEG=2
+c3_plain_i32_o48_n0a0g0o2_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=2 RPS=1 SEG=2
+c3_plain_i32_o48_n0a0g0o2_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=4 RPS=1 SEG=2
+c3_plain_i48_o16_n0a0g0o1_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=2 RPS=1 SEG=2
+c3_plain_i48_o16_n0a0g0o1_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=4 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g0o2_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=2 RPS=1 SEG=2
+c3_plain_i48_o48_n0a0g0o2_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=4 RPS=1 SEG=2
+c3_plain_i64_o16_n0a0g0o1_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=2 RPS=1 SEG=2
+c3_plain_i64_o16_n0a0g0o1_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=16 IN=0 ACT=0 GATE=0 OUT=1 TH=4 RPS=1 SEG=2
+c3_plain_i64_o48_n0a0g0o2_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=2 RPS=1 SEG=2
+c3_plain_i64_o48_n0a0g0o2_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=48 IN=0 ACT=0 GATE=0 OUT=2 TH=4 RPS=1 SEG=2
+c3_plain_i32_o16_n0a0g0o3_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=2 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g0o4_t2r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=2 RPS=1 SEG=2
+c3_plain_i32_o16_n0a0g0o3_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=4 RPS=1 SEG=2
+c3_plain_i32_o32_n0a0g0o4_t4r1s2  conv3x3_plain.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=4 RPS=1 SEG=2
+c3_plain_i48_o16_n0a0g0o3_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=2 RPS=1 SEG=2
+c3_plain_i48_o32_n0a0g0o4_t2r1s2  conv3x3_plain.comp  CINP=48 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=2 RPS=1 SEG=2
+c3_plain_i48_o16_n0a0g0o3_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=4 RPS=1 SEG=2
+c3_plain_i48_o32_n0a0g0o4_t4r1s2  conv3x3_plain.comp  CINP=48 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=4 RPS=1 SEG=2
+c3_plain_i64_o16_n0a0g0o3_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=2 RPS=1 SEG=2
+c3_plain_i64_o32_n0a0g0o4_t2r1s2  conv3x3_plain.comp  CINP=64 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=2 RPS=1 SEG=2
+c3_plain_i64_o16_n0a0g0o3_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=16 IN=0 ACT=0 GATE=0 OUT=3 TH=4 RPS=1 SEG=2
+c3_plain_i64_o32_n0a0g0o4_t4r1s2  conv3x3_plain.comp  CINP=64 COUTP=32 IN=0 ACT=0 GATE=0 OUT=4 TH=4 RPS=1 SEG=2
+
+# ALU throughput (aji_vk_model_test alu): fp32, fp16, f16vec2, f16vec4 multiply-add chains.
+alu_f32  alu_bench.comp  T=0
+alu_f16  alu_bench.comp  T=1
+alu_f16x2  alu_bench.comp  T=2
+alu_f16x4  alu_bench.comp  T=3

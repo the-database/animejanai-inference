@@ -270,9 +270,9 @@ int image_main(int argc, char **argv)
             n->record(cb, w, h);
         }
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-        if (dev->submit_wait(cb, &why)) {
-            uint64_t ts[2];
-            vkGetQueryPoolResults(dev->device(), qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        uint64_t ts[2];
+        if (!dev->submit_wait(cb, &why) || !dev->timestamps(qp, 2, ts, &why)) std::fprintf(stderr, "timing: %s\n", why.c_str());
+        else {
             std::printf("vulkan %dx%d: %.3f ms per run (%d iterations)\n", w, h, (double)(ts[1] - ts[0]) * dev->info().timestamp_ns / 1e6 / iters,
                         iters);
         }
@@ -434,9 +434,9 @@ int temporal_main(int argc, char **argv)
             rec(cb);
         }
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-        if (dev->submit_wait(cb, &why)) {
-            uint64_t ts[2];
-            vkGetQueryPoolResults(dev->device(), qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        uint64_t ts[2];
+        if (!dev->submit_wait(cb, &why) || !dev->timestamps(qp, 2, ts, &why)) std::fprintf(stderr, "timing: %s\n", why.c_str());
+        else {
             std::printf("vulkan temporal %dx%d, %s: %.3f ms (%d iterations)\n", w, h, what,
                         (double)(ts[1] - ts[0]) * dev->info().timestamp_ns / 1e6 / iters, iters);
         }
@@ -572,9 +572,9 @@ int rife_main(int argc, char **argv)
             r->record(cb);
         }
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-        if (dev->submit_wait(cb, &why)) {
-            uint64_t ts[2];
-            vkGetQueryPoolResults(dev->device(), qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        uint64_t ts[2];
+        if (!dev->submit_wait(cb, &why) || !dev->timestamps(qp, 2, ts, &why)) std::fprintf(stderr, "timing: %s\n", why.c_str());
+        else {
             std::printf("vulkan rife %dx%d: %.3f ms per frame (%d iterations)\n", w, h,
                         (double)(ts[1] - ts[0]) * dev->info().timestamp_ns / 1e6 / iters, iters);
         }
@@ -621,6 +621,98 @@ int rife_main(int argc, char **argv)
 
 }  // namespace
 
+int alu_main()
+{
+    // aji_vk_model_test alu: multiply-add throughput (alu_bench.comp) of fp32 and fp16 scalars and
+    // vectors, with the driver's subgroup size and each one the device can require
+    std::string why;
+    auto dev = ajivk::Device::create(-1, nullptr, &why);
+    if (!dev) {
+        std::fprintf(stderr, "device: %s\n", why.c_str());
+        return 1;
+    }
+    const ajivk::DeviceInfo &in = dev->info();
+    const uint32_t local = 128, groups = 8192;
+    const int n = 64;
+    ajivk::Buffer out;
+    if (!dev->make_buffer(&out, (VkDeviceSize)local * groups * 4, false, &why)) {
+        std::fprintf(stderr, "buffer: %s\n", why.c_str());
+        return 1;
+    }
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)ajivk::Device::kBindings};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool;
+    vkCreateDescriptorPool(dev->device(), &dpi, nullptr, &pool);
+    VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsa.descriptorPool = pool;
+    dsa.descriptorSetCount = 1;
+    const VkDescriptorSetLayout sl = dev->set_layout();
+    dsa.pSetLayouts = &sl;
+    VkDescriptorSet set;
+    vkAllocateDescriptorSets(dev->device(), &dsa, &set);
+    VkDescriptorBufferInfo bi[ajivk::Device::kBindings];
+    VkWriteDescriptorSet wr[ajivk::Device::kBindings];
+    for (int j = 0; j < ajivk::Device::kBindings; j++) {
+        bi[j] = {j == 2 ? out.buf : dev->dummy(), 0, VK_WHOLE_SIZE};
+        wr[j] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[j].dstSet = set;
+        wr[j].dstBinding = (uint32_t)j;
+        wr[j].descriptorCount = 1;
+        wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[j].pBufferInfo = &bi[j];
+    }
+    vkUpdateDescriptorSets(dev->device(), ajivk::Device::kBindings, wr, 0, nullptr);
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = 2;
+    VkQueryPool qp;
+    vkCreateQueryPool(dev->device(), &qpi, nullptr, &qp);
+    std::printf("%s: %u x %u invocations, %d x 128 multiply-adds each\n", in.name.c_str(), groups, local, n);
+    const char *mods[] = {"alu_f32", "alu_f16", "alu_f16x2", "alu_f16x4"};
+    const int width[] = {1, 1, 2, 4};
+    std::vector<uint32_t> sgs = {0};
+    for (uint32_t sg = in.min_subgroup; sg && sg <= in.max_subgroup && sg <= local; sg *= 2) sgs.push_back(sg);
+    for (int mi = 0; mi < 4; mi++)
+        for (uint32_t sg : sgs) {
+            VkPipeline p = dev->pipeline(mods[mi], local, sg, &why);
+            if (!p) {
+                std::printf("%-10s subgroup %3u: %s\n", mods[mi], sg, why.c_str());
+                continue;
+            }
+            double best = 1e30;
+            for (int rep = 0; rep < 3; rep++) {
+                VkCommandBuffer cb = dev->begin();
+                vkCmdResetQueryPool(cb, qp, 0, 2);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipeline_layout(), 0, 1, &set, 0, nullptr);
+                const int32_t pc[4] = {n, 9990, 3, 1};
+                vkCmdPushConstants(cb, dev->pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+                vkCmdDispatch(cb, groups, 1, 1);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+                if (!dev->submit_wait(cb, &why)) {
+                    std::fprintf(stderr, "run: %s\n", why.c_str());
+                    return 1;
+                }
+                uint64_t t[2] = {0, 0};
+                if (!dev->timestamps(qp, 2, t, &why)) {
+                    std::fprintf(stderr, "alu: %s\n", why.c_str());
+                    return 1;
+                }
+                best = std::min(best, (double)(t[1] - t[0]) * in.timestamp_ns * 1e-9);
+            }
+            const double flops = 2.0 * groups * local * n * 128.0 * width[mi];
+            std::printf("%-10s subgroup %3u: %7.3f ms, %6.2f TFLOPS\n", mods[mi], sg, best * 1e3, flops / best * 1e-12);
+        }
+    vkDestroyQueryPool(dev->device(), qp, nullptr);
+    vkDestroyDescriptorPool(dev->device(), pool, nullptr);
+    dev->destroy(out);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     std::string why;
@@ -637,6 +729,7 @@ int main(int argc, char **argv)
     if (argc >= 5 && !std::strcmp(argv[1], "temporal")) return temporal_main(argc, argv);
     if (argc >= 5 && !std::strcmp(argv[1], "image")) return image_main(argc, argv);
     if (argc >= 5 && !std::strcmp(argv[1], "gemm")) return gemm_main(argc, argv);
+    if (argc >= 2 && !std::strcmp(argv[1], "alu")) return alu_main();
     if (argc >= 6 && !std::strcmp(argv[1], "attn")) return attn_main(argc, argv);
     if (argc >= 2 && !std::strcmp(argv[1], "info")) {
         const auto devs = ajivk::list_devices(&why);
@@ -700,6 +793,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "vulkan %dx%d: %s\n", w, h, why.c_str());
         return 1;
     }
+    if (std::getenv("AJI_VK_RETUNE")) std::printf("timed variants (first create):\n%s", ex->describe().c_str());
     ex.reset();
     const auto t0 = std::chrono::steady_clock::now();
     ex = ajivk::Executor::create(*dev, plan, w, h, &why);
@@ -722,7 +816,7 @@ int main(int argc, char **argv)
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
         if (!dev->submit_wait(cb, &why)) return -1;
         uint64_t t[2];
-        vkGetQueryPoolResults(dev->device(), qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (!dev->timestamps(qp, 2, t, &why)) return -1;
         return (double)(t[1] - t[0]) * dev->info().timestamp_ns * 1e-6 / iters;
     };
     if (dev->info().timestamp_ns > 0) {
