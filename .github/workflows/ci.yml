@@ -1,6 +1,6 @@
 name: CI
 
-# Builds libaji on Windows and Linux and runs the CPU-only tests (`ctest -L cpu`, plus the
+# Builds libaji on Windows, Linux and macOS and runs the CPU-only tests (`ctest -L cpu`, plus the
 # Windows dispatcher/release-script checks). Hosted runners have no GPU, so the GPU tests
 # (`ctest -L gpu`, the harnesses, sanity/*.py) are built but not run. Publishes nothing: the
 # Linux release is build-linux.yml, the Windows release is built by hand (docs/BUILD-WINDOWS.md).
@@ -165,3 +165,20 @@ jobs:
             -DAJI_CUDA=OFF -DAJI_VULKAN=ON -DAJI_GLSLC="$SDK/bin/glslc" -DAJI_VK_INCLUDE="$PWD/vkinc"
           cmake --build build-android --target aji_vk aji_vk_model_test aji_harness_vk aji_image
           echo 'Vulkan: built for Linux and android-arm64; the GPU tests (`aji_vk_conv_test`, the harnesses) were not run (no GPU).' >> "$GITHUB_STEP_SUMMARY"
+
+  # macOS: the core without CUDA or Vulkan (dispatcher, libaji.dylib, the host-only native code,
+  # the CPU tests), which the Metal backend (aji_metal, built outside this repo) builds against.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build (macOS, AJI_CUDA=OFF)
+        run: |
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          cmake -S . -B build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release -DAJI_CUDA=OFF
+          cmake --build build-mac
+      - name: CPU-only tests
+        run: ctest --test-dir build-mac -L cpu --output-on-failure

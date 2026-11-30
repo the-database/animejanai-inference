@@ -62,6 +62,10 @@ enum aji_img_backend {
                                fallback (aji_img_load refuses the rest with
                                the reason). Windows, Linux, Android. aji.dll
                                builds from before this value reject it. */
+    AJI_IMG_METAL = 5,      /* native kernels on Metal (aji_metal, macOS and
+                               iPadOS; built outside this repo). As Vulkan:
+                               every model must lower, no engine fallback.
+                               Older libaji builds reject it. */
 };
 
 enum aji_img_status {
