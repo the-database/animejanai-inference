@@ -48,7 +48,7 @@ struct ImgBackend {
 };
 
 std::mutex g_mu;
-ImgBackend g_trt, g_trtrtx, g_dml, g_vk;
+ImgBackend g_trt, g_trtrtx, g_dml, g_vk, g_metal;
 
 void *sym(void *lib, const char *name)
 {
@@ -66,6 +66,7 @@ ImgBackend *backend_for(int backend, std::string *err)
                      : backend == AJI_IMG_TENSORRT_RTX ? "aji_trtrtx"
                      : backend == AJI_IMG_DIRECTML     ? "aji_dml"
                      : backend == AJI_IMG_VULKAN       ? "aji_vk"
+                     : backend == AJI_IMG_METAL        ? "aji_metal"
                                                        : nullptr;
     if (!stem) {
         *err = "unknown backend " + std::to_string(backend);
@@ -75,6 +76,7 @@ ImgBackend *backend_for(int backend, std::string *err)
     ImgBackend &b = backend == AJI_IMG_TENSORRT       ? g_trt
                   : backend == AJI_IMG_TENSORRT_RTX ? g_trtrtx
                   : backend == AJI_IMG_VULKAN       ? g_vk
+                  : backend == AJI_IMG_METAL        ? g_metal
                                                     : g_dml;
     if (!b.tried) {
         b.tried = true;
@@ -94,6 +96,11 @@ ImgBackend *backend_for(int backend, std::string *err)
         if (!b.lib)
             b.err = path + " failed to load (error " +
                     std::to_string(GetLastError()) + ")";
+#elif defined(__APPLE__)
+        const std::string path = ajicore::own_dir() + "/lib" + stem + ".dylib";
+        b.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!b.lib)
+            b.err = dlerror();
 #else
         const std::string path = ajicore::own_dir() + "/lib" + stem + ".so";
         b.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);

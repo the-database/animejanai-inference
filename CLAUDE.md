@@ -283,6 +283,14 @@ on an RTX 5090 it runs SPANF3 Performance 1080p→4K in ~2.0 ms vs ~3.6 ms on Te
 comparison). HD SPANF3 uses its tuned row order, gate/projection fusion and packed FP8 tile choices
 on SM 89 and SM 120, measured on the L4 and RTX 5090.
 
+### The Metal backend (`aji_metal`, outside this repo)
+
+Native kernels on Metal for macOS and iPadOS, built in a separate repo against this one. Here
+there is only its name: `backend=Metal` (alias `MTL`) and `AJI_IMG_METAL` load
+`libaji_metal.dylib` from the dispatcher's directory, with no fallback when it is missing.
+libaji's core builds on macOS with `-DAJI_CUDA=OFF` (the `macos` CI job runs `ctest -L cpu`).
+Plan: animejan.ai-site `plans/metal-backend/plan.md`.
+
 ### The Vulkan backend (`aji_vk`, in development)
 
 The native kernels on Vulkan, for GPUs without the CUDA native path (AMD, Intel, RTX 20, later

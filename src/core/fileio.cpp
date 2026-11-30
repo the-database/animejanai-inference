@@ -223,7 +223,11 @@ bool file_stamp(const std::string &path, long long *size, long long *mtime)
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
         return false;
     *size = (long long)st.st_size;
+#ifdef __APPLE__
+    *mtime = (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
     *mtime = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
     return true;
 }
 
