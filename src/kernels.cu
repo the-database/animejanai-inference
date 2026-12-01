@@ -674,7 +674,10 @@ static PlaneKernel plane_kernel(void (*fn)(Args...), bool output, bool expected)
     static_assert(Arg + 2 * Planes <= sizeof...(Args) && sizeof...(Args) <= KernelArgs{}.size());
     static_assert(has_plane_pitches<Arg, std::tuple<Args...>>(std::make_index_sequence<Planes>{}),
                   "Each caller plane must be a pointer followed by a ptrdiff_t byte pitch");
-    return {reinterpret_cast<const void *>(fn), (int)sizeof...(Args), Arg, FirstPlane, Planes, output, expected};
+    PlaneKernel kernel{reinterpret_cast<const void *>(fn), (int)sizeof...(Args), Arg, FirstPlane, Planes, output, expected};
+    kernel.size = {(unsigned short)sizeof(Args)...};
+    kernel.align = {(unsigned short)alignof(Args)...};
+    return kernel;
 }
 
 template<class T>

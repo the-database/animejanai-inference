@@ -145,7 +145,7 @@ def captures():
     return sum('captured updatable frame graph' in m for m in messages)
 
 # Three distinct pitched surfaces on each side. Queue three launches before inspecting any output.
-for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (3, 3)):
+for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
     ins = [surface(a.width, a.height, infmt, k, True) for k in range(3)]
     outs = [surface(ow.value, oh.value, outfmt, k, False) for k in range(3)]
     # Vary output color tags (including unset tags) across the pool. The chain uses input colorimetry.
