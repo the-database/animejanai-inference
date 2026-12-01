@@ -1,6 +1,7 @@
 // Test-only forced include for a dedicated backend build. Never ship this DLL.
 // The wrappers produce real CUDA errors; production sources stay unchanged.
 #pragma once
+#include <cuda.h>  // first, so its own macros for the driver calls below are already defined
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <cstring>
@@ -39,14 +40,14 @@ inline cudaError_t CUDARTAPI launch(cudaGraphExec_t exec, cudaStream_t stream) {
     if (fail("launch")) return cudaGetDevice(nullptr);
     return cudaGraphLaunch(exec, stream);
 }
-inline cudaError_t CUDARTAPI params(cudaGraphNode_t node, cudaKernelNodeParams *out) {
-    if (fail("nodes")) return cudaGetDevice(nullptr);
-    return cudaGraphKernelNodeGetParams(node, out);
+inline CUresult CUDAAPI params(CUgraphNode node, CUDA_KERNEL_NODE_PARAMS *out) {
+    if (fail("nodes")) return CUDA_ERROR_INVALID_VALUE;
+    return cuGraphKernelNodeGetParams(node, out);
 }
-inline cudaError_t CUDARTAPI update(cudaGraphExec_t exec, cudaGraphNode_t node, const cudaKernelNodeParams *p) {
+inline CUresult CUDAAPI update(CUgraphExec exec, CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS *p) {
     static int calls = 0;
-    if (++calls == 2 && fail("update")) return cudaGetDevice(nullptr);
-    return cudaGraphExecKernelNodeSetParams(exec, node, p);
+    if (++calls == 2 && fail("update")) return CUDA_ERROR_INVALID_VALUE;
+    return cuGraphExecKernelNodeSetParams(exec, node, p);
 }
 }
 #ifdef _WIN32
@@ -62,5 +63,7 @@ extern "C" AJI_GRAPH_TEST_EXPORT inline int aji_test_graph_last_error() { return
 #define cudaGraphInstantiate aji_graph_test::instantiate
 #define cudaStreamSynchronize aji_graph_test::sync
 #define cudaGraphLaunch aji_graph_test::launch
-#define cudaGraphKernelNodeGetParams aji_graph_test::params
-#define cudaGraphExecKernelNodeSetParams aji_graph_test::update
+#undef cuGraphKernelNodeGetParams
+#undef cuGraphExecKernelNodeSetParams
+#define cuGraphKernelNodeGetParams aji_graph_test::params
+#define cuGraphExecKernelNodeSetParams aji_graph_test::update

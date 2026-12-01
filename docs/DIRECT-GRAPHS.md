@@ -7,6 +7,15 @@ synchronizes an eager warmup. Later calls update the captured conversion nodes
 with the current device addresses and byte pitches for every input and output
 plane. The caller must keep those allocations valid until the stream completes.
 
+Those updates go through the CUDA driver API (`cuGraphKernelNodeGetParams`,
+`cuGraphExecKernelNodeSetParams`), never the runtime's kernel-node calls. The runtime
+names a kernel by its host stub and resolves it through cudart's registry, which
+keeps entries from a backend library the dispatcher unloaded with an earlier
+context. A player that makes a context per file (mpv) reloads the backend each
+time, and in 0.33.0 the runtime calls soon returned a stale stub and crashed the
+update. Each conversion node also keeps its own copy of its argument values;
+only the plane pointers and pitches change per frame.
+
 The graph belongs to the current chain configuration. Its key includes input
 and output dimensions and formats, plus input matrix, range and chroma siting.
 Postprocessing uses the input matrix and range and places subsampled output
@@ -44,6 +53,12 @@ For a mixed configuration that needs to build a TensorRT engine, pass
 The test compares each output plane's active bytes with eager execution in a
 separate process. It rotates different pitches and addresses, queues frames
 before synchronization, changes color metadata and reconfigures at the same shape.
+
+`sanity/frame_graph_reload.py` checks graphs across backend reloads: it creates,
+runs and destroys a context per size through the dispatcher (`--dispatcher
+BUILD/aji.dll`, with `--cuda-runtime`, `--conf` and `--models` as above), over
+4:2:0 and 4:4:4 outputs and portrait sizes, and fails unless every context
+captures an updatable graph without a staged fallback.
 
 To check failure handling, build a second test backend with
 `sanity/direct_graph_faults.h` forced into the `aji_trt.cpp` translation unit

@@ -1,6 +1,7 @@
 // Host-only checks for the capture key and per-plane argument rebinding.
 #include "frame_graph.h"
 #include <cstdio>
+#include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
@@ -44,5 +45,28 @@ int main()
     CHECK(args[0] == &pixels[0] && args[1] == &pixels[0] && args[6] == &pixels[0]);
     CHECK(args[2] == &next.plane[1] && args[3] == &next.stride[1]);
     CHECK(args[4] == &next.plane[2] && args[5] == &next.stride[2]);
+
+    // Argument values are kept by value and pointed at per update, so a node can move.
+    ajigraph::PlaneKernel owned{nullptr, 4, 0, 0, 1, false, true};
+    owned.size = {8, 8, 24, 4};
+    owned.align = {8, 8, 4, 4};
+    void *ptr = &pixels[2];
+    ptrdiff_t pitch = 256;
+    float csp[6] = {1, 2, 3, 4, 5, 6};
+    int width = 77;
+    void *src[4] = {&ptr, &pitch, csp, &width};
+    std::vector<ajigraph::ArgValues> nodes(1);
+    CHECK(owned.own(src, nodes[0]));
+    ptr = nullptr, pitch = 0, csp[0] = 0, width = 0;  // the source may change after the copy
+    nodes.resize(64);                                  // reallocates, moving the copy
+    ajigraph::KernelArgs moved{};
+    owned.point(nodes[0], moved.data());
+    CHECK(*(void **)moved[0] == &pixels[2] && *(ptrdiff_t *)moved[1] == 256);
+    CHECK(((float *)moved[2])[0] == 1 && ((float *)moved[2])[5] == 6 && *(int *)moved[3] == 77);
+    for (int i = 0; i < 4; ++i)
+        CHECK((unsigned char *)moved[i] >= nodes[0].bytes &&
+              (unsigned char *)moved[i] < nodes[0].bytes + sizeof(nodes[0].bytes));
+    owned.size[3] = 250;  // past the storage: refused, nothing copied
+    CHECK(!owned.own(src, nodes[1]));
     return 0;
 }

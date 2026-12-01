@@ -229,11 +229,17 @@ struct aji_ctx {
         int id_fmt = 0, id_range = -1;
     } rife;
 
+    // A caller-plane conversion node, updated through the driver API: the runtime's node
+    // parameters name kernels by host stub address, which cudart resolves through its fatbin
+    // registry. That registry outlives this DLL across an unload and reload (the dispatcher
+    // frees the backend with each context), so a later context's update could resolve stale
+    // entries and crash. The node owns its argument values too; only the plane arguments
+    // point at the caller's frame, and only for the duration of the update.
     struct FrameNode {
-        cudaGraphNode_t node{};
-        cudaKernelNodeParams params{};
+        CUgraphNode node{};
+        CUDA_KERNEL_NODE_PARAMS params{};
         ajigraph::PlaneKernel kernel{};
-        ajigraph::KernelArgs args{};
+        ajigraph::ArgValues values{};
     };
     struct FrameGraph {
         cudaGraph_t source = nullptr;
@@ -1721,24 +1727,24 @@ static bool find_frame_nodes(aji_ctx *c, const aji_frame &in, const aji_frame &o
         if (type != cudaGraphNodeTypeKernel) continue;
         CUDA_KERNEL_NODE_PARAMS driver{};
         if (cuGraphKernelNodeGetParams(node, &driver) != CUDA_SUCCESS) return false;
-        if (!driver.func && driver.kern && cuKernelGetFunction(&driver.func, driver.kern) != CUDA_SUCCESS)
+        CUfunction func = driver.func;
+        if (!func && driver.kern && cuKernelGetFunction(&func, driver.kern) != CUDA_SUCCESS)
             return false;
-        const auto it = std::find(functions.begin(), functions.end(), driver.func);
+        const auto it = std::find(functions.begin(), functions.end(), func);
         if (it == functions.end()) continue;  // model or internal resize/filter kernel
         const size_t i = it - functions.begin();
         const auto &kernel = kernels[i];
-        if (!kernel.expected || found[i]) return false;
-        aji_ctx::FrameNode binding{};
-        binding.node = node;
-        binding.kernel = kernel;
-        if (cudaGraphKernelNodeGetParams(node, &binding.params) != cudaSuccess ||
-            !binding.params.kernelParams || binding.params.extra ||
-            !kernel.matches(binding.params.kernelParams, kernel.output ? out : in))
+        if (!kernel.expected || found[i] || !driver.kernelParams || driver.extra ||
+            !kernel.matches(driver.kernelParams, kernel.output ? out : in))
             return false;
-        // The source graph owns these immutable argument values for its lifetime. Only the
-        // executable is updated, so tables, constants and the launch geometry stay valid.
-        std::copy_n(binding.params.kernelParams, kernel.nargs, binding.args.begin());
-        graph.nodes.push_back(binding);
+        graph.nodes.emplace_back();
+        auto &binding = graph.nodes.back();
+        binding.node = node;
+        binding.params = driver;  // as captured: func or kern, launch geometry, shared memory
+        binding.kernel = kernel;
+        // Copy every argument's value now, while the captured node's own storage is known to
+        // hold them, so the update never reads parameter storage it doesn't own.
+        if (!kernel.own(driver.kernelParams, binding.values)) return false;
         found[i] = true;
     }
     for (size_t i = 0; i < kernels.size(); ++i)
@@ -1758,10 +1764,12 @@ static bool infer_via_frame_graph(aji_ctx *c, const aji_frame *in, const aji_fra
     };
     if (graph.exec) {
         for (auto &node : graph.nodes) {
-            node.kernel.bind(node.args.data(), node.kernel.output ? *out : *in);
+            ajigraph::KernelArgs args{};
+            node.kernel.point(node.values, args.data());
+            node.kernel.bind(args.data(), node.kernel.output ? *out : *in);
             auto params = node.params;
-            params.kernelParams = node.args.data();
-            if (cudaGraphExecKernelNodeSetParams(graph.exec, node.node, &params) != cudaSuccess) {
+            params.kernelParams = args.data();
+            if (cuGraphExecKernelNodeSetParams((CUgraphExec)graph.exec, node.node, &params) != CUDA_SUCCESS) {
                 disable();  // discard even a partially updated exec; nothing launched for this frame
                 return false;
             }
