@@ -157,6 +157,34 @@ a TensorRT engine (or the backend has none: DirectML). Apps size a native model'
 a first run instead of guessing, and keep their TensorRT guess for the rest. `aji_image --probe`
 prints it.
 
+### Packed RGB frames and D3D11 images (for window capture: ScreenJaNai)
+
+`AJI_FMT_BGRA8` / `AJI_FMT_RGBA8` are one packed 8-bit plane, full-range RGB fed to the model as
+`byte * (1.0f/255.0f)` and written back as `rint` clamped to 0..255 with alpha 255. They go through
+`aji_infer` only (not RIFE, temporal, resize or frame-diff calls), both sides packed, the byte
+orders free. `aji_configure_any` also takes odd sizes: the chain is configured at the even size
+one larger, the pre kernel repeats the last column/row and the post kernel crops; chains with a
+resize step refuse odd sizes. `aji_configure` still refuses odd sizes, because YUV callers (mpv)
+rely on that refusal to pass odd-sized video through.
+
+`aji_d3d11_register` / `aji_infer_d3d11` take BGRA8/RGBA8 `ID3D11Texture2D`s on every Windows
+backend, with one ordering contract (D3D11 work before the call is read, D3D11 work after it sees
+the output). `aji_d3d11_caps` says whether textures must be shared:
+- **CUDA** (`aji_trt`, `aji_trtrtx`): plain textures, registered with
+  `cudaGraphicsD3D11RegisterResource`; per frame map on the stream, copy into internal linear
+  buffers, run (a CUDA graph keyed by those buffers and the formats), copy out, unmap.
+- **DirectML / Vulkan** (`aji_dml.cpp`): `SHARED | SHARED_NTHANDLE` textures, opened on the D3D12
+  device at register; `aji_infer_d3d11` is `aji_infer` on them (`cs_pre_packed8` /
+  `cs_post_packed8` in `dml_shaders.h`), then signals `out_fence` on the queue and makes the
+  caller's immediate context wait on it (`ID3D11DeviceContext4::Wait`), so no CPU wait is needed.
+  `AJI_D3D11_OUT_WAIT=cpu` waits on the CPU instead (for bisecting a driver).
+- The dispatcher wraps images and releases them when a context falls back from TensorRT-RTX to
+  TensorRT, so callers register again after every configure.
+
+Measured with ScreenJaNai at 720p (2x V3.1 Performance): RTX 5090 TensorRT 0.9 ms, Vulkan
+1.6-1.7, DirectML 2.0-2.2, the last two within 2 levels of TensorRT's output (58.6-58.9 dB);
+Intel UHD 770 DirectML ~260 ms (not real time).
+
 ### Native kernels (`src/native`, on by default; `[global] native=off` disables)
 
 `aji_trt` and `aji_trtrtx` run every model the native path recognises on hand-written CUDA

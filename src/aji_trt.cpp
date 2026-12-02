@@ -2212,6 +2212,16 @@ static bool ensure_linear(aji_ctx *c, void **buf, size_t *have, size_t n)
 }
 #endif
 
+extern "C" AJI_EXPORT int aji_d3d11_caps(aji_ctx *c)
+{
+#ifdef _WIN32
+    return c ? AJI_D3D11_IMAGES : 0;  // CUDA registers unshared textures
+#else
+    (void)c;
+    return 0;
+#endif
+}
+
 extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
                                                           int access)
 {

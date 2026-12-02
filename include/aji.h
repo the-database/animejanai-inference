@@ -64,14 +64,17 @@ enum aji_format {
                               Full-range gamma-encoded RGB, fed to the model
                               unchanged; matrix, range and siting are ignored.
                               Alpha is ignored on input and written as 255.
-                              TensorRT backends, aji_infer only; input and
-                              output must both be packed (either order).
-                              plane[0] and stride[0] 4-byte aligned. Odd
-                              sizes through aji_configure_any. Keep
-                              the same buffers from call to call: the chain
-                              is replayed as a CUDA graph captured against
-                              them, and after a few changes of buffer libaji
-                              stops capturing and launches per call.
+                              aji_infer only; input and output must both be
+                              packed (either order). Odd sizes through
+                              aji_configure_any. Easiest through the D3D11
+                              image calls below, on every Windows backend.
+                              CUDA: plane[0] is a CUdeviceptr, plane[0] and
+                              stride[0] 4-byte aligned; keep the same buffers
+                              from call to call (the chain is replayed as a
+                              CUDA graph captured against them; after a few
+                              changes of buffer it launches per call).
+                              DirectML/Vulkan: plane[0] is the shared
+                              ID3D11Texture2D, as for the other formats.
                               Additive, no API_VERSION bump. */
     AJI_FMT_RGBA8 = 8,     /* as AJI_FMT_BGRA8, in R, G, B, A order (DXGI
                               R8G8B8A8_UNORM) */
@@ -190,7 +193,7 @@ AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
  * repeating the last column/row and cropped from the output; out_w/out_h are
  * the cropped size. YUV frames of an odd size are refused at aji_infer, and odd
  * sizes are refused (AJI_ERR_SHAPE) with a chain that has a resize step.
- * aji_configure itself still refuses odd sizes. TensorRT backends; the
+ * aji_configure itself still refuses odd sizes. Every Windows backend; the
  * dispatcher falls back to aji_configure for a backend without it. Additive,
  * no API_VERSION bump. */
 AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
@@ -362,41 +365,57 @@ AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
                                      aji_frame_diff_result *out,
                                      void *cu_stream, uint64_t mark);
 
-/* ---- D3D11 textures on the TensorRT backends (additive; no API_VERSION
- * bump). Exported by the dispatcher and aji_trt / aji_trtrtx (Windows only);
- * resolve optionally. DirectML takes D3D11 textures through aji_infer and
- * returns NULL / AJI_ERR here.
+/* ---- D3D11 textures, every Windows backend (additive; no API_VERSION bump).
+ * Exported by the dispatcher and aji_trt / aji_trtrtx / aji_dml / aji_vk;
+ * resolve optionally. One contract for all of them:
  *
- * Register a caller texture once (registration is expensive), then run
- * aji_infer_d3d11 per frame. The texture must be an ID3D11Texture2D on a
- * device of the GPU libaji runs on, one mip, one array slice, format
- * DXGI_FORMAT_B8G8R8A8_UNORM or R8G8B8A8_UNORM (the frame is AJI_FMT_BGRA8
- * or AJI_FMT_RGBA8), no MSAA. access is AJI_D3D11_READ (an input) or
- * AJI_D3D11_WRITE (an output, its previous contents discarded). Unregister
- * before releasing the texture, with no aji_infer_d3d11 on it pending
- * (aji_wait on a ticket taken after the last one).
+ * Register a caller texture once, then run aji_infer_d3d11 per frame. The
+ * texture: an ID3D11Texture2D on the device passed as d3d11_device to
+ * aji_create (pass it on every backend; on CUDA it must be on the CUDA
+ * device's adapter), one mip, one array slice, no MSAA, format
+ * DXGI_FORMAT_B8G8R8A8_UNORM or R8G8B8A8_UNORM (AJI_FMT_BGRA8 / RGBA8), with
+ * the sharing flags aji_d3d11_caps asks for. access is AJI_D3D11_READ (an
+ * input) or AJI_D3D11_WRITE (an output, previous contents discarded).
+ *
+ *  - Ordering: D3D11 commands issued on the immediate context before
+ *    aji_infer_d3d11 are read by it; commands issued after it returns see the
+ *    output. No Flush and no aji_wait is needed for that. (CUDA maps and
+ *    unmaps the textures on cu_stream; DirectML/Vulkan signal a fence on the
+ *    immediate context and queue a GPU wait on it for the output.)
+ *  - Threading: aji_infer_d3d11 may use the device's immediate context
+ *    (DirectML/Vulkan do): call it on the thread that owns the context, or
+ *    turn on ID3D11Multithread protection. Register, unregister and configure
+ *    don't touch it.
+ *  - cu_stream: the CUDA stream on the CUDA backends; ignored elsewhere (NULL).
+ *  - aji_flush/aji_wait mean what they do for aji_infer. A caller needs them
+ *    only before unregistering, reconfiguring or destroying, or for timing.
+ *  - Unregister before releasing the texture (unregister waits for queued
+ *    work on DirectML/Vulkan; on CUDA, aji_wait on a ticket taken after the
+ *    last aji_infer_d3d11 first).
  *  - Register again after every aji_configure: the dispatcher may move a
  *    context from TensorRT-RTX to TensorRT there; it then releases the old
  *    backend's images, and aji_infer_d3d11 on them returns AJI_ERR.
  *  - aji_destroy releases images still registered; don't use them after it.
- *  - libaji maps and unmaps on the CUDA stream, not on the D3D11 immediate
- *    context, so these calls may run on another thread than the caller's D3D11
- *    work, but the textures must not be written by the caller between the
- *    D3D11 submission it wants read and the aji_infer_d3d11 call.
- *  - The first call after aji_configure is slow: it runs the chain once and
- *    captures it as a CUDA graph, which later calls replay. */
+ *  - The first call after aji_configure is slow (CUDA: the graph capture;
+ *    DirectML/Vulkan: shader compiles). */
 typedef struct aji_d3d11_image aji_d3d11_image;
 enum { AJI_D3D11_READ = 1, AJI_D3D11_WRITE = 2 };
+
+/* aji_d3d11_caps bits. AJI_D3D11_IMAGES: the image calls work on this
+ * context. AJI_D3D11_SHARED: textures MUST be created with
+ * D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+ * (DirectML/Vulkan open them on their D3D12 device); without it they must
+ * NOT be shared (CUDA registers plain textures). Query after aji_create. */
+enum { AJI_D3D11_IMAGES = 1, AJI_D3D11_SHARED = 2 };
+AJI_EXPORT int aji_d3d11_caps(aji_ctx *c);
 
 AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
                                                int access);
 AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img);
 
 /* aji_infer from one registered texture into another: sizes must match the
- * last aji_configure()'s input and output. Maps both on cu_stream (so D3D11
- * work issued on the device before this call is complete before libaji reads
- * the input), runs the chain and unmaps (so D3D11 work issued after this
- * call sees the output). Enqueues like aji_infer; tickets work the same. */
+ * last aji_configure()/aji_configure_any()'s input and output (the caller's
+ * sizes). Enqueues like aji_infer; tickets work the same. */
 AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
                                aji_d3d11_image *out, void *cu_stream);
 

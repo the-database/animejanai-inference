@@ -63,6 +63,7 @@ struct aji_backend {
     int (*frame_diff_marked)(aji_ctx *, const aji_frame *, const aji_frame *,
                              aji_frame_diff_result *, void *, uint64_t);
     uint64_t (*d3d11_mark)(aji_ctx *);
+    int (*d3d11_caps)(aji_ctx *);  // optional
     aji_d3d11_image *(*d3d11_register)(aji_ctx *, void *, int);
     void (*d3d11_unregister)(aji_ctx *, aji_d3d11_image *);
     int (*infer_d3d11)(aji_ctx *, aji_d3d11_image *, aji_d3d11_image *, void *);
@@ -248,8 +249,10 @@ static bool load_backend(const char *stem, aji_backend *be,
     // DirectML only; the forwarders below stand in for the rest
     *(void **)&be->frame_diff_marked = lib_sym(be->lib, "aji_frame_diff_marked");
     *(void **)&be->d3d11_mark = lib_sym(be->lib, "aji_d3d11_mark");
-    // TensorRT backends on Windows only
+    // odd sizes for packed RGB frames (optional)
     *(void **)&be->configure_any = lib_sym(be->lib, "aji_configure_any");
+    // D3D11 images: every Windows backend that has them (optional)
+    *(void **)&be->d3d11_caps = lib_sym(be->lib, "aji_d3d11_caps");
     *(void **)&be->d3d11_register = lib_sym(be->lib, "aji_d3d11_register");
     *(void **)&be->d3d11_unregister = lib_sym(be->lib, "aji_d3d11_unregister");
     *(void **)&be->infer_d3d11 = lib_sym(be->lib, "aji_infer_d3d11");
@@ -611,6 +614,14 @@ extern "C" AJI_EXPORT uint64_t aji_d3d11_mark(aji_ctx *c)
     if (!c || !c->be.d3d11_mark)
         return 0;
     return c->be.d3d11_mark(c->inner);
+}
+
+extern "C" AJI_EXPORT int aji_d3d11_caps(aji_ctx *c)
+{
+    if (!c || !c->be.d3d11_register)
+        return 0;
+    // a backend from before the query: only CUDA had the image calls
+    return c->be.d3d11_caps ? c->be.d3d11_caps(c->inner) : AJI_D3D11_IMAGES;
 }
 
 extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
