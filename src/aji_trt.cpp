@@ -43,6 +43,10 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#include <d3d11.h>
+#include <cuda_d3d11_interop.h>
+#endif
 #include <NvInfer.h>
 
 #include "aji.h"
@@ -257,6 +261,17 @@ struct aji_ctx {
     ajigraph::FrameKey graph_key{};
     bool graphs_enabled = true, update_ok = true, staged_ok = true;
     cudaGraphExec_t staged_exec = nullptr;
+    // Packed RGB frames (AJI_FMT_BGRA8/RGBA8): one graph captured against the
+    // caller's plane pointers, replayed while they stay the same (always, for
+    // aji_infer_d3d11's own buffers). Callers that rotate buffers fall back to
+    // plain launches after a few recaptures.
+    cudaGraphExec_t packed_exec = nullptr;
+    void *packed_key[4] = {};
+    int packed_recaptures = 0;
+    bool packed_graph_ok = true;
+    // aji_infer_d3d11's linear copies of the mapped textures
+    void *d3d_in = nullptr, *d3d_out = nullptr;
+    size_t d3d_in_bytes = 0, d3d_out_bytes = 0;
     void *stage_in = nullptr, *stage_out = nullptr;
     size_t stage_in_bytes = 0, stage_out_bytes = 0;
 
@@ -493,6 +508,9 @@ void reset_chain_graphs(aji_ctx *c)
     c->frame_graph.clear();
     if (c->staged_exec) cudaGraphExecDestroy(c->staged_exec);
     c->staged_exec = nullptr;
+    if (c->packed_exec) cudaGraphExecDestroy(c->packed_exec);
+    c->packed_exec = nullptr;
+    memset(c->packed_key, 0, sizeof(c->packed_key));
     if (c->stage_in) cudaFree(c->stage_in);
     if (c->stage_out) cudaFree(c->stage_out);
     c->stage_in = c->stage_out = nullptr;
@@ -1928,6 +1946,73 @@ static bool infer_via_staged_graph(aji_ctx *c, const aji_frame *in,
     return true;
 }
 
+// Packed RGB: capture the chain against the frames' own pointers and replay
+// it while they repeat. Returns true if the frame was handled (*ret holds the
+// status); false means run the plain path.
+static bool infer_via_packed_graph(aji_ctx *c, const aji_frame *in,
+                                   const aji_frame *out, cudaStream_t stream,
+                                   int *ret)
+{
+    void *key[4] = {in->plane[0], (void *)in->stride[0], out->plane[0],
+                    (void *)out->stride[0]};
+    if (c->packed_exec && memcmp(key, c->packed_key, sizeof(key)) == 0) {
+        if (cudaGraphLaunch(c->packed_exec, stream) == cudaSuccess) {
+            *ret = AJI_OK;
+            return true;
+        }
+        cudaGetLastError();
+        c->packed_graph_ok = false;
+        return false;
+    }
+    if (c->packed_exec) {
+        // New pointers: the old graph may still be running on the stream.
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            c->set_error("could not drain the packed frame graph");
+            *ret = AJI_ERR_CUDA;
+            return true;
+        }
+        cudaGraphExecDestroy(c->packed_exec);
+        c->packed_exec = nullptr;
+        if (++c->packed_recaptures > 3) {
+            c->packed_graph_ok = false;
+            c->verbose("packed frames change buffers every call; per-call launches");
+            return false;
+        }
+    }
+    // Warmup: lazy allocations happen here, so the capture is allocation-free.
+    *ret = run_chain(c, in, out, stream);
+    if (*ret != AJI_OK)
+        return true;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        c->set_error("packed CUDA graph warmup failed");
+        *ret = AJI_ERR_CUDA;
+        return true;
+    }
+    cudaGraph_t graph = nullptr;
+    bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) {
+        ok = run_chain(c, in, out, stream) == AJI_OK;
+        const cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+        ok = ok && ce == cudaSuccess && graph;
+    }
+    if (ok)
+        ok = cudaGraphInstantiate(&c->packed_exec, graph, 0) == cudaSuccess;
+    if (graph)
+        cudaGraphDestroy(graph);
+    if (ok) {
+        memcpy(c->packed_key, key, sizeof(key));
+        c->verbose("packed RGB chain captured as a CUDA graph");
+    } else {
+        if (c->packed_exec) cudaGraphExecDestroy(c->packed_exec);
+        c->packed_exec = nullptr;
+        cudaGetLastError();
+        c->errbuf[0] = '\0';
+        c->packed_graph_ok = false;
+        c->verbose("CUDA graph capture unavailable for packed frames; per-call launches");
+    }
+    return true;  // the warmup already wrote this frame's output
+}
+
 extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                                     const aji_frame *out, void *cu_stream)
 {
@@ -1942,7 +2027,13 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                      "aji_ingest + aji_infer_seq");
         return AJI_ERR;
     }
-    if (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
+    const bool packed = aji_format_is_packed_rgb(in->format);
+    if (packed != aji_format_is_packed_rgb(out->format)) {
+        c->set_error("packed RGB frames (bgra8/rgba8) need packed RGB on both "
+                     "sides (input %d, output %d)", in->format, out->format);
+        return AJI_ERR_FORMAT;
+    }
+    if (!packed && in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
         !aji_format_is_444(in->format)) {
         c->set_error("unsupported input format %d", in->format);
         return AJI_ERR_FORMAT;
@@ -1950,7 +2041,7 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     // Output is independent of input: any 4:2:0 (NV12/P010) or 4:4:4
     // (planar 4:4:4). The post-kernel quantizes to the output format's depth,
     // so NV12->P010 (8-bit source, 10-bit output) and P010->NV12 are on-GPU.
-    if (out->format != AJI_FMT_NV12 && out->format != AJI_FMT_P010 &&
+    if (!packed && out->format != AJI_FMT_NV12 && out->format != AJI_FMT_P010 &&
         !aji_format_is_444(out->format)) {
         c->set_error("unsupported output format %d (nv12/p010/planar 444)",
                      out->format);
@@ -1970,6 +2061,15 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
         return AJI_ERR_CUDA;
     }
     cudaStream_t stream = (cudaStream_t)cu_stream;
+
+    if (packed) {
+        int ret;
+        if (c->graphs_enabled && c->packed_graph_ok && stream &&
+            stream != cudaStreamLegacy && stream != cudaStreamPerThread &&
+            infer_via_packed_graph(c, in, out, stream, &ret))
+            return ret;
+        return run_chain(c, in, out, stream);
+    }
 
     if (c->graphs_enabled) {
         const auto key = ajigraph::frame_key(*in, *out);
@@ -1994,10 +2094,182 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     return run_chain(c, in, out, stream);
 }
 
+// ---- D3D11 textures (aji.h: aji_d3d11_register / aji_infer_d3d11).
+struct aji_d3d11_image {
+#ifdef _WIN32
+    cudaGraphicsResource_t res = nullptr;
+#endif
+    int width = 0, height = 0, format = 0, access = 0;
+};
+
+#ifdef _WIN32
+static bool ensure_linear(aji_ctx *c, void **buf, size_t *have, size_t n)
+{
+    if (*buf && *have >= n)
+        return true;
+    cudaFree(*buf);
+    *buf = nullptr;
+    *have = 0;
+    if (cudaMalloc(buf, n) != cudaSuccess) {
+        *buf = nullptr;
+        c->set_error("cudaMalloc(%zu) failed for a D3D11 frame copy", n);
+        return false;
+    }
+    *have = n;
+    return true;
+}
+#endif
+
+extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
+                                                          int access)
+{
+    if (!c)
+        return nullptr;
+#ifdef _WIN32
+    if (!texture || (access != AJI_D3D11_READ && access != AJI_D3D11_WRITE)) {
+        c->set_error("aji_d3d11_register: need a texture and AJI_D3D11_READ or _WRITE");
+        return nullptr;
+    }
+    auto *tex = (ID3D11Texture2D *)texture;
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    int format = 0;
+    if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) format = AJI_FMT_BGRA8;
+    else if (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) format = AJI_FMT_RGBA8;
+    if (!format || d.MipLevels != 1 || d.ArraySize != 1 || d.SampleDesc.Count != 1) {
+        c->set_error("aji_d3d11_register: texture must be B8G8R8A8_UNORM or "
+                     "R8G8B8A8_UNORM, one mip, one slice, no MSAA (format %d, "
+                     "mips %u, slices %u, samples %u)", (int)d.Format, d.MipLevels,
+                     d.ArraySize, d.SampleDesc.Count);
+        return nullptr;
+    }
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return nullptr;
+    }
+    auto img = std::make_unique<aji_d3d11_image>();
+    cudaError_t e = cudaGraphicsD3D11RegisterResource(&img->res, tex,
+                                                      cudaGraphicsRegisterFlagsNone);
+    if (e == cudaSuccess)
+        e = cudaGraphicsResourceSetMapFlags(img->res, access == AJI_D3D11_READ
+                                            ? cudaGraphicsMapFlagsReadOnly
+                                            : cudaGraphicsMapFlagsWriteDiscard);
+    if (e != cudaSuccess) {
+        if (img->res) cudaGraphicsUnregisterResource(img->res);
+        cudaGetLastError();
+        c->set_error("cudaGraphicsD3D11RegisterResource failed: %s (is the D3D11 "
+                     "device on this GPU?)", cudaGetErrorString(e));
+        return nullptr;
+    }
+    img->width = (int)d.Width;
+    img->height = (int)d.Height;
+    img->format = format;
+    img->access = access;
+    return img.release();
+#else
+    (void)texture; (void)access;
+    c->set_error("aji_d3d11_register: Windows only");
+    return nullptr;
+#endif
+}
+
+extern "C" AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img)
+{
+    if (!c || !img)
+        return;
+#ifdef _WIN32
+    CtxGuard guard(c->cu_ctx);
+    if (img->res)
+        cudaGraphicsUnregisterResource(img->res);
+#endif
+    delete img;
+}
+
+extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
+                                          aji_d3d11_image *out, void *cu_stream)
+{
+    if (!c || !in || !out || in == out)
+        return AJI_ERR;
+#ifdef _WIN32
+    if (in->access != AJI_D3D11_READ || out->access != AJI_D3D11_WRITE) {
+        c->set_error("aji_infer_d3d11: input must be registered for reading, "
+                     "output for writing");
+        return AJI_ERR;
+    }
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return AJI_ERR_CUDA;
+    }
+    cudaStream_t stream = (cudaStream_t)cu_stream;
+    const size_t in_pitch = (size_t)in->width * 4, out_pitch = (size_t)out->width * 4;
+    if (!ensure_linear(c, &c->d3d_in, &c->d3d_in_bytes, in_pitch * in->height) ||
+        !ensure_linear(c, &c->d3d_out, &c->d3d_out_bytes, out_pitch * out->height))
+        return AJI_ERR_CUDA;
+
+    cudaGraphicsResource_t res[2] = {in->res, out->res};
+    cudaError_t e = cudaGraphicsMapResources(2, res, stream);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        c->set_error("cudaGraphicsMapResources failed: %s", cudaGetErrorString(e));
+        return AJI_ERR_CUDA;
+    }
+    cudaArray_t ain = nullptr, aout = nullptr;
+    e = cudaGraphicsSubResourceGetMappedArray(&ain, in->res, 0, 0);
+    if (e == cudaSuccess)
+        e = cudaGraphicsSubResourceGetMappedArray(&aout, out->res, 0, 0);
+    if (e == cudaSuccess)
+        e = cudaMemcpy2DFromArrayAsync(c->d3d_in, in_pitch, ain, 0, 0, in_pitch,
+                                       in->height, cudaMemcpyDeviceToDevice, stream);
+    int ret = AJI_OK;
+    if (e != cudaSuccess) {
+        c->set_error("reading the D3D11 input failed: %s", cudaGetErrorString(e));
+        ret = AJI_ERR_CUDA;
+    } else {
+        aji_frame fi{}, fo{};
+        fi.width = in->width; fi.height = in->height; fi.format = in->format;
+        fi.plane[0] = c->d3d_in; fi.stride[0] = (ptrdiff_t)in_pitch;
+        fo.width = out->width; fo.height = out->height; fo.format = out->format;
+        fo.plane[0] = c->d3d_out; fo.stride[0] = (ptrdiff_t)out_pitch;
+        ret = aji_infer(c, &fi, &fo, stream);
+        if (ret == AJI_OK) {
+            e = cudaMemcpy2DToArrayAsync(aout, 0, 0, c->d3d_out, out_pitch, out_pitch,
+                                         out->height, cudaMemcpyDeviceToDevice, stream);
+            if (e != cudaSuccess) {
+                c->set_error("writing the D3D11 output failed: %s", cudaGetErrorString(e));
+                ret = AJI_ERR_CUDA;
+            }
+        }
+    }
+    e = cudaGraphicsUnmapResources(2, res, stream);
+    if (e != cudaSuccess && ret == AJI_OK) {
+        c->set_error("cudaGraphicsUnmapResources failed: %s", cudaGetErrorString(e));
+        ret = AJI_ERR_CUDA;
+    }
+    cudaGetLastError();
+    return ret;
+#else
+    (void)cu_stream;
+    c->set_error("aji_infer_d3d11: Windows only");
+    return AJI_ERR;
+#endif
+}
+
 // Source frame -> fp16 NCHW RGB in dst (the chain's first buffer).
 static int run_pre(aji_ctx *c, const aji_frame *in, void *dst,
                    cudaStream_t stream)
 {
+    if (aji_format_is_packed_rgb(in->format)) {
+        int perr = aji_run_pre_packed8(in->format, in->width, in->height,
+                                       in->plane[0], in->stride[0], dst, stream);
+        if (perr) {
+            c->set_error("packed pre-kernel failed: %s",
+                         cudaGetErrorString((cudaError_t)perr));
+            return AJI_ERR_CUDA;
+        }
+        return AJI_OK;
+    }
     const aji_csp csp = make_csp(in);
 
     // 4:4:4 input is already full-resolution: pure matrix convert, no chroma
@@ -2142,6 +2414,16 @@ static int run_steps(aji_ctx *c, size_t first, size_t last, int *cur,
 static int run_post(aji_ctx *c, int matrix, int range, const void *src,
                     int cw, int ch, const aji_frame *out, cudaStream_t stream)
 {
+    if (aji_format_is_packed_rgb(out->format)) {
+        int perr = aji_run_post_packed8(out->format, cw, ch, src, out->plane[0],
+                                        out->stride[0], stream);
+        if (perr) {
+            c->set_error("packed post-kernel failed: %s",
+                         cudaGetErrorString((cudaError_t)perr));
+            return AJI_ERR_CUDA;
+        }
+        return AJI_OK;
+    }
     if (aji_format_is_444(out->format)) {
         // full-resolution chroma: pure matrix + output-depth quantize, no
         // resampling and no plan (this exceeds the reference pipeline,
@@ -3277,6 +3559,8 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
             cudaFree(b);
         cudaFree(c->fd_acc);
         cudaFreeHost(c->fd_host);
+        cudaFree(c->d3d_in);
+        cudaFree(c->d3d_out);
         rife_teardown(c);
         temporal_teardown(c);
         c->engines.clear();

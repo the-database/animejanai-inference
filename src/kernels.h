@@ -74,6 +74,13 @@ int aji_run_pre444(int w, int h,
                    const void *cr_plane, ptrdiff_t cr_stride,
                    const aji_csp *csp, void *dst_f16, void *stream);
 
+/* AJI_FMT_BGRA8 / AJI_FMT_RGBA8 (one packed plane) <-> fp16 NCHW RGB in
+ * [0, 1]: a scale only, no matrix or plan. Output alpha is 255. */
+int aji_run_pre_packed8(int format, int w, int h, const void *src,
+                        ptrdiff_t stride, void *dst_f16, void *stream);
+int aji_run_post_packed8(int format, int w, int h, const void *src_f16,
+                         void *dst, ptrdiff_t stride, void *stream);
+
 /* Spline36 resize of fp16 NCHW RGB (3 planes), plan's SWxSH -> DWxDH. */
 int aji_run_resize(aji_plan *p, const void *src_f16, void *dst_f16,
                    void *stream);

@@ -61,6 +61,9 @@ struct aji_backend {
     int (*frame_diff_marked)(aji_ctx *, const aji_frame *, const aji_frame *,
                              aji_frame_diff_result *, void *, uint64_t);
     uint64_t (*d3d11_mark)(aji_ctx *);
+    aji_d3d11_image *(*d3d11_register)(aji_ctx *, void *, int);
+    void (*d3d11_unregister)(aji_ctx *, aji_d3d11_image *);
+    int (*infer_d3d11)(aji_ctx *, aji_d3d11_image *, aji_d3d11_image *, void *);
     int (*poll)(aji_ctx *);
     int (*infer_rife)(aji_ctx *, const aji_frame *, const aji_frame *,
                       double, const aji_frame *, void *);
@@ -226,6 +229,10 @@ static bool load_backend(const char *stem, aji_backend *be,
     // DirectML only; the forwarders below stand in for the rest
     *(void **)&be->frame_diff_marked = lib_sym(be->lib, "aji_frame_diff_marked");
     *(void **)&be->d3d11_mark = lib_sym(be->lib, "aji_d3d11_mark");
+    // TensorRT backends on Windows only
+    *(void **)&be->d3d11_register = lib_sym(be->lib, "aji_d3d11_register");
+    *(void **)&be->d3d11_unregister = lib_sym(be->lib, "aji_d3d11_unregister");
+    *(void **)&be->infer_d3d11 = lib_sym(be->lib, "aji_infer_d3d11");
     SYM(temporal_radius, "aji_temporal_radius");
     SYM(ingest,       "aji_ingest");
     SYM(infer_seq,    "aji_infer_seq");
@@ -569,6 +576,28 @@ extern "C" AJI_EXPORT uint64_t aji_d3d11_mark(aji_ctx *c)
     if (!c || !c->be.d3d11_mark)
         return 0;
     return c->be.d3d11_mark(c->inner);
+}
+
+extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
+                                                          int access)
+{
+    if (!c || !c->be.d3d11_register)
+        return nullptr;
+    return c->be.d3d11_register(c->inner, texture, access);
+}
+
+extern "C" AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img)
+{
+    if (c && img && c->be.d3d11_unregister)
+        c->be.d3d11_unregister(c->inner, img);
+}
+
+extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
+                                          aji_d3d11_image *out, void *cu_stream)
+{
+    if (!c || !c->be.infer_d3d11)
+        return AJI_ERR;
+    return c->be.infer_d3d11(c->inner, in, out, cu_stream);
 }
 
 // A backend without marks (TensorRT) needs none: the plain call, with its

@@ -59,7 +59,22 @@ enum aji_format {
                               YUV->RGB matrix; output is 4:2:0. */
     AJI_FMT_YUV444P10MSB = 5, /* 10-bit-in-16 (MSB) planar 4:4:4, CUDA */
     AJI_FMT_YUV444P12MSB = 6, /* 12-bit-in-16 (MSB) planar 4:4:4, CUDA */
+    AJI_FMT_BGRA8 = 7,     /* packed 8-bit B, G, R, A (DXGI B8G8R8A8_UNORM, a
+                              captured window). One plane: plane[0], stride[0].
+                              Full-range gamma-encoded RGB, fed to the model
+                              unchanged; matrix, range and siting are ignored.
+                              Alpha is ignored on input and written as 255.
+                              TensorRT backends, aji_infer only; input and
+                              output must both be packed (either order).
+                              Additive, no API_VERSION bump. */
+    AJI_FMT_RGBA8 = 8,     /* as AJI_FMT_BGRA8, in R, G, B, A order (DXGI
+                              R8G8B8A8_UNORM) */
 };
+
+static inline int aji_format_is_packed_rgb(int format)
+{
+    return format == AJI_FMT_BGRA8 || format == AJI_FMT_RGBA8;
+}
 
 static inline int aji_format_is_444(int format)
 {
@@ -329,6 +344,36 @@ AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
                                      const aji_frame *b,
                                      aji_frame_diff_result *out,
                                      void *cu_stream, uint64_t mark);
+
+/* ---- D3D11 textures on the TensorRT backends (additive; no API_VERSION
+ * bump). Exported by the dispatcher and aji_trt / aji_trtrtx (Windows only);
+ * resolve optionally. DirectML takes D3D11 textures through aji_infer and
+ * returns NULL / AJI_ERR here.
+ *
+ * Register a caller texture once (registration is expensive), then run
+ * aji_infer_d3d11 per frame. The texture must be an ID3D11Texture2D on a
+ * device of the GPU libaji runs on, one mip, one array slice, format
+ * DXGI_FORMAT_B8G8R8A8_UNORM or R8G8B8A8_UNORM (the frame is AJI_FMT_BGRA8
+ * or AJI_FMT_RGBA8), no MSAA. access is AJI_D3D11_READ (an input) or
+ * AJI_D3D11_WRITE (an output, its previous contents discarded). Unregister
+ * before releasing the texture, with no aji_infer_d3d11 on it pending
+ * (aji_wait on a ticket taken after the last one). Register after
+ * aji_configure: the dispatcher may move a context from TensorRT-RTX to
+ * TensorRT there, and images belong to the backend that registered them. */
+typedef struct aji_d3d11_image aji_d3d11_image;
+enum { AJI_D3D11_READ = 1, AJI_D3D11_WRITE = 2 };
+
+AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
+                                               int access);
+AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img);
+
+/* aji_infer from one registered texture into another: sizes must match the
+ * last aji_configure()'s input and output. Maps both on cu_stream (so D3D11
+ * work issued on the device before this call is complete before libaji reads
+ * the input), runs the chain and unmaps (so D3D11 work issued after this
+ * call sees the output). Enqueues like aji_infer; tickets work the same. */
+AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
+                               aji_d3d11_image *out, void *cu_stream);
 
 /* ---- Held-frame reuse: the decision engine (additive; no API_VERSION bump).
  * Exported by the dispatcher (aji.dll / libaji.so) only; resolve optionally.
