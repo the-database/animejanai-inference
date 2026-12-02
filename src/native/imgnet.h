@@ -48,9 +48,11 @@ public:
         return cudaErrorNotSupported;
     }
     // Emit rows [r0, r1) from the w x h input tile. Graph replay skips the host body() call,
-    // so the caller supplies its tile dimensions. Both row bounds use the input granularity
-    // and the strip is at most tail_rows() rows. Output is three NCHW planes of width
-    // w * scale() and height (r1 - r0) * scale().
+    // so the caller supplies its tile dimensions and tail() cannot check them: the caller must
+    // have run body(), or replayed a graph captured from it, at the same w x h since the buffers
+    // were last overwritten; otherwise the output is undefined. Both row bounds use the input
+    // granularity and the strip is at most tail_rows() rows. Output is three NCHW planes of
+    // width w * scale() and height (r1 - r0) * scale().
     virtual cudaError_t tail(int w, int h, int r0, int r1, void *out, bool out_f32, cudaStream_t s)
     {
         (void)w, (void)h, (void)r0, (void)r1, (void)out, (void)out_f32, (void)s;
