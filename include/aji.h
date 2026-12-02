@@ -380,8 +380,11 @@ AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
  *  - Ordering: D3D11 commands issued on the immediate context before
  *    aji_infer_d3d11 are read by it; commands issued after it returns see the
  *    output. No Flush and no aji_wait is needed for that. (CUDA maps and
- *    unmaps the textures on cu_stream; DirectML/Vulkan signal a fence on the
- *    immediate context and queue a GPU wait on it for the output.)
+ *    unmaps the textures on cu_stream; DirectML/Vulkan flush the immediate
+ *    context, signal a fence on it, and queue a GPU wait on it for the
+ *    output, so everything queued on that context after the call, from any
+ *    thread, waits for the upscale. AJI_D3D11_OUT_WAIT=cpu makes them wait
+ *    on the CPU instead, for bisecting a driver.)
  *  - Threading: aji_infer_d3d11 may use the device's immediate context
  *    (DirectML/Vulkan do): call it on the thread that owns the context, or
  *    turn on ID3D11Multithread protection. Register, unregister and configure

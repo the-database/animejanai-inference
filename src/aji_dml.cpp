@@ -2151,15 +2151,16 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     CloseHandle(fh);
     // aji_infer_d3d11's output hand-off, the other direction
     fh = NULL;
+    // (optional: without it there are no D3D11 images; aji_d3d11_caps says so)
     if (FAILED(c->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&c->out_fence))) ||
         FAILED(c->dev->CreateSharedHandle(c->out_fence.Get(), NULL, GENERIC_ALL, NULL, &fh)) ||
         FAILED(dev11_5->OpenSharedFence(fh, IID_PPV_ARGS(&c->out_fence11)))) {
-        if (fh)
-            CloseHandle(fh);
-        c->set_error("shared output fence D3D12->D3D11 setup failed");
-        return nullptr;
+        c->out_fence.Reset();
+        c->out_fence11.Reset();
+        c->verbose("shared output fence D3D12->D3D11 setup failed: no D3D11 images");
     }
-    CloseHandle(fh);
+    if (fh)
+        CloseHandle(fh);
 
 #ifdef AJI_VULKAN
     // Vulkan on the adapter the player renders on, and the handoff fence. Any
@@ -2803,6 +2804,8 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
     // (re)build staging + plans on format/dim changes
     const int skey[4] = {in->format, out_fw, in->width, in->height};
     if (memcmp(skey, c->stage_key, sizeof(skey)) != 0) {
+        if (c->stage_key[0])  // frames still queued may use the old buffers
+            drain_queue(c, 10000);
         c->in_pitch = align256((uint32_t)(in->width * bpp));
         c->out_pitch = align256((uint32_t)(out_fw * bpp));
         c->in_y = make_buffer(c->dev.Get(),
@@ -2851,6 +2854,11 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
         return AJI_ERR;
     if (!tex_covers(c, in_tex, in->width, in->height, "input frame"))
         return AJI_ERR_SHAPE;
+    if (packed && in_tex->GetDesc().Format != plane_fmt(in->format, 0)) {
+        c->set_error("input texture format %d does not match frame format %d",
+                     (int)in_tex->GetDesc().Format, in->format);
+        return AJI_ERR_FORMAT;
+    }
     const UINT in_sub = (UINT)(intptr_t)in->plane[1];
 
     // input-ready handoff: D3D11's queued work (the caller's copy into
@@ -2969,6 +2977,11 @@ static int run_post(aji_ctx *c, int format, int matrix, int range, int cur,
         return AJI_ERR;
     if (packed && !tex_covers(c, out_tex, out->width, out->height, "output frame"))
         return AJI_ERR_SHAPE;
+    if (packed && out_tex->GetDesc().Format != plane_fmt(format, 0)) {
+        c->set_error("output texture format %d does not match frame format %d",
+                     (int)out_tex->GetDesc().Format, format);
+        return AJI_ERR_FORMAT;
+    }
     const UINT out_sub = (UINT)(intptr_t)out->plane[1];
 
     Recorder r{c};
@@ -4452,7 +4465,7 @@ extern "C" AJI_EXPORT int aji_d3d11_caps(aji_ctx *c)
 #ifdef AJI_VULKAN
     if (c && c->vkv) return 0;  // a Vulkan-frames context takes VkImages
 #endif
-    return c ? (AJI_D3D11_IMAGES | AJI_D3D11_SHARED) : 0;
+    return c && c->out_fence11 ? (AJI_D3D11_IMAGES | AJI_D3D11_SHARED) : 0;
 }
 
 extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture, int access)
@@ -4467,6 +4480,11 @@ extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *text
 #endif
     if (!texture || (access != AJI_D3D11_READ && access != AJI_D3D11_WRITE)) {
         c->set_error("aji_d3d11_register: need a texture and AJI_D3D11_READ or _WRITE");
+        return nullptr;
+    }
+    if (!c->out_fence11) {
+        c->set_error("aji_d3d11_register: no D3D11 images on this context (the shared output "
+                     "fence could not be created)");
         return nullptr;
     }
     auto *tex = (ID3D11Texture2D *)texture;
@@ -4525,7 +4543,11 @@ extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in, aji_d
         c->set_error("aji_infer_d3d11: input must be registered for reading, output for writing");
         return AJI_ERR;
     }
-    if (!c->active || in->width != c->user_in_w || in->height != c->user_in_h ||
+    if (!c->active) {
+        c->set_error("aji_infer_d3d11 without an active configuration");
+        return AJI_ERR;
+    }
+    if (in->width != c->user_in_w || in->height != c->user_in_h ||
         out->width != c->user_out_w || out->height != c->user_out_h) {
         c->set_error("aji_infer_d3d11: images %dx%d->%dx%d do not match the configured "
                      "%dx%d->%dx%d", in->width, in->height, out->width, out->height,
@@ -4553,7 +4575,9 @@ extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in, aji_d
         const char *e = getenv("AJI_D3D11_OUT_WAIT");
         return e && !strcmp(e, "cpu");
     }();
-    if (cpu_wait)
+    // a removed device may never signal the shared fence: don't leave the
+    // caller's context waiting on it
+    if (cpu_wait || FAILED(c->dev->GetDeviceRemovedReason()))
         return aji_wait(c, aji_flush(c, nullptr));
     c->out_val++;
     if (FAILED(c->queue->Signal(c->out_fence.Get(), c->out_val)) ||
