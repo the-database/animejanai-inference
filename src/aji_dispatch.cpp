@@ -44,6 +44,7 @@ struct aji_backend {
     aji_ctx *(*create)(const aji_create_params *);
     int (*set_slot)(aji_ctx *, int);
     int (*configure)(aji_ctx *, int, int, double, int *, int *);
+    int (*configure_any)(aji_ctx *, int, int, double, int *, int *);  // optional
     int (*infer)(aji_ctx *, const aji_frame *, const aji_frame *, void *);
     uint64_t (*flush)(aji_ctx *, void *);
     int (*done)(aji_ctx *, uint64_t);
@@ -248,6 +249,7 @@ static bool load_backend(const char *stem, aji_backend *be,
     *(void **)&be->frame_diff_marked = lib_sym(be->lib, "aji_frame_diff_marked");
     *(void **)&be->d3d11_mark = lib_sym(be->lib, "aji_d3d11_mark");
     // TensorRT backends on Windows only
+    *(void **)&be->configure_any = lib_sym(be->lib, "aji_configure_any");
     *(void **)&be->d3d11_register = lib_sym(be->lib, "aji_d3d11_register");
     *(void **)&be->d3d11_unregister = lib_sym(be->lib, "aji_d3d11_unregister");
     *(void **)&be->infer_d3d11 = lib_sym(be->lib, "aji_infer_d3d11");
@@ -466,6 +468,20 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     if (r == AJI_ERR_ENGINE && c->rtx) {
         fall_back_to_trt(c, "engine");
         r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
+    }
+    return r;
+}
+
+extern "C" AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                            int *out_w, int *out_h)
+{
+    if (!c->be.configure_any)  // a backend without odd sizes: even sizes as usual
+        return aji_configure(c, w, h, fps, out_w, out_h);
+    int r = c->be.configure_any(c->inner, w, h, fps, out_w, out_h);
+    if (r == AJI_ERR_ENGINE && c->rtx) {  // as aji_configure
+        fall_back_to_trt(c, "engine");
+        r = c->be.configure_any ? c->be.configure_any(c->inner, w, h, fps, out_w, out_h)
+                                : c->be.configure(c->inner, w, h, fps, out_w, out_h);
     }
     return r;
 }

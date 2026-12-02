@@ -1253,11 +1253,28 @@ extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
 
 static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h);
 
-// Odd sizes: configure the even size one larger and remember the caller's, so
-// packed RGB frames are edge-padded in and cropped out (YUV frames of an odd
-// size don't match the configured size and are refused, as before).
+// aji_configure: even sizes only, as always (YUV callers rely on the refusal
+// to pass odd-sized video through).
 extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                                         int *out_w, int *out_h)
+{
+    if (!c || w < 2 || h < 2 || (w & 1) || (h & 1))
+        return AJI_ERR_SHAPE;
+    const int r = configure_even(c, w, h, fps, out_w, out_h);
+    if (r >= 0) {
+        c->user_in_w = c->in_w;
+        c->user_in_h = c->in_h;
+        c->user_out_w = c->out_w;
+        c->user_out_h = c->out_h;
+    }
+    return r;
+}
+
+// aji_configure_any: odd sizes too, for packed RGB frames. Configure the even
+// size one larger and remember the caller's, so frames are edge-padded in and
+// cropped out.
+extern "C" AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                            int *out_w, int *out_h)
 {
     if (!c || w < 2 || h < 2)
         return AJI_ERR_SHAPE;
@@ -1270,8 +1287,13 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     c->user_in_h = c->in_h;
     c->user_out_w = c->out_w;
     c->user_out_h = c->out_h;
+    bool resizes = false;
+    for (const Step &st : c->steps)
+        resizes = resizes || st.kind == Step::RESIZE;
     if (pw != w || ph != h) {
-        if (r == 1 && (c->in_w != pw || c->in_h != ph)) {
+        // a resize would blend the padding into the picture, and its output
+        // size isn't a whole multiple of the input's
+        if (r == 1 && (c->in_w != pw || c->in_h != ph || resizes)) {
             c->active = false;
             c->set_error("odd sizes (%dx%d) need a chain without a resize before the "
                          "upscale", w, h);

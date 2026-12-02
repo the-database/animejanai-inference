@@ -66,11 +66,8 @@ enum aji_format {
                               Alpha is ignored on input and written as 255.
                               TensorRT backends, aji_infer only; input and
                               output must both be packed (either order).
-                              plane[0] and stride[0] 4-byte aligned. Any
-                              size: an odd width or height is padded by
-                              repeating the last column/row and cropped
-                              from the output (aji_configure reports the
-                              cropped output size). Keep
+                              plane[0] and stride[0] 4-byte aligned. Odd
+                              sizes through aji_configure_any. Keep
                               the same buffers from call to call: the chain
                               is replayed as a CUDA graph captured against
                               them, and after a few changes of buffer libaji
@@ -180,15 +177,24 @@ AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params);
 /* Select the slot used by the next aji_configure() (conf mode). */
 AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot);
 
-/* Configure for a stream. Odd sizes are accepted for packed RGB frames only
- * (AJI_FMT_BGRA8/RGBA8; YUV frames of an odd size are refused at aji_infer),
- * and not with a chain that resizes before its upscale. Conf mode: select the first chain matching
+/* Configure for a stream. Conf mode: select the first chain matching
  * (w*h, fps), build/load its engines, allocate buffers; returns 1 and the
  * output dims if a chain is active, 0 if no chain matched (caller handles
  * passthrough). Direct mode: returns 1 with out = scale * in.
  * Engine builds run synchronously (minutes on first play, as today). */
 AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                              int *out_w, int *out_h);
+
+/* aji_configure that also accepts odd sizes, for packed RGB frames
+ * (AJI_FMT_BGRA8/RGBA8, aji_infer_d3d11): an odd width or height is padded by
+ * repeating the last column/row and cropped from the output; out_w/out_h are
+ * the cropped size. YUV frames of an odd size are refused at aji_infer, and odd
+ * sizes are refused (AJI_ERR_SHAPE) with a chain that has a resize step.
+ * aji_configure itself still refuses odd sizes. TensorRT backends; the
+ * dispatcher falls back to aji_configure for a backend without it. Additive,
+ * no API_VERSION bump. */
+AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                 int *out_w, int *out_h);
 
 /* Upscale one frame through the configured plan. Enqueues asynchronously
  * (TensorRT: on cu_stream; DirectML: on the shim's D3D12 queue) and may
