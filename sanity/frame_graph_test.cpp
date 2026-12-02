@@ -1,4 +1,5 @@
 // Host-only checks for the capture key and per-plane argument rebinding.
+#include "core/env_switch.h"
 #include "frame_graph.h"
 #include <cstdio>
 #include <vector>
@@ -78,5 +79,16 @@ int main()
               (unsigned char *)moved[i] < nodes[0].bytes + sizeof(nodes[0].bytes));
     owned.size[3] = 250;  // past the storage: refused, nothing copied
     CHECK(!owned.own(src, nodes[1]));
+
+    // AJI_NO_GRAPH / AJI_NATIVE values
+    using ajicore::env_switch;
+    using ajicore::EnvSwitch;
+    CHECK(env_switch(nullptr) == EnvSwitch::Unset);
+    for (const char *v : {"", " ", "\t "})
+        CHECK(env_switch(v) == EnvSwitch::Unset);
+    for (const char *v : {"0", "0 ", " off", "FALSE", "no", "Off", "\tfalse\r\n"})
+        CHECK(env_switch(v) == EnvSwitch::Off);
+    for (const char *v : {"1", "yes", "2", "on", "o", "nope", "00", "0 0", "of"})
+        CHECK(env_switch(v) == EnvSwitch::On);
     return 0;
 }

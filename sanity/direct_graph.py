@@ -224,7 +224,7 @@ if a.worker in faults:
     if a.worker in ('warmup', 'launch') or not any('captured as staged CUDA graph' in m for m in messages):
         raise RuntimeError(f'{a.worker}: expected fallback or execution error')
 if a.worker == 'eager':
-    if captures():
+    if captures() or any('captured as staged CUDA graph' in m for m in messages):
         raise RuntimeError('AJI_NO_GRAPH=1 captured a frame graph')
     reference_file.write_text(json.dumps(observed, indent=2))
 else:

@@ -32,8 +32,12 @@ that same frame through the fallback. Staging buffers are allocated on first
 use of the fallback. The backend can run eagerly if staged capture is unavailable.
 Execution errors during direct warmup or launch reach the caller.
 
-Set `AJI_NO_GRAPH=1` before creating the backend to run eagerly. Unset it or
-set it to `0` to enable graph replay on an eligible stream. Default-stream
+Set `AJI_NO_GRAPH=1` before creating the backend to run eagerly; this turns
+off both the updatable graph and staged capture. Graph replay stays enabled on
+an eligible stream when the variable is unset, empty or only whitespace, or
+set to `0`, `off`, `no` or `false` (any case; surrounding whitespace, such as
+the trailing space cmd's `set AJI_NO_GRAPH=0 && ...` stores, is ignored). Any
+other value, such as `1`, `yes` or `on`, runs eagerly. Default-stream
 calls run eagerly. The former `AJI_DIRECT_GRAPH` opt-in is no longer needed.
 The updatable graph was validated for regular spatial inference. Validation
 with interleaved RIFE interpolation is still pending. RIFE-enabled chains
