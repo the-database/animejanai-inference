@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -140,6 +141,9 @@ struct aji_ctx {
     std::vector<Step> steps;
     bool active = false;
     int in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+    // The caller's frame size, for packed RGB frames: odd sizes are padded to
+    // the even in_w x in_h above and cropped back to user_out_w x user_out_h.
+    int user_in_w = 0, user_in_h = 0, user_out_w = 0, user_out_h = 0;
     std::string current_log;
     std::vector<std::string> log_info;
     std::vector<AjiLogStep> log_steps;
@@ -1247,8 +1251,45 @@ extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
     return AJI_OK;
 }
 
+static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h);
+
+// Odd sizes: configure the even size one larger and remember the caller's, so
+// packed RGB frames are edge-padded in and cropped out (YUV frames of an odd
+// size don't match the configured size and are refused, as before).
 extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                                         int *out_w, int *out_h)
+{
+    if (!c || w < 2 || h < 2)
+        return AJI_ERR_SHAPE;
+    const int pw = (w + 1) & ~1, ph = (h + 1) & ~1;
+    int ow = 0, oh = 0;
+    const int r = configure_even(c, pw, ph, fps, &ow, &oh);
+    if (r < 0)
+        return r;
+    c->user_in_w = c->in_w;
+    c->user_in_h = c->in_h;
+    c->user_out_w = c->out_w;
+    c->user_out_h = c->out_h;
+    if (pw != w || ph != h) {
+        if (r == 1 && (c->in_w != pw || c->in_h != ph)) {
+            c->active = false;
+            c->set_error("odd sizes (%dx%d) need a chain without a resize before the "
+                         "upscale", w, h);
+            return AJI_ERR_SHAPE;
+        }
+        c->user_in_w = w;
+        c->user_in_h = h;
+        c->user_out_w = (int)lround((double)c->out_w * w / pw);
+        c->user_out_h = (int)lround((double)c->out_h * h / ph);
+        ow = r == 1 ? c->user_out_w : w;
+        oh = r == 1 ? c->user_out_h : h;
+    }
+    if (out_w) *out_w = ow;
+    if (out_h) *out_h = oh;
+    return r;
+}
+
+static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h)
 {
     if (!c || w < 2 || h < 2 || (w & 1) || (h & 1))
         return AJI_ERR_SHAPE;
@@ -2061,11 +2102,11 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                      out->format);
         return AJI_ERR_FORMAT;
     }
-    if (in->width != c->in_w || in->height != c->in_h ||
-        out->width != c->out_w || out->height != c->out_h) {
+    const int ew = packed ? c->user_in_w : c->in_w, eh = packed ? c->user_in_h : c->in_h;
+    const int eow = packed ? c->user_out_w : c->out_w, eoh = packed ? c->user_out_h : c->out_h;
+    if (in->width != ew || in->height != eh || out->width != eow || out->height != eoh) {
         c->set_error("frame dims %dx%d->%dx%d do not match configured %dx%d->%dx%d",
-                     in->width, in->height, out->width, out->height,
-                     c->in_w, c->in_h, c->out_w, c->out_h);
+                     in->width, in->height, out->width, out->height, ew, eh, eow, eoh);
         return AJI_ERR_SHAPE;
     }
 
@@ -2231,13 +2272,13 @@ extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
         c->set_error("cuCtxPushCurrent failed");
         return AJI_ERR_CUDA;
     }
-    if (!c->active || in->width != c->in_w || in->height != c->in_h ||
-        out->width != c->out_w || out->height != c->out_h) {
+    if (!c->active || in->width != c->user_in_w || in->height != c->user_in_h ||
+        out->width != c->user_out_w || out->height != c->user_out_h) {
         // checked before the linear buffers can be reallocated under a
         // graph that may still be running
         c->set_error("aji_infer_d3d11: images %dx%d->%dx%d do not match the configured "
                      "%dx%d->%dx%d", in->width, in->height, out->width, out->height,
-                     c->in_w, c->in_h, c->out_w, c->out_h);
+                     c->user_in_w, c->user_in_h, c->user_out_w, c->user_out_h);
         return AJI_ERR_SHAPE;
     }
     cudaStream_t stream = (cudaStream_t)cu_stream;
@@ -2300,7 +2341,8 @@ static int run_pre(aji_ctx *c, const aji_frame *in, void *dst,
 {
     if (aji_format_is_packed_rgb(in->format)) {
         int perr = aji_run_pre_packed8(in->format, in->width, in->height,
-                                       in->plane[0], in->stride[0], dst, stream);
+                                       in->plane[0], in->stride[0], c->in_w, c->in_h,
+                                       dst, stream);
         if (perr) {
             c->set_error("packed pre-kernel failed: %s",
                          cudaGetErrorString((cudaError_t)perr));
@@ -2453,8 +2495,8 @@ static int run_post(aji_ctx *c, int matrix, int range, const void *src,
                     int cw, int ch, const aji_frame *out, cudaStream_t stream)
 {
     if (aji_format_is_packed_rgb(out->format)) {
-        int perr = aji_run_post_packed8(out->format, cw, ch, src, out->plane[0],
-                                        out->stride[0], stream);
+        int perr = aji_run_post_packed8(out->format, cw, ch, src, out->width,
+                                        out->height, out->plane[0], out->stride[0], stream);
         if (perr) {
             c->set_error("packed post-kernel failed: %s",
                          cudaGetErrorString((cudaError_t)perr));
@@ -2524,7 +2566,9 @@ static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
     if (err != AJI_OK)
         return err;
 
-    int cw = in->width, ch = in->height;
+    // packed frames may be padded to the configured (even) size
+    int cw = aji_format_is_packed_rgb(in->format) ? c->in_w : in->width;
+    int ch = aji_format_is_packed_rgb(in->format) ? c->in_h : in->height;
 
     if (!c->conf_mode) {
         err = enqueue_model(c, c->direct, c->buf[cur], c->buf[cur ^ 1], stream);

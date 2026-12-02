@@ -75,11 +75,14 @@ int aji_run_pre444(int w, int h,
                    const aji_csp *csp, void *dst_f16, void *stream);
 
 /* AJI_FMT_BGRA8 / AJI_FMT_RGBA8 (one packed plane) <-> fp16 NCHW RGB in
- * [0, 1]: a scale only, no matrix or plan. Output alpha is 255. */
+ * [0, 1]: a scale only, no matrix or plan. Output alpha is 255.
+ * pre: w x h frame into a dw x dh tensor (dw >= w, dh >= h), the extra
+ * columns/rows repeating the frame's last ones. post: the top-left w x h of an
+ * sw x sh tensor. */
 int aji_run_pre_packed8(int format, int w, int h, const void *src,
-                        ptrdiff_t stride, void *dst_f16, void *stream);
-int aji_run_post_packed8(int format, int w, int h, const void *src_f16,
-                         void *dst, ptrdiff_t stride, void *stream);
+                        ptrdiff_t stride, int dw, int dh, void *dst_f16, void *stream);
+int aji_run_post_packed8(int format, int sw, int sh, const void *src_f16,
+                         int w, int h, void *dst, ptrdiff_t stride, void *stream);
 
 /* Spline36 resize of fp16 NCHW RGB (3 planes), plan's SWxSH -> DWxDH. */
 int aji_run_resize(aji_plan *p, const void *src_f16, void *dst_f16,
