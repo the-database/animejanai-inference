@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 
 #ifdef _WIN32
@@ -114,7 +115,24 @@ struct aji_ctx {
     bool rtx = false;
     std::unique_ptr<saved_params> params;
     int slot = 1;
+    // aji_d3d11_register's images, so a backend change can release them
+    std::set<aji_d3d11_image *> images;
 };
+
+// The dispatcher's image handle: the backend's, or null once the backend that
+// registered it is gone (the caller must register again).
+struct aji_d3d11_image {
+    aji_d3d11_image *inner;
+};
+
+static void drop_images(aji_ctx *c)
+{
+    for (aji_d3d11_image *img : c->images) {
+        if (img->inner && c->be.d3d11_unregister)
+            c->be.d3d11_unregister(c->inner, img->inner);
+        img->inner = nullptr;
+    }
+}
 
 static void logf_to(aji_log_fn log, void *opaque, int level,
                     const char *fmt, ...)
@@ -391,6 +409,7 @@ static bool fall_back_to_trt(aji_ctx *c, const char *what)
     logf_to(p.log, p.log_opaque, 1,
             "TensorRT-RTX failed (%s: %s); using TensorRT instead", what,
             why.c_str());
+    drop_images(c);  // they belong to the backend going away
     c->be.destroy(&c->inner);
     lib_close(c->be.lib);
     c->be = be;
@@ -583,21 +602,31 @@ extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *text
 {
     if (!c || !c->be.d3d11_register)
         return nullptr;
-    return c->be.d3d11_register(c->inner, texture, access);
+    aji_d3d11_image *inner = c->be.d3d11_register(c->inner, texture, access);
+    if (!inner)
+        return nullptr;
+    auto *img = new aji_d3d11_image{inner};
+    c->images.insert(img);
+    return img;
 }
 
 extern "C" AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img)
 {
-    if (c && img && c->be.d3d11_unregister)
-        c->be.d3d11_unregister(c->inner, img);
+    if (!c || !img || !c->images.erase(img))
+        return;
+    if (img->inner && c->be.d3d11_unregister)
+        c->be.d3d11_unregister(c->inner, img->inner);
+    delete img;
 }
 
 extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
                                           aji_d3d11_image *out, void *cu_stream)
 {
-    if (!c || !c->be.infer_d3d11)
+    if (!c || !c->be.infer_d3d11 || !in || !out)
         return AJI_ERR;
-    return c->be.infer_d3d11(c->inner, in, out, cu_stream);
+    if (!in->inner || !out->inner)
+        return AJI_ERR;  // registered on a backend this context has since left
+    return c->be.infer_d3d11(c->inner, in->inner, out->inner, cu_stream);
 }
 
 // A backend without marks (TensorRT) needs none: the plain call, with its
@@ -703,6 +732,10 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **c)
     if (!c || !*c)
         return;
     aji_ctx *ctx = *c;
+    drop_images(ctx);
+    for (aji_d3d11_image *img : ctx->images)
+        delete img;
+    ctx->images.clear();
     ctx->be.destroy(&ctx->inner);
     lib_close(ctx->be.lib);
     delete ctx;

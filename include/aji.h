@@ -66,6 +66,11 @@ enum aji_format {
                               Alpha is ignored on input and written as 255.
                               TensorRT backends, aji_infer only; input and
                               output must both be packed (either order).
+                              plane[0] and stride[0] 4-byte aligned. Keep
+                              the same buffers from call to call: the chain
+                              is replayed as a CUDA graph captured against
+                              them, and after a few changes of buffer libaji
+                              stops capturing and launches per call.
                               Additive, no API_VERSION bump. */
     AJI_FMT_RGBA8 = 8,     /* as AJI_FMT_BGRA8, in R, G, B, A order (DXGI
                               R8G8B8A8_UNORM) */
@@ -357,9 +362,17 @@ AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
  * or AJI_FMT_RGBA8), no MSAA. access is AJI_D3D11_READ (an input) or
  * AJI_D3D11_WRITE (an output, its previous contents discarded). Unregister
  * before releasing the texture, with no aji_infer_d3d11 on it pending
- * (aji_wait on a ticket taken after the last one). Register after
- * aji_configure: the dispatcher may move a context from TensorRT-RTX to
- * TensorRT there, and images belong to the backend that registered them. */
+ * (aji_wait on a ticket taken after the last one).
+ *  - Register again after every aji_configure: the dispatcher may move a
+ *    context from TensorRT-RTX to TensorRT there; it then releases the old
+ *    backend's images, and aji_infer_d3d11 on them returns AJI_ERR.
+ *  - aji_destroy releases images still registered; don't use them after it.
+ *  - libaji maps and unmaps on the CUDA stream, not on the D3D11 immediate
+ *    context, so these calls may run on another thread than the caller's D3D11
+ *    work, but the textures must not be written by the caller between the
+ *    D3D11 submission it wants read and the aji_infer_d3d11 call.
+ *  - The first call after aji_configure is slow: it runs the chain once and
+ *    captures it as a CUDA graph, which later calls replay. */
 typedef struct aji_d3d11_image aji_d3d11_image;
 enum { AJI_D3D11_READ = 1, AJI_D3D11_WRITE = 2 };
 

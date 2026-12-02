@@ -266,7 +266,7 @@ struct aji_ctx {
     // aji_infer_d3d11's own buffers). Callers that rotate buffers fall back to
     // plain launches after a few recaptures.
     cudaGraphExec_t packed_exec = nullptr;
-    void *packed_key[4] = {};
+    void *packed_key[6] = {};
     int packed_recaptures = 0;
     bool packed_graph_ok = true;
     // aji_infer_d3d11's linear copies of the mapped textures
@@ -511,6 +511,8 @@ void reset_chain_graphs(aji_ctx *c)
     if (c->packed_exec) cudaGraphExecDestroy(c->packed_exec);
     c->packed_exec = nullptr;
     memset(c->packed_key, 0, sizeof(c->packed_key));
+    c->packed_graph_ok = true;
+    c->packed_recaptures = 0;
     if (c->stage_in) cudaFree(c->stage_in);
     if (c->stage_out) cudaFree(c->stage_out);
     c->stage_in = c->stage_out = nullptr;
@@ -1953,8 +1955,9 @@ static bool infer_via_packed_graph(aji_ctx *c, const aji_frame *in,
                                    const aji_frame *out, cudaStream_t stream,
                                    int *ret)
 {
-    void *key[4] = {in->plane[0], (void *)in->stride[0], out->plane[0],
-                    (void *)out->stride[0]};
+    void *key[6] = {in->plane[0], (void *)in->stride[0], out->plane[0],
+                    (void *)out->stride[0], (void *)(intptr_t)in->format,
+                    (void *)(intptr_t)out->format};
     if (c->packed_exec && memcmp(key, c->packed_key, sizeof(key)) == 0) {
         if (cudaGraphLaunch(c->packed_exec, stream) == cudaSuccess) {
             *ret = AJI_OK;
@@ -2033,6 +2036,17 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                      "sides (input %d, output %d)", in->format, out->format);
         return AJI_ERR_FORMAT;
     }
+    if (packed) {
+        for (const aji_frame *f : {in, out}) {
+            if (((uintptr_t)f->plane[0] & 3) || (f->stride[0] & 3) ||
+                f->stride[0] < (ptrdiff_t)f->width * 4) {
+                c->set_error("packed RGB planes need 4-byte alignment and a stride of "
+                             "at least 4 * width (plane %p, stride %td, width %d)",
+                             f->plane[0], f->stride[0], f->width);
+                return AJI_ERR_FORMAT;
+            }
+        }
+    }
     if (!packed && in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
         !aji_format_is_444(in->format)) {
         c->set_error("unsupported input format %d", in->format);
@@ -2063,8 +2077,23 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     cudaStream_t stream = (cudaStream_t)cu_stream;
 
     if (packed) {
+        if (c->graphs_enabled) {
+            // Same rule as below: a change of frame key drains and drops every
+            // captured graph, so switching between packed and YUV frames (or
+            // BGRA and RGBA) never replays a graph built for the other.
+            const auto key = ajigraph::frame_key(*in, *out);
+            if (c->graph_key != key) {
+                if (c->graph_key != ajigraph::FrameKey{} && cudaDeviceSynchronize() != cudaSuccess) {
+                    c->set_error("could not drain previous frame graph");
+                    return AJI_ERR_CUDA;
+                }
+                reset_chain_graphs(c);
+                c->graph_key = key;
+            }
+        }
         int ret;
-        if (c->graphs_enabled && c->packed_graph_ok && stream &&
+        // RIFE chains: no caller-plane replay until validated (as below).
+        if (c->graphs_enabled && c->packed_graph_ok && !c->rife.enabled && stream &&
             stream != cudaStreamLegacy && stream != cudaStreamPerThread &&
             infer_via_packed_graph(c, in, out, stream, &ret))
             return ret;
@@ -2201,6 +2230,15 @@ extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
     if (!guard.ok) {
         c->set_error("cuCtxPushCurrent failed");
         return AJI_ERR_CUDA;
+    }
+    if (!c->active || in->width != c->in_w || in->height != c->in_h ||
+        out->width != c->out_w || out->height != c->out_h) {
+        // checked before the linear buffers can be reallocated under a
+        // graph that may still be running
+        c->set_error("aji_infer_d3d11: images %dx%d->%dx%d do not match the configured "
+                     "%dx%d->%dx%d", in->width, in->height, out->width, out->height,
+                     c->in_w, c->in_h, c->out_w, c->out_h);
+        return AJI_ERR_SHAPE;
     }
     cudaStream_t stream = (cudaStream_t)cu_stream;
     const size_t in_pitch = (size_t)in->width * 4, out_pitch = (size_t)out->width * 4;
