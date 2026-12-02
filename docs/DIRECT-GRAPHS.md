@@ -17,7 +17,9 @@ update. Each conversion node also keeps its own copy of its argument values;
 only the plane pointers and pitches change per frame.
 
 The graph belongs to the current chain configuration. Its key includes input
-and output dimensions and formats, plus input matrix, range and chroma siting.
+and output dimensions and formats, plus input matrix and range. Input chroma
+siting is also part of the key for NV12 and P010. Planar 4:4:4 inputs reuse
+the graph across siting changes because their chroma is already full resolution.
 Postprocessing uses the input matrix and range and places subsampled output
 chroma on the left. Callers can vary the output color tags, surfaces and pitches
 while reusing the executable. Selecting a slot takes effect at the next
@@ -30,7 +32,8 @@ that same frame through the fallback. Staging buffers are allocated on first
 use of the fallback. The backend can run eagerly if staged capture is unavailable.
 Execution errors during direct warmup or launch reach the caller.
 
-Set `AJI_NO_GRAPH=1` before creating the backend to run eagerly. Default-stream
+Set `AJI_NO_GRAPH=1` before creating the backend to run eagerly. Unset it or
+set it to `0` to enable graph replay on an eligible stream. Default-stream
 calls run eagerly. The former `AJI_DIRECT_GRAPH` opt-in is no longer needed.
 The updatable graph was validated for regular spatial inference. Validation
 with interleaved RIFE interpolation is still pending. RIFE-enabled chains

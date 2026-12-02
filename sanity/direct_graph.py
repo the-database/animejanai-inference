@@ -38,6 +38,8 @@ if not a.worker:
             env.pop(key, None)
         if mode == 'eager':
             env['AJI_NO_GRAPH'] = '1'
+        elif mode == 'updated':
+            env['AJI_NO_GRAPH'] = '0'
         if mode in faults:
             env['AJI_TEST_DIRECT_GRAPH_FAULT'] = mode
         subprocess.run([sys.executable, __file__, *sys.argv[1:], '--worker', mode], env=env, check=True)
@@ -146,6 +148,7 @@ def captures():
 
 # Three distinct pitched surfaces on each side. Queue three launches before inspecting any output.
 for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
+    subsampled = infmt in (1, 2)
     ins = [surface(a.width, a.height, infmt, k, True) for k in range(3)]
     outs = [surface(ow.value, oh.value, outfmt, k, False) for k in range(3)]
     # Vary output color tags (including unset tags) across the pool. The chain uses input colorimetry.
@@ -160,7 +163,10 @@ for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
                 raise RuntimeError(last_error(ctx))
         for k, fi in enumerate(ins):
             fi.range = color_range
-            fi.siting = 3 if batch == 3 else 1  # top-left on the color change, left on restore
+            if subsampled:
+                fi.siting = 3 if batch == 3 else 1  # top-left on the color change, left on restore
+            else:
+                fi.siting = 1 + k  # vary siting on full-resolution chroma
             fo = outs[(k + shift) % 3]
             for j, (row, rows) in enumerate(geometry(fo.width, fo.height, fo.format)):
                 ck(fill(fo.planes[j], 0xab, (row + 256) * rows, stream))
@@ -183,7 +189,7 @@ for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
             staged = sum('captured as staged CUDA graph' in m for m in messages)
             if staged != 1 or captures() != int(a.worker == 'update') or lib.aji_test_graph_last_error():
                 raise RuntimeError(f'{a.worker}: expected a clean staged fallback through surface rotation')
-    # A default-stream call may rebuild conversion plans. Returning to the old layout must recapture.
+    # A siting change on the default stream rebuilds only subsampled input plans.
     ins[0].siting = 2
     before = captures()
     submit(ins[0], outs[0], None)
@@ -205,8 +211,9 @@ for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
         observed[key] = digest(outs[0])
         if a.worker != 'eager' and observed[key] != reference[key]:
             raise RuntimeError(f'{key}: output mismatch')
-        if a.worker == 'updated' and captures() != before + 1:
-            raise RuntimeError(f'{phase}: expected a fresh capture')
+        expected_captures = int(phase == 'reconfigure' or subsampled)
+        if a.worker == 'updated' and captures() - before != expected_captures:
+            raise RuntimeError(f'{infmt}->{outfmt} {phase}: expected {expected_captures} capture(s)')
     for frame in ins + outs:
         for ptr in frame.planes:
             if ptr:
@@ -217,6 +224,8 @@ if a.worker in faults:
     if a.worker in ('warmup', 'launch') or not any('captured as staged CUDA graph' in m for m in messages):
         raise RuntimeError(f'{a.worker}: expected fallback or execution error')
 if a.worker == 'eager':
+    if captures():
+        raise RuntimeError('AJI_NO_GRAPH=1 captured a frame graph')
     reference_file.write_text(json.dumps(observed, indent=2))
 else:
     print(f'{a.worker}: {len(observed)} outputs matched eager inference; {captures()} direct captures', flush=True)

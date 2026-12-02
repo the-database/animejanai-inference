@@ -8,6 +8,8 @@
 int main()
 {
     aji_frame in{}, out{};
+    in.format = AJI_FMT_NV12;
+    in.siting = AJI_SITING_LEFT;
     const auto original = ajigraph::frame_key(in, out);
     for (aji_frame *frame : {&in, &out}) {
         for (auto field : {&aji_frame::width, &aji_frame::height, &aji_frame::format}) {
@@ -23,6 +25,14 @@ int main()
         ++(out.*field);
         CHECK(ajigraph::frame_key(in, out) == original);
         --(out.*field);
+    }
+    for (int format : {AJI_FMT_YUV444P16, AJI_FMT_YUV444P10MSB, AJI_FMT_YUV444P12MSB}) {
+        aji_frame planar = in;
+        planar.format = format;
+        planar.siting = AJI_SITING_LEFT;
+        const auto left = ajigraph::frame_key(planar, out);
+        planar.siting = AJI_SITING_CENTER;
+        CHECK(ajigraph::frame_key(planar, out) == left);
     }
     int pixels[4]{};
     out.plane[1] = &pixels[0]; out.stride[1] = 128;

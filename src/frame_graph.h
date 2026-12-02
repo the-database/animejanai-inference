@@ -16,7 +16,8 @@ using FrameKey = std::array<int, 9>;
 inline FrameKey frame_key(const aji_frame &in, const aji_frame &out)
 {
     // run_post uses input colorimetry and fixed left siting for subsampled output.
-    return {in.format, in.width, in.height, in.matrix, in.range, in.siting,
+    const int siting = aji_format_is_444(in.format) ? 0 : in.siting;
+    return {in.format, in.width, in.height, in.matrix, in.range, siting,
             out.format, out.width, out.height};
 }
 

@@ -1119,7 +1119,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     auto c = std::make_unique<aji_ctx>();
     c->logger.fn = params->log;
     c->logger.opaque = params->log_opaque;
-    c->graphs_enabled = !getenv("AJI_NO_GRAPH");  // debug/benchmark escape hatch
+    const char *no_graph = getenv("AJI_NO_GRAPH");
+    c->graphs_enabled = !no_graph || strcmp(no_graph, "0") == 0;
 
     if (cuInit(0) != CUDA_SUCCESS) {
         c->set_error("cuInit failed");
