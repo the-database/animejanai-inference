@@ -122,6 +122,7 @@ visibility (an internal static "library", no ABI of its own):
 | `core/tiling` | the image path's tile cover / reflect pad / overlap blend on the host (backend-agnostic; DirectML uses it, and the CUDA backends with `AJI_IMG_CPU_TILING=1`). The band is a ring of rows; blend and flush are split across a few threads with `parallel_for`, per element, so the result doesn't depend on the split. **Seams:** overlaps default to 128 px and blend only across a 16 px band at their centre (`DEFAULT_OVERLAP`, `BLEND_WIDTH`). MangaJaNai's ESRGAN models generate screentone whose phase drifts near a tile's edge; the former 32 px linear ramp mixed the drifted patterns into visible interference patches. Torture test: `bwgradient_autolevels.png` (flat gradient, so the model invents all halftones) against a single-tile run. Also `even_origins`, the layout for `AJI_IMG_LOAD_EVEN_TILES` |
 | `core/tiling_gpu` | the same tiling on the GPU for the CUDA backends (`upscale_gpu` in `aji_img_trt.cpp`): one upload, tile extract / blend / 8-bit flush kernels on the model's stream. **Bit-identical to `core/tiling`**: every multiply and add is `__fmul_rn`/`__fadd_rn` (never fused) in the host's order, with the host's fp16/bf16 rounding. Keep it that way, or the md5 gate below stops working |
 | `core/half` | fp16/bf16 conversions |
+| `core/env_switch` | on/off environment variables (`AJI_NATIVE`, `AJI_NO_GRAPH`): unset, empty or whitespace is unset; `0`/`off`/`no`/`false` in any case, whitespace trimmed, is off; anything else is on |
 
 Core functions take explicit paths/devices and return errors as strings; each front-end reports
 them through its own context. **A change to engine caching or builds goes in the core**, so both
@@ -161,7 +162,8 @@ prints it.
 `aji_trt` and `aji_trtrtx` run every model the native path recognises on hand-written CUDA
 kernels instead of TensorRT, on both the video and the image path (sm_80+; older GPUs and other
 models use TensorRT, with the reason logged). Video: `native=off` (or `no`) in `[global]` turns it
-off; any other value, or no key, is on. Image path: `AJI_NATIVE=off` (or `0`, `no`, `false`).
+off; any other value, or no key, is on. Image path: `AJI_NATIVE=off` (or `0`, `no`, `false`; any
+case, surrounding whitespace ignored, `core/env_switch`).
 
 | Models | Video path (`aji_trt.cpp`) | Image path (`aji_img_trt.cpp`) |
 |---|---|---|

@@ -45,6 +45,7 @@
 
 #include "aji_image.h"
 #include "onnx_shape.h"
+#include "core/env_switch.h"
 #include "core/fileio.h"
 #include "core/half.h"
 #include "core/half_array.h"
@@ -632,11 +633,7 @@ namespace {
 
 bool native_enabled()
 {
-    const char *v = std::getenv("AJI_NATIVE");
-    if (!v)
-        return true;
-    const std::string s(v);
-    return !(s == "0" || s == "off" || s == "no" || s == "false");
+    return ajicore::env_switch(std::getenv("AJI_NATIVE")) != ajicore::EnvSwitch::Off;
 }
 
 // The model on native kernels (src/native/imgnet.h) for its tile size: fp16 tile buffers, no
