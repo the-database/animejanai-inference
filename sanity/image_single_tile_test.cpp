@@ -90,7 +90,7 @@ std::vector<Bytes> pages(const std::string &path, int scale, int maximum, bool e
                     count.calls.size() == size_t(count.cancel_at) && count.calls.back() == std::make_pair(count.cancel_at,tiles),
                     "wrong cancellation callback");
             if (count.cancel_at == 2) {
-                require(aji_test_tile_graph_launches == before_cancel + 1, "cancelled tile did not replay");
+                require(aji_test_tile_graph_launches == before_cancel + 2, "cancelled tiles did not replay");
                 cancelled_replay = true;
             }
             require(std::all_of(output.begin(),output.end(),[=](uint8_t v){ return v == guard; }), "cancelled output changed");
@@ -99,7 +99,7 @@ std::vector<Bytes> pages(const std::string &path, int scale, int maximum, bool e
         const auto before_graphs = aji_test_tile_graph_launches;
         require(aji_img_upscale(session.model,&in,&out,Progress::report,&count) == AJI_IMG_OK,
                 aji_img_last_error(session.ctx));
-        require(aji_test_tile_graph_launches - before_graphs == unsigned(graphs && tiles >= 3 ? tiles - 1 : 0),
+        require(aji_test_tile_graph_launches - before_graphs == unsigned(graphs && tiles >= 3 ? tiles : 0),
                 "unexpected tile graph launch count");
         require(count.calls.size() == size_t(tiles), "wrong callback count");
         for (int t = 0; t < tiles; ++t)

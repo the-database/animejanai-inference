@@ -47,11 +47,13 @@ public:
         (void)in, (void)in_f32, (void)w, (void)h, (void)s;
         return cudaErrorNotSupported;
     }
-    // The tail on input rows [r0, r1) of the last body() (r1 - r0 <= tail_rows(), both on the input
-    // granularity): output rows [r0, r1) x scale(), NCHW, 3 planes of w x scale() by (r1 - r0) x scale().
-    virtual cudaError_t tail(int r0, int r1, void *out, bool out_f32, cudaStream_t s)
+    // Emit rows [r0, r1) from the w x h input tile. Graph replay skips the host body() call,
+    // so the caller supplies its tile dimensions. Both row bounds use the input granularity
+    // and the strip is at most tail_rows() rows. Output is three NCHW planes of width
+    // w * scale() and height (r1 - r0) * scale().
+    virtual cudaError_t tail(int w, int h, int r0, int r1, void *out, bool out_f32, cudaStream_t s)
     {
-        (void)r0, (void)r1, (void)out, (void)out_f32, (void)s;
+        (void)w, (void)h, (void)r0, (void)r1, (void)out, (void)out_f32, (void)s;
         return cudaErrorNotSupported;
     }
 

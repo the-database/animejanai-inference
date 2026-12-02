@@ -1062,11 +1062,10 @@ int upscale_gpu(aji_img_model &m, const aji_img_buffer *in,
             if (m.native && m.native->tail_rows() > 0) {
                 // The tail returns planar strips. Crop the last strip to the visible image.
                 const int tr = m.native->tail_rows();
-                // Run the first tile directly to set the current body dimensions for tail().
-                e = m.native_tile(Tw, Th, graph_tiles && done > 0);
+                e = m.native_tile(Tw, Th, graph_tiles);
                 for (int r0 = 0; r0 < Th && r0 * s < band_rows && e == cudaSuccess; r0 += tr) {
                     const int r1 = std::min(Th, r0 + tr);
-                    e = m.native->tail(r0, r1, m.d_out, out_t == GpuDtype::F32, st);
+                    e = m.native->tail(Tw, Th, r0, r1, m.d_out, out_t == GpuDtype::F32, st);
                     if (e == cudaSuccess)
                         e = store_output((r1 - r0) * s, r0 * s, std::min(r1 * s, band_rows) - r0 * s);
                 }
@@ -1083,7 +1082,7 @@ int upscale_gpu(aji_img_model &m, const aji_img_buffer *in,
                 continue;
             }
             if (m.native) {
-                e = m.native_tile(Tw, Th, graph_tiles && done > 0);
+                e = m.native_tile(Tw, Th, graph_tiles);
                 if (e != cudaSuccess)
                     return cuda_fail(e, "native kernels");
             } else if (!m.me.exec->enqueueV3(st)) {

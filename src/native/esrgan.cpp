@@ -53,7 +53,7 @@ public:
     int tail_rows() const override { return split_rows; }
     bool capture_tiles() const override { return current_cuda_sm() == 120; }
     cudaError_t body(const void *in, bool in_f32, int w, int h, cudaStream_t s) override;
-    cudaError_t tail(int r0, int r1, void *out, bool out_f32, cudaStream_t s) override;
+    cudaError_t tail(int w, int h, int r0, int r1, void *out, bool out_f32, cudaStream_t s) override;
     int scale() const override { return scale_; }
     std::string describe() const override { return what; }
     size_t device_bytes() const override { return bytes; }
@@ -70,7 +70,6 @@ private:
     int in_stride = 16;  // channels of the unshuffled input (16, or 48 for 4x unshuffle)
     Tail tl;             // ups..., hr, last
     int split_rows = 0;  // input rows per tail strip (0: no split)
-    int lbw = 0, lbh = 0;  // the last body()'s size (body rows and columns)
     bool clamp = false;  // a final Clip(0, 1)
     std::vector<float> rrdb_scale;  // per RRDB
     int acc_mode = 0;
@@ -349,27 +348,27 @@ cudaError_t Esrgan::body(const void *in, bool in_f32, int w, int h, cudaStream_t
             if (e != cudaSuccess) return e;
         }
     }
-    lbw = bw;
-    lbh = bh;
     return cudaSuccess;
 }
 
-cudaError_t Esrgan::tail(int r0, int r1, void *out, bool out_f32, cudaStream_t s)
+cudaError_t Esrgan::tail(int w, int h, int r0, int r1, void *out, bool out_f32, cudaStream_t s)
 {
-    if (!split_rows || r0 < 0 || r1 <= r0 || r1 - r0 > split_rows || r0 % unshuffle || r1 % unshuffle || r1 / unshuffle > lbh)
+    if (!split_rows || !accepts(w, h) || r0 < 0 || r1 <= r0 || r1 > h ||
+        r1 - r0 > split_rows || r0 % unshuffle || r1 % unshuffle)
         return cudaErrorInvalidValue;
+    const int bw = w / unshuffle, bh = h / unshuffle;
     const int b0 = r0 / unshuffle, b1 = r1 / unshuffle;
     int a, z;
-    Tail::band(b0, b1, lbh, &a, &z);
+    Tail::band(b0, b1, bh, &a, &z);
     std::vector<std::pair<GOp *, GConvArgs>> ops;
-    plan_tail(lbw, a, z - a, &ops);
+    plan_tail(bw, a, z - a, &ops);
     finish(&ops);
     for (size_t i = 0; i < ops.size(); ++i) {
         const cudaError_t e = launch(ops[i], i, true, s);
         if (e != cudaSuccess) return e;
     }
     if (checks && enter(5 + tl.steps(), s) != cudaSuccess) return cudaErrorInvalidValue;
-    return tl.emit(a, b0, b1, lbw, out, out_f32, clamp, s);
+    return tl.emit(a, b0, b1, bw, out, out_f32, clamp, s);
 }
 
 cudaError_t Esrgan::run(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s)
@@ -381,7 +380,7 @@ cudaError_t Esrgan::run(const void *in, bool in_f32, void *out, bool out_f32, in
         const size_t es = out_f32 ? 4 : 2, ow = (size_t)w * scale_, plane = ow * h * scale_;
         for (int r0 = 0; r0 < h && e == cudaSuccess; r0 += split_rows) {
             const int r1 = std::min(h, r0 + split_rows), n = (r1 - r0) * scale_;
-            e = tail(r0, r1, strip, out_f32, s);
+            e = tail(w, h, r0, r1, strip, out_f32, s);
             for (int c = 0; c < 3 && e == cudaSuccess; c++)
                 e = cudaMemcpyAsync((char *)out + (c * plane + (size_t)r0 * scale_ * ow) * es, (char *)strip + c * ow * n * es, ow * n * es,
                                     cudaMemcpyDeviceToDevice, s);

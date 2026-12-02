@@ -52,7 +52,7 @@ static std::vector<Output> render(const OnnxGraph &graph, Shape built, const std
             for (int r = 0; r < h; r += tail_rows) {
                 const int end = std::min(r + tail_rows, h);
                 const size_t owned = size_t(4) * w * (end - r);
-                gpu(net->tail(r, end, out.p, false, nullptr));
+                gpu(net->tail(w, h, r, end, out.p, false, nullptr));
                 for (int c = 0; c < 3; ++c)
                     gpu(cudaMemcpy(result.data() + c * plane + size_t(4) * w * r, out.p + c * owned,
                                    owned * 2, cudaMemcpyDeviceToHost));
