@@ -89,6 +89,8 @@ def surfaces(args, dev, stack):
     clip = args.raw_input or args.nv12
     stream = stack.enter_context(clip.open('rb')) if clip else None
     for i, frame in enumerate(ins):
+        if args.alternate_siting:
+            frame.siting = (1, 2)[i % 2]  # AJI_SITING_LEFT, AJI_SITING_CENTER
         data = stream.read(frame.nbytes) if stream else pixels(w, h, i, False, fmt)
         if len(data) != frame.nbytes:
             raise ValueError(f'{clip} needs {count} full {args.input_format} frames of {frame.nbytes} bytes')
@@ -252,6 +254,8 @@ def run(args):
         out = frames[1][0]
         result.update(slot=args.slot, input_format=args.input_format, output_size=[out.width, out.height],
                       output_format='p010' if args.case == 'video' else 'nv12', gpu=summarize(gpu), gpu_pairs_ms=gpu)
+        if args.case == 'video':
+            result['input_siting'] = 'alternating-left-center' if args.alternate_siting else 'left'
         return result
 
 
@@ -267,6 +271,8 @@ def main():
     p.add_argument('--conf', type=Path, help='optional configuration, required for temporal and RIFE-only chains')
     p.add_argument('--trtexec', type=Path, help='TensorRT builder if the selected configuration needs an engine')
     p.add_argument('--input-format', choices=INPUT_FORMATS, default='nv12', help='video input surface format (default nv12)')
+    p.add_argument('--alternate-siting', action='store_true',
+                   help='alternate LEFT and CENTER chroma siting on successive video frames (default: fixed LEFT)')
     clips = p.add_mutually_exclusive_group()
     clips.add_argument('--raw-input', type=Path, help='tightly packed frames in --input-format, little-endian for 16-bit words')
     clips.add_argument('--nv12', type=Path, help='tightly packed NV12 input clip')
@@ -284,6 +290,8 @@ def main():
     p.add_argument('--output', type=Path, help='also save raw pairs and dispatch logs as JSON')
     p.add_argument('--memory-worker', choices=('reference','candidate'), help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.alternate_siting and args.case != 'video':
+        p.error('--alternate-siting requires --case video')
     if args.scale is None:
         args.scale = 2 if args.case == 'video' else 1
     if args.nv12 and args.input_format != 'nv12':

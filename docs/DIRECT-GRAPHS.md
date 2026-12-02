@@ -67,3 +67,22 @@ To check failure handling, build a second test backend with
 `sanity/direct_graph_faults.h` forced into the `aji_trt.cpp` translation unit
 (`/FI` on MSVC, `-include` on GCC or Clang) and pass it as `--fault-backend`.
 The `aji_frame_graph_test` CTest also checks metadata keys and plane binding on a CPU.
+
+## Timing changes in chroma siting
+
+To measure the cost of changing input metadata, run the HD Balanced slot on four
+rotating 720p planar 4:4:4 frames. All three planes have full resolution, so
+changing the siting tag leaves the sampled pixels alone. Both backends receive
+the same frames tagged LEFT, CENTER, LEFT, CENTER.
+
+```sh
+python sanity/paired_bench.py --reference "$BASE_BACKEND" --candidate "$CANDIDATE_BACKEND" \
+  --cuda-runtime "$CUDA_RUNTIME" --models "$MODEL_DIR" --case video --slot 1002 \
+  --width 1280 --height 720 --input-format yuv444p16 --alternate-siting \
+  --pairs 48 --batch 8 --output alternating-siting.json
+```
+
+The benchmark generates its inputs by default. To use footage, pass four tightly
+packed frames with `--raw-input`. For a fixed-LEFT control, omit `--alternate-siting`
+and choose another output file. Each JSON records the siting mode and the paired
+wall-clock and CUDA-event times per frame.

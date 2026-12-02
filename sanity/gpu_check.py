@@ -380,6 +380,9 @@ def cases(sm):
     # the decoder's other surface formats go through their own input kernels
     video += [(f'Balanced {label}', ['--slot', 1002, '--input-format', fmt], 'video') for label, fmt in (
         ('P010 in', 'p010'), ('444p16 in', 'yuv444p16'), ('444p10 in', 'yuv444p10msb'), ('444p12 in', 'yuv444p12msb'))]
+    video.append(('Balanced 444p16 alternating siting',
+                  ['--slot', 1002, '--width', 1280, '--height', 720, '--input-format', 'yuv444p16',
+                   '--alternate-siting', '--pairs', 48], 'video'))
     video.append(('SuperUltraCompact', ['--conf', ROOT/'compact.conf', '--slot', 1, '--width', 1280, '--height', 720], 'compact-v1'))
     catalog = [(n, a, VIDEO, 'video', {need}, False, None) for n, a, need in video]
     catalog.append(('RIFE 4.26 Heavy', ['--case', 'rife', '--conf', ROOT/'rife.conf', '--slot', 1], HEAVY, 'video', {'rife'}, False, None))
