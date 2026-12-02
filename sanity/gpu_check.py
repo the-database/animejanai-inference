@@ -67,6 +67,7 @@ RIFE = {'RIFE 4.26': (426, 'rife_v4.26'), 'RIFE 4.14': (414, 'rife_v4.14'), 'RIF
 RIFE_HEAVY = 'rife_v4.26_heavy'
 SUPER_ULTRA = '2x_AnimeJaNai_Strong_V1_SuperUltraCompact_net_g_100000'
 ESRGAN = '2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx'
+ESRGAN_1600 = '2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx'
 ESRGAN_4X = '4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx'
 FDAT_M = '2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx'
 SPAN_S = '2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx'
@@ -83,7 +84,7 @@ ARCHIVES = {
     'compact-v1': ('https://github.com/the-database/mpv-AnimeJaNai/releases/download/1.0.0/mpv-upscale-2x_animejanai_v1.zip',
                    'b19e6a782626bbf433da3aba0063b95b0bc18efc2bed52980029b3505000ad78', 'video', [f'{SUPER_ULTRA}.onnx']),  # computed here
     'manga': (f'{MANGA}/1.0.0/MangaJaNai_V1_ONNX_fp16.7z',
-              '2c3809d712e3e96d107e2a59802186c284fac49d91a211435c8c896432ba27ab', 'img', [ESRGAN, ESRGAN_4X]),
+              '2c3809d712e3e96d107e2a59802186c284fac49d91a211435c8c896432ba27ab', 'img', [ESRGAN, ESRGAN_4X, ESRGAN_1600]),
     'illustration': (f'{MANGA}/3.0.0/IllustrationJaNai_V3_ONNX_fp16.7z',
                      'bd7db0632b37b95b06410e99f95347980010b2ccc54730e2d68501f25bae898c', 'img', [FDAT_M, SPAN_S, FDAT_M_4X, FDAT_XL]),
     'illustration-bf16': (f'{MANGA}/3.0.0/IllustrationJaNai_V3_ONNX_bf16.7z',
@@ -397,6 +398,7 @@ def cases(sm):
         # a page of overlapping, blended tiles, and a page that DAT pads to its 32-pixel attention windows
         ('ESRGAN 256 tiles', image(ESRGAN, 1200, 16, tile=256, height=1000), 'manga'),
         ('ESRGAN 512 tiles', image(ESRGAN, 2400, 16, tile=512, height=2000), 'manga'),
+        ('ESRGAN four tiles', image(ESRGAN_1600, 704, 24, tile=512, height=896), 'manga'),
         ('DAT2 320x272', image(DAT2, 320, 16, tile=512, height=272), 'illustration-bf16'))]
     return catalog
 
