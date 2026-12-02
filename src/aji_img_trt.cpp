@@ -304,6 +304,36 @@ struct aji_img_model : TileModel {
                                         cudaMemcpyHostToDevice, stream);
         if (P)
             cudaEventRecord(prof_ev[1], stream);
+        const int tr = native ? native->tail_rows() : 0;
+        if (tr > 0) {
+            if (e == cudaSuccess)
+                e = native->body(d_in, in_dt == nvinfer1::DataType::kFLOAT, tile_w, tile_h, stream);
+            const size_t es = dtype_size(out_dt);
+            const size_t ow = (size_t)tile_w * scale, oh = (size_t)tile_h * scale, full_plane = ow * oh;
+            for (int r0 = 0; r0 < tile_h && e == cudaSuccess; r0 += tr) {
+                const int r1 = std::min(tile_h, r0 + tr);
+                const size_t rows = (size_t)(r1 - r0) * scale;
+                const size_t strip_plane = rows * ow;
+                e = native->tail(tile_w, tile_h, r0, r1, d_out, out_dt == nvinfer1::DataType::kFLOAT, stream);
+                if (e == cudaSuccess)
+                    e = cudaMemcpyAsync(h_out, d_out, (size_t)3 * strip_plane * es, cudaMemcpyDeviceToHost, stream);
+                if (e == cudaSuccess)
+                    e = cudaStreamSynchronize(stream);
+                if (e == cudaSuccess) {
+                    for (int c = 0; c < 3; c++)
+                        unpack((const char *)h_out + (size_t)c * strip_plane * es,
+                               out + (size_t)c * full_plane + (size_t)r0 * scale * ow, strip_plane, out_dt);
+                }
+            }
+            if (e != cudaSuccess) {
+                *err = std::string("CUDA error running ") + name + ": " +
+                       cudaGetErrorString(e);
+                return AJI_IMG_ERR;
+            }
+            if (P)
+                prof.wait += ms(t0, clk::now());
+            return AJI_IMG_OK;
+        }
         if (e == cudaSuccess && native) {
             e = native->run(d_in, in_dt == GpuDtype::F32, d_out,
                             out_dt == GpuDtype::F32, tile_w, tile_h, stream);
