@@ -423,6 +423,65 @@ extern "C" int aji_run_pre444(int w, int h,
     return (int)cudaGetLastError();
 }
 
+/* -------- packed 8-bit RGBA/BGRA: no matrix, no resampling -------- */
+
+// Captured window content is full-range gamma-encoded RGB, which is what the
+// models take after the video path's matrix: scale to [0, 1] and back only.
+// dw x dh >= w x h: the extra columns/rows repeat the last ones (edge padding
+// for odd frame sizes; the post kernel crops it off again).
+__global__ void k_pre_packed8(const uint8_t *src, ptrdiff_t stride, int w, int h,
+                              int dw, int dh, int bgr, __half *dst)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dw || y >= dh)
+        return;
+    const int sx = x < w ? x : w - 1, sy = y < h ? y : h - 1;
+    const uchar4 p = ((const uchar4 *)(src + (size_t)sy * stride))[sx];
+    const size_t plane = (size_t)dw * dh, idx = (size_t)y * dw + x;
+    const float k = 1.0f / 255.0f;
+    dst[idx]             = __float2half((bgr ? p.z : p.x) * k);
+    dst[plane + idx]     = __float2half(p.y * k);
+    dst[2 * plane + idx] = __float2half((bgr ? p.x : p.z) * k);
+}
+
+// src is sw x sh; writes the top-left w x h of it (w <= sw, h <= sh).
+__global__ void k_post_packed8(const __half *src, int sw, int sh, int w, int h, int bgr,
+                               uint8_t *dst, ptrdiff_t stride)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h)
+        return;
+    const size_t plane = (size_t)sw * sh, idx = (size_t)y * sw + x;
+    const unsigned char r = (unsigned char)quant(__half2float(src[idx]) * 255.0f, 1.0f, 255.0f);
+    const unsigned char g = (unsigned char)quant(__half2float(src[plane + idx]) * 255.0f, 1.0f, 255.0f);
+    const unsigned char b = (unsigned char)quant(__half2float(src[2 * plane + idx]) * 255.0f, 1.0f, 255.0f);
+    ((uchar4 *)(dst + (size_t)y * stride))[x] =
+        bgr ? make_uchar4(b, g, r, 255) : make_uchar4(r, g, b, 255);
+}
+
+extern "C" int aji_run_pre_packed8(int format, int w, int h, const void *src,
+                                   ptrdiff_t stride, int dw, int dh, void *dst_f16,
+                                   void *stream)
+{
+    k_pre_packed8<<<dim3((dw + 31) / 32, (dh + 7) / 8), dim3(32, 8), 0,
+                    (cudaStream_t)stream>>>(
+        (const uint8_t *)src, stride, w, h, dw, dh, format == AJI_FMT_BGRA8,
+        (__half *)dst_f16);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int aji_run_post_packed8(int format, int sw, int sh, const void *src_f16,
+                                    int w, int h, void *dst, ptrdiff_t stride, void *stream)
+{
+    k_post_packed8<<<dim3((w + 31) / 32, (h + 7) / 8), dim3(32, 8), 0,
+                     (cudaStream_t)stream>>>(
+        (const __half *)src_f16, sw, sh, w, h, format == AJI_FMT_BGRA8, (uint8_t *)dst,
+        stride);
+    return (int)cudaGetLastError();
+}
+
 /* ---------------- resize: RGB fp16 -> RGB fp16 ---------------- */
 
 __global__ void k_rs_h(const __half *src, int h, pass px, float *dst)

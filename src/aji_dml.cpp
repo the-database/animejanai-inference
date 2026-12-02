@@ -43,6 +43,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -103,14 +104,15 @@ enum Kern {
     K_H_F32, K_UV_V_STORE, K_RS_H, K_RS_V,
     K_FILL, K_WINDOW, K_RIFE_CONSTS, K_SCD_PARTIAL, K_SCD_FINAL,
     K_PRE_RGB10, K_POST_RGB10, K_RGB_DIFF_PARTIAL, K_TEMPORAL_GATHER,
-    K_FRAME_DIFF, K_POST_MH,
+    K_FRAME_DIFF, K_POST_MH, K_PRE_PACKED8, K_POST_PACKED8,
 };
 const char *const KERN_ENTRY[] = {
     "cs_uv_h", "cs_v_f32", "cs_pre_combine", "cs_post_matrix",
     "cs_h_f32", "cs_uv_v_store", "cs_rs_h", "cs_rs_v",
     "cs_fill", "cs_window", "cs_rife_consts", "cs_scd_partial",
     "cs_scd_final", "cs_pre_rgb10", "cs_post_rgb10", "cs_rgb_diff_partial",
-    "cs_temporal_gather", "cs_frame_diff", "cs_post_mh",
+    "cs_temporal_gather", "cs_frame_diff", "cs_post_mh", "cs_pre_packed8",
+    "cs_post_packed8",
 };
 
 // cs_post_mh's tile: POST_CO outputs per group row, their source span and taps in
@@ -257,7 +259,16 @@ struct aji_ctx {
     int pre_key[4] = {0}, post_key[4] = {0};
     ComPtr<ID3D12Resource> in_y, in_uv, out_y, out_uv;  // plane staging
     uint32_t in_pitch = 0, out_pitch = 0;
-    int stage_key[3] = {0};     // format, in dims valid for staging
+    int stage_key[4] = {0};     // in format, out format, in dims valid for staging
+    // the caller's frame size for packed RGB frames (aji_configure_any pads odd
+    // sizes to the even in_w x in_h and crops back to user_out_*)
+    int user_in_w = 0, user_in_h = 0, user_out_w = 0, user_out_h = 0;
+    // aji_infer_d3d11's output hand-off: signaled on our queue, waited on the
+    // caller's D3D11 context (a fence of its own: see done_fence)
+    ComPtr<ID3D12Fence> out_fence;
+    ComPtr<ID3D11Fence> out_fence11;
+    uint64_t out_val = 0;
+    std::set<struct aji_d3d11_image *> images;
 
     // Pre-RIFE downscale (rife-first only; see aji_trt for the design): the
     // filter downscales source -> work via aji_resize before RIFE. aji_resize
@@ -549,7 +560,7 @@ std::unique_ptr<DmlPlan> pre_plan_create(aji_ctx *c, int format, int w, int h,
     p->format = format;
     p->w = w;
     p->h = h;
-    if (format == AJI_FMT_RGB10A2)
+    if (format == AJI_FMT_RGB10A2 || aji_format_is_packed_rgb(format))
         return p;   // RGB input is a pure unpack: no resample plan/scratch
     const int cw = w >> 1, ch = h >> 1;
     double sx, sy;
@@ -570,7 +581,7 @@ std::unique_ptr<DmlPlan> post_plan_create(aji_ctx *c, int format, int w, int h,
     p->format = format;
     p->w = w;
     p->h = h;
-    if (format == AJI_FMT_RGB10A2)
+    if (format == AJI_FMT_RGB10A2 || aji_format_is_packed_rgb(format))
         return p;   // RGB output is a pure pack: no resample plan/scratch
     const int cw = w >> 1, ch = h >> 1;
     double sx, sy;
@@ -895,6 +906,35 @@ bool record_pre_rgb10(aji_ctx *c, Recorder &r, DmlPlan *p, ID3D12Resource *rgb_b
     return true;
 }
 
+// pre for packed 8-bit RGBA/BGRA: frame w x h into the dw x dh tensor
+// (edge-padded when the frame is odd-sized).
+bool record_pre_packed8(aji_ctx *c, Recorder &r, int format, int w, int h, int dw, int dh,
+                        ID3D12Resource *buf, uint32_t pitch, ID3D12Resource *dst,
+                        int dst_off, bool io16)
+{
+    KernArgs a = {};
+    a.di[0] = w; a.di[1] = h; a.di[2] = dw; a.di[3] = dh;
+    a.dj[0] = (int)pitch; a.dj[1] = dst_off; a.dj[2] = format == AJI_FMT_BGRA8;
+    if (!r.dispatch(K_PRE_PACKED8, false, io16, a, NULL, NULL, buf, NULL, dst, dw / 2,
+                    dh, 1))
+        return false;
+    r.uav_barrier();
+    return true;
+}
+
+// post for packed 8-bit RGBA/BGRA: the top-left w x h of the sw x sh tensor.
+bool record_post_packed8(aji_ctx *c, Recorder &r, int format, int sw, int sh, int w, int h,
+                         ID3D12Resource *src, ID3D12Resource *buf, uint32_t pitch, bool io16)
+{
+    KernArgs a = {};
+    a.di[0] = sw; a.di[1] = sh; a.di[2] = w; a.di[3] = h;
+    a.dj[0] = (int)pitch; a.dj[1] = format == AJI_FMT_BGRA8;
+    if (!r.dispatch(K_POST_PACKED8, false, io16, a, NULL, NULL, src, buf, NULL, w, h, 1))
+        return false;
+    r.uav_barrier();
+    return true;
+}
+
 // post for packed 10-bit RGB output: a single pack pass from the tensor — the
 // inverse of record_pre_rgb10. rgb_buf = the packed R10G10B10A2 plane.
 bool record_post_rgb10(aji_ctx *c, Recorder &r, DmlPlan *p, ID3D12Resource *src,
@@ -1058,6 +1098,10 @@ DXGI_FORMAT plane_fmt(int format, int plane)
     // packed 10-bit RGB: one plane, 4 bytes/pixel
     if (format == AJI_FMT_RGB10A2)
         return DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (format == AJI_FMT_BGRA8)
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (format == AJI_FMT_RGBA8)
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
     if (format == AJI_FMT_P010)
         return plane ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM;
     return plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
@@ -2105,6 +2149,18 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         return nullptr;
     }
     CloseHandle(fh);
+    // aji_infer_d3d11's output hand-off, the other direction
+    fh = NULL;
+    // (optional: without it there are no D3D11 images; aji_d3d11_caps says so)
+    if (FAILED(c->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&c->out_fence))) ||
+        FAILED(c->dev->CreateSharedHandle(c->out_fence.Get(), NULL, GENERIC_ALL, NULL, &fh)) ||
+        FAILED(dev11_5->OpenSharedFence(fh, IID_PPV_ARGS(&c->out_fence11)))) {
+        c->out_fence.Reset();
+        c->out_fence11.Reset();
+        c->verbose("shared output fence D3D12->D3D11 setup failed: no D3D11 images");
+    }
+    if (fh)
+        CloseHandle(fh);
 
 #ifdef AJI_VULKAN
     // Vulkan on the adapter the player renders on, and the handoff fence. Any
@@ -2189,6 +2245,9 @@ extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
     return AJI_OK;
 }
 
+static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h);
+
+// aji_configure: even sizes only, as always (YUV callers rely on the refusal).
 extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                                         int *out_w, int *out_h)
 {
@@ -2197,6 +2256,60 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
 #endif
     if (!c || w < 2 || h < 2 || (w & 1) || (h & 1))
         return AJI_ERR_SHAPE;
+    const int r = configure_even(c, w, h, fps, out_w, out_h);
+    if (r >= 0) {
+        c->user_in_w = c->in_w;
+        c->user_in_h = c->in_h;
+        c->user_out_w = c->out_w;
+        c->user_out_h = c->out_h;
+    }
+    return r;
+}
+
+// aji_configure_any: odd sizes too, for packed RGB frames (the CUDA backends'
+// rules): configure the even size one larger, pad the frame's last
+// column/row in and crop the output back.
+extern "C" AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                            int *out_w, int *out_h)
+{
+#ifdef AJI_VULKAN
+    if (c && c->vkv) return c->vkv->configure(w, h, fps, out_w, out_h);
+#endif
+    if (!c || w < 2 || h < 2)
+        return AJI_ERR_SHAPE;
+    const int pw = (w + 1) & ~1, ph = (h + 1) & ~1;
+    int ow = 0, oh = 0;
+    const int r = configure_even(c, pw, ph, fps, &ow, &oh);
+    if (r < 0)
+        return r;
+    c->user_in_w = c->in_w;
+    c->user_in_h = c->in_h;
+    c->user_out_w = c->out_w;
+    c->user_out_h = c->out_h;
+    if (pw != w || ph != h) {
+        bool resizes = c->has_pre_resize;
+        for (const Step &st : c->steps)
+            resizes = resizes || st.kind == Step::RESIZE;
+        if (r == 1 && (c->in_w != pw || c->in_h != ph || resizes)) {
+            c->active = false;
+            c->set_error("odd sizes (%dx%d) need a chain without a resize before the "
+                         "upscale", w, h);
+            return AJI_ERR_SHAPE;
+        }
+        c->user_in_w = w;
+        c->user_in_h = h;
+        c->user_out_w = (int)lround((double)c->out_w * w / pw);
+        c->user_out_h = (int)lround((double)c->out_h * h / ph);
+        ow = r == 1 ? c->user_out_w : w;
+        oh = r == 1 ? c->user_out_h : h;
+    }
+    if (out_w) *out_w = ow;
+    if (out_h) *out_h = oh;
+    return r;
+}
+
+static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h)
+{
 
     // re-read the conf each configure so edits apply without restart
     std::string err;
@@ -2624,6 +2737,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
 // hwuploaded 4:4:4 source) round-trips as full-res RGB; 4:2:0 stays 4:2:0.
 static int check_in_frame(aji_ctx *c, const aji_frame *in)
 {
+    // packed 8-bit RGB: aji_infer only (the temporal calls take YUV/RGB10)
     if (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
         in->format != AJI_FMT_RGB10A2) {
         c->set_error("unsupported input format %d", in->format);
@@ -2652,6 +2766,25 @@ static int check_out_frame(aji_ctx *c, const aji_frame *out, int in_format)
     return AJI_OK;
 }
 
+// aji_infer's checks for packed 8-bit RGB frames: both sides packed (the byte
+// orders may differ), sizes against the caller's (odd sizes are padded inside).
+static int check_packed_frames(aji_ctx *c, const aji_frame *in, const aji_frame *out)
+{
+    if (aji_format_is_packed_rgb(in->format) != aji_format_is_packed_rgb(out->format)) {
+        c->set_error("packed RGB frames (bgra8/rgba8) need packed RGB on both "
+                     "sides (input %d, output %d)", in->format, out->format);
+        return AJI_ERR_FORMAT;
+    }
+    if (in->width != c->user_in_w || in->height != c->user_in_h ||
+        out->width != c->user_out_w || out->height != c->user_out_h) {
+        c->set_error("frame dims %dx%d->%dx%d do not match configured %dx%d->%dx%d",
+                     in->width, in->height, out->width, out->height, c->user_in_w,
+                     c->user_in_h, c->user_out_w, c->user_out_h);
+        return AJI_ERR_SHAPE;
+    }
+    return AJI_OK;
+}
+
 // Source frame -> RGB tensor in buf[0]: plane staging + pre/post plans
 // (built lazily per format/dims), the D3D11 -> D3D12 input handoff, the
 // texture copies and the pre kernels. Submits.
@@ -2659,16 +2792,22 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
 {
     // RGB10 round-trips as a single 4-byte packed plane (no chroma, no
     // matrix); NV12 luma is 1 byte, P010 2. out == in format.
-    const bool in_rgb = in->format == AJI_FMT_RGB10A2;
+    const bool packed = aji_format_is_packed_rgb(in->format);
+    const bool in_rgb = in->format == AJI_FMT_RGB10A2 || packed;  // one 4-byte plane
     const int bpp = in_rgb ? 4 : (in->format == AJI_FMT_P010 ? 2 : 1);
-    const aji_csp csp =
-        aji_resample::make_csp(in->format, in->matrix, in->range);
+    const aji_csp csp = packed ? aji_csp{}
+                               : aji_resample::make_csp(in->format, in->matrix, in->range);
+    // packed frames are the caller's size (odd sizes padded on the GPU)
+    const int out_fw = packed ? c->user_out_w : c->out_w;
+    const int out_fh = packed ? c->user_out_h : c->out_h;
 
     // (re)build staging + plans on format/dim changes
-    const int skey[3] = {in->format, in->width, in->height};
+    const int skey[4] = {in->format, out_fw, in->width, in->height};
     if (memcmp(skey, c->stage_key, sizeof(skey)) != 0) {
+        if (c->stage_key[0])  // frames still queued may use the old buffers
+            drain_queue(c, 10000);
         c->in_pitch = align256((uint32_t)(in->width * bpp));
-        c->out_pitch = align256((uint32_t)(c->out_w * bpp));
+        c->out_pitch = align256((uint32_t)(out_fw * bpp));
         c->in_y = make_buffer(c->dev.Get(),
                               (uint64_t)c->in_pitch * in->height, false);
         // RGB input is a single packed plane; no chroma plane buffer.
@@ -2677,7 +2816,7 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
                                         (uint64_t)c->in_pitch * (in->height / 2),
                                         false);
         c->out_y = make_buffer(c->dev.Get(),
-                               (uint64_t)c->out_pitch * c->out_h, false);
+                               (uint64_t)c->out_pitch * out_fh, false);
         c->out_uv = in_rgb ? nullptr
                            : make_buffer(c->dev.Get(),
                                          (uint64_t)c->out_pitch * (c->out_h / 2),
@@ -2715,6 +2854,11 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
         return AJI_ERR;
     if (!tex_covers(c, in_tex, in->width, in->height, "input frame"))
         return AJI_ERR_SHAPE;
+    if (packed && in_tex->GetDesc().Format != plane_fmt(in->format, 0)) {
+        c->set_error("input texture format %d does not match frame format %d",
+                     (int)in_tex->GetDesc().Format, in->format);
+        return AJI_ERR_FORMAT;
+    }
     const UINT in_sub = (UINT)(intptr_t)in->plane[1];
 
     // input-ready handoff: D3D11's queued work (the caller's copy into
@@ -2748,9 +2892,12 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
         ub.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         ub.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         c->cl->ResourceBarrier(1, &ub);
-        if (!record_pre_rgb10(c, r, c->pre_plan.get(), c->in_y.Get(),
-                              c->in_pitch, c->buf[0].Get(), 0,
-                              c->first_elem16))
+        if (packed ? !record_pre_packed8(c, r, in->format, in->width, in->height, c->in_w,
+                                         c->in_h, c->in_y.Get(), c->in_pitch,
+                                         c->buf[0].Get(), 0, c->first_elem16)
+                   : !record_pre_rgb10(c, r, c->pre_plan.get(), c->in_y.Get(),
+                                       c->in_pitch, c->buf[0].Get(), 0,
+                                       c->first_elem16))
             return AJI_ERR;
     } else {
         transition_planes(c, in_tex, in_sub, D3D12_RESOURCE_STATE_COMMON,
@@ -2822,17 +2969,30 @@ static int run_steps(aji_ctx *c, size_t first, size_t last, int *cur)
 static int run_post(aji_ctx *c, int format, int matrix, int range, int cur,
                     const aji_frame *out)
 {
-    const bool in_rgb = format == AJI_FMT_RGB10A2;
-    const aji_csp csp = aji_resample::make_csp(format, matrix, range);
+    const bool packed = aji_format_is_packed_rgb(format);
+    const bool in_rgb = format == AJI_FMT_RGB10A2 || packed;
+    const aji_csp csp = packed ? aji_csp{} : aji_resample::make_csp(format, matrix, range);
     ID3D12Resource *out_tex = open_shared(c, out->plane[0]);
     if (!out_tex)
         return AJI_ERR;
+    if (packed && !tex_covers(c, out_tex, out->width, out->height, "output frame"))
+        return AJI_ERR_SHAPE;
+    if (packed && out_tex->GetDesc().Format != plane_fmt(format, 0)) {
+        c->set_error("output texture format %d does not match frame format %d",
+                     (int)out_tex->GetDesc().Format, format);
+        return AJI_ERR_FORMAT;
+    }
     const UINT out_sub = (UINT)(intptr_t)out->plane[1];
 
     Recorder r{c};
     if (!r.begin())
         return AJI_ERR;
-    if (in_rgb) {
+    if (packed) {
+        if (!record_post_packed8(c, r, format, c->out_w, c->out_h, out->width, out->height,
+                                 c->buf[cur].Get(), c->out_y.Get(), c->out_pitch,
+                                 c->last_elem16))
+            return AJI_ERR;
+    } else if (in_rgb) {
         if (!record_post_rgb10(c, r, c->post_plan.get(), c->buf[cur].Get(),
                                c->out_y.Get(), c->out_pitch, c->last_elem16))
             return AJI_ERR;
@@ -2906,8 +3066,10 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                      "aji_ingest + aji_infer_seq");
         return AJI_ERR;
     }
-    int err = check_in_frame(c, in);
-    if (err == AJI_OK)
+    const bool packed = aji_format_is_packed_rgb(in->format) ||
+                        aji_format_is_packed_rgb(out->format);
+    int err = packed ? check_packed_frames(c, in, out) : check_in_frame(c, in);
+    if (err == AJI_OK && !packed)
         err = check_out_frame(c, out, in->format);
     if (err != AJI_OK)
         return err;
@@ -2926,7 +3088,7 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     if (err == AJI_OK)
         err = run_steps(c, 0, c->steps.size(), &cur);
     if (err == AJI_OK)
-        err = run_post(c, in->format, in->matrix, in->range, cur, out);
+        err = run_post(c, packed ? out->format : in->format, in->matrix, in->range, cur, out);
     // No CPU wait: the guard queues this frame's end-of-frame marker and
     // the caller synchronizes through the ticket API.
     return err;
@@ -4290,6 +4452,142 @@ extern "C" AJI_EXPORT const char *aji_last_error(aji_ctx *c)
     return c ? c->errbuf : "no context";
 }
 
+/* ---------------- D3D11 images (aji.h) ---------------- */
+
+struct aji_d3d11_image {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D12Resource> res;
+    int width = 0, height = 0, format = 0, access = 0;
+};
+
+extern "C" AJI_EXPORT int aji_d3d11_caps(aji_ctx *c)
+{
+#ifdef AJI_VULKAN
+    if (c && c->vkv) return 0;  // a Vulkan-frames context takes VkImages
+#endif
+    return c && c->out_fence11 ? (AJI_D3D11_IMAGES | AJI_D3D11_SHARED) : 0;
+}
+
+extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture, int access)
+{
+    if (!c)
+        return nullptr;
+#ifdef AJI_VULKAN
+    if (c->vkv) {
+        c->set_error("aji_d3d11_register: a Vulkan-frames context takes VkImages");
+        return nullptr;
+    }
+#endif
+    if (!texture || (access != AJI_D3D11_READ && access != AJI_D3D11_WRITE)) {
+        c->set_error("aji_d3d11_register: need a texture and AJI_D3D11_READ or _WRITE");
+        return nullptr;
+    }
+    if (!c->out_fence11) {
+        c->set_error("aji_d3d11_register: no D3D11 images on this context (the shared output "
+                     "fence could not be created)");
+        return nullptr;
+    }
+    auto *tex = (ID3D11Texture2D *)texture;
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    int format = 0;
+    if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) format = AJI_FMT_BGRA8;
+    else if (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) format = AJI_FMT_RGBA8;
+    if (!format || d.MipLevels != 1 || d.ArraySize != 1 || d.SampleDesc.Count != 1) {
+        c->set_error("aji_d3d11_register: texture must be B8G8R8A8_UNORM or R8G8B8A8_UNORM, "
+                     "one mip, one slice, no MSAA (format %d, mips %u, slices %u, samples %u)",
+                     (int)d.Format, d.MipLevels, d.ArraySize, d.SampleDesc.Count);
+        return nullptr;
+    }
+    if (!(d.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
+        c->set_error("aji_d3d11_register: on DirectML/Vulkan textures must be created with "
+                     "D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE (see aji_d3d11_caps)");
+        return nullptr;
+    }
+    ComPtr<ID3D11Device> tdev;
+    tex->GetDevice(&tdev);
+    if (tdev.Get() != c->dev11.Get()) {
+        c->set_error("aji_d3d11_register: the texture is not on the D3D11 device given to "
+                     "aji_create");
+        return nullptr;
+    }
+    auto img = std::make_unique<aji_d3d11_image>();
+    img->res = open_shared_uncached(c, texture);
+    if (!img->res)
+        return nullptr;
+    img->tex = tex;
+    img->width = (int)d.Width;
+    img->height = (int)d.Height;
+    img->format = format;
+    img->access = access;
+    c->images.insert(img.get());
+    return img.release();
+}
+
+extern "C" AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img)
+{
+    if (!c || !img || !c->images.erase(img))
+        return;
+    aji_wait(c, aji_flush(c, nullptr));  // no queued frame may still use it
+    c->shared.erase((void *)img->tex.Get());
+    delete img;
+}
+
+extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in, aji_d3d11_image *out,
+                                          void *cu_stream)
+{
+    (void)cu_stream;
+    if (!c || !in || !out || in == out || !c->images.count(in) || !c->images.count(out))
+        return AJI_ERR;
+    if (in->access != AJI_D3D11_READ || out->access != AJI_D3D11_WRITE) {
+        c->set_error("aji_infer_d3d11: input must be registered for reading, output for writing");
+        return AJI_ERR;
+    }
+    if (!c->active) {
+        c->set_error("aji_infer_d3d11 without an active configuration");
+        return AJI_ERR;
+    }
+    if (in->width != c->user_in_w || in->height != c->user_in_h ||
+        out->width != c->user_out_w || out->height != c->user_out_h) {
+        c->set_error("aji_infer_d3d11: images %dx%d->%dx%d do not match the configured "
+                     "%dx%d->%dx%d", in->width, in->height, out->width, out->height,
+                     c->user_in_w, c->user_in_h, c->user_out_w, c->user_out_h);
+        return AJI_ERR_SHAPE;
+    }
+    // configure clears the per-pointer cache; the images keep their handles
+    c->shared[(void *)in->tex.Get()] = in->res;
+    c->shared[(void *)out->tex.Get()] = out->res;
+    aji_frame fi{}, fo{};
+    fi.width = in->width;
+    fi.height = in->height;
+    fi.format = in->format;
+    fi.plane[0] = in->tex.Get();
+    fo.width = out->width;
+    fo.height = out->height;
+    fo.format = out->format;
+    fo.plane[0] = out->tex.Get();
+    const int r = aji_infer(c, &fi, &fo, nullptr);
+    if (r != AJI_OK)
+        return r;
+    // D3D11 work the caller issues after this call sees the output: the
+    // caller's context waits (on the GPU) for our queue to finish the frame
+    static const bool cpu_wait = [] {
+        const char *e = getenv("AJI_D3D11_OUT_WAIT");
+        return e && !strcmp(e, "cpu");
+    }();
+    // a removed device may never signal the shared fence: don't leave the
+    // caller's context waiting on it
+    if (cpu_wait || FAILED(c->dev->GetDeviceRemovedReason()))
+        return aji_wait(c, aji_flush(c, nullptr));
+    c->out_val++;
+    if (FAILED(c->queue->Signal(c->out_fence.Get(), c->out_val)) ||
+        FAILED(c->ctx11_4->Wait(c->out_fence11.Get(), c->out_val))) {
+        c->set_error("aji_infer_d3d11: output hand-off failed");
+        return AJI_ERR;
+    }
+    return AJI_OK;
+}
+
 extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
 {
     if (!pc || !*pc)
@@ -4303,6 +4601,9 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
         return;
     }
 #endif
+    for (aji_d3d11_image *img : c->images)
+        delete img;
+    c->images.clear();
     chain_teardown(c);
 #ifdef AJI_VULKAN
     if (c->vk && c->vk_sem)

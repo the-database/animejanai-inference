@@ -233,6 +233,69 @@ void cs_post_rgb10(uint3 id : SV_DispatchThreadID)
              R | (G << 10) | (B << 20) | (3u << 30));
 }
 
+// ---- cs_pre_packed8: packed 8-bit RGBA/BGRA -> RGB tensor ----
+// Same values as the CUDA backends' k_pre_packed8: byte * (float)(1/255), the
+// source clamped to its last column/row where the tensor (dw x dh, even) is
+// larger than the frame (w x h, odd sizes). 2 px per thread.
+// di = {w, h, dw, dh}, dj.x = row stride bytes, dj.y = dst element offset,
+// dj.z = 1 for B,G,R,A byte order. d0 = packed u32 in, d2 = tensor out.
+[numthreads(32, 8, 1)]
+void cs_pre_packed8(uint3 id : SV_DispatchThreadID)
+{
+    int w = di.x, h = di.y, dw = di.z, dh = di.w;
+    int x0 = id.x * 2, y = id.y;
+    if (x0 >= dw || y >= dh)
+        return;
+    uint plane = (uint)dw * (uint)dh;
+    int sy = min(y, h - 1);
+    const float k = 0.0039215688593685627f;  // the float 1.0f / 255.0f
+    float rgb[6];
+    [unroll]
+    for (int t = 0; t < 2; t++) {
+        int sx = min(x0 + t, w - 1);
+        uint px = d0.Load((uint)sy * (uint)dj.x + (uint)sx * 4u);
+        float b0 = float(px & 0xffu), b1 = float((px >> 8) & 0xffu), b2 = float((px >> 16) & 0xffu);
+        rgb[t * 3 + 0] = (dj.z ? b2 : b0) * k;
+        rgb[t * 3 + 1] = b1 * k;
+        rgb[t * 3 + 2] = (dj.z ? b0 : b2) * k;
+    }
+    uint base = (uint)dj.y + (uint)y * (uint)dw + (uint)x0;
+    [unroll]
+    for (int p = 0; p < 3; p++) {
+        uint e = p * plane + base;
+#if IO16
+        d2.Store(e * 2u, f32tof16(rgb[p]) | (f32tof16(rgb[3 + p]) << 16u));
+#else
+        d2.Store(e * 4u, asuint(rgb[p]));
+        d2.Store((e + 1u) * 4u, asuint(rgb[3 + p]));
+#endif
+    }
+}
+
+// ---- cs_post_packed8: RGB tensor -> packed 8-bit RGBA/BGRA ----
+// The top-left w x h of the sw x sh tensor (odd sizes crop the padding),
+// rint-clamped to 0..255 as the CUDA backends' k_post_packed8, alpha 255.
+// di = {sw, sh, w, h}, dj.x = row stride bytes, dj.y = 1 for B,G,R,A.
+// d0 = tensor in, d1 = packed u32 out.
+[numthreads(32, 8, 1)]
+void cs_post_packed8(uint3 id : SV_DispatchThreadID)
+{
+    int sw = di.x, sh = di.y, w = di.z, h = di.w;
+    int x = id.x, y = id.y;
+    if (x >= w || y >= h)
+        return;
+    uint plane = (uint)sw * (uint)sh, idx = (uint)y * (uint)sw + x;
+    uint R = (uint)quant(TLOAD(d0, idx) * 255.0f, 1.0f, 255.0f);
+    uint G = (uint)quant(TLOAD(d0, plane + idx) * 255.0f, 1.0f, 255.0f);
+    uint B = (uint)quant(TLOAD(d0, 2u * plane + idx) * 255.0f, 1.0f, 255.0f);
+    if (dj.y) {
+        uint t = R;
+        R = B;
+        B = t;
+    }
+    d1.Store((uint)y * (uint)dj.x + (uint)x * 4u, R | (G << 8) | (B << 16) | 0xff000000u);
+}
+
 // ---- cs_fill: fill a dword range with a constant ----
 // di.x = dword count, dj.x = start dword, dj.y = value bits. d0 = dst.
 [numthreads(256, 1, 1)]
