@@ -9,6 +9,7 @@
     half *sm = reinterpret_cast<half *>(smraw);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int by = blockIdx.y;
+#ifndef AJI_GCONV_NO_BAT
     if constexpr (BAT) {
         const int b = by / p.tiles_y;
         by -= b * p.tiles_y;
@@ -19,6 +20,7 @@
         if (p.r2) p.r2 += op * p.r2s;
         if (p.ws) p.ws += op * p.coutp_all;
     }
+#endif
     const int tx0 = blockIdx.x * TW, ty0 = by * TH;
     const int iy0 = S * ty0 - 1, ix0 = S * tx0 - 1;
     const int och = grid_z / p.ksplit, kz = grid_z % p.ksplit;

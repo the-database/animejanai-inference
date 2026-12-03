@@ -49,7 +49,13 @@ typedef struct aji_img_ctx aji_img_ctx;
 typedef struct aji_img_model aji_img_model;
 
 enum aji_img_backend {
-    AJI_IMG_TENSORRT = 1,
+    AJI_IMG_TENSORRT = 1,   /* NVIDIA: the native CUDA kernels first, a
+                               TensorRT engine for the models they can't
+                               run (aji_trt). Without TensorRT (aji_trt
+                               can't be loaded), libaji 0.35.1+ serves it
+                               with aji_cuda (as AJI_IMG_CUDA) and logs so;
+                               models the native kernels can't run then
+                               fail to load. */
     AJI_IMG_DIRECTML = 2,   /* Windows only */
     AJI_IMG_TENSORRT_RTX = 3, /* TensorRT for RTX (aji_trtrtx): engines
                                  build in-process in seconds; trtexec and
@@ -109,7 +115,9 @@ typedef struct aji_img_device {
 
 /* Number of usable devices for `backend`, filling up to `max` entries
  * of `out` (which may be NULL). Negative if the backend or its runtime
- * cannot be loaded. Each physical GPU is listed once (DirectML skips the
+ * cannot be loaded; AJI_IMG_TENSORRT counts as loaded when aji_cuda serves
+ * it (no TensorRT; see AJI_IMG_TENSORRT above), so this is not a test for
+ * TensorRT being installed. Each physical GPU is listed once (DirectML skips the
  * adapters Windows adds for virtual displays). DirectML lists the
  * high-performance GPU first (a hybrid laptop's discrete GPU), and that is
  * the device id 0 picks. */

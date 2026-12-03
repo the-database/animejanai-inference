@@ -136,7 +136,9 @@ Vulkan frames (`aji_create_vk`, mpv's `hwdec=vulkan`) and the image ABI; it need
 plus the libav sonames it links (`libavcodec.so.63`, ...), with RPATH set to `$ORIGIN`, also
 flat for `animejanai/inference/`. It is its own asset so the player package does not carry
 ~100 MB of libav it never loads. Like the player, it still needs `LD_LIBRARY_PATH` to include
-the inference dir: `libaji_trt.so`'s RUNPATH points at system TensorRT/CUDA paths.
+the inference dir: `libaji_trt.so`'s RUNPATH points at system TensorRT/CUDA paths. It links
+cudart statically (as `aji_harness` does), so with no TensorRT installed it runs on
+`libaji_cuda.so` with the driver alone.
 
 The image is built by `build-image.yml` in `the-database/mpv-AnimeJaNai` from
 `build/Dockerfile.ubuntu2204`, and is shared with that repo's Linux release leg and the mpv

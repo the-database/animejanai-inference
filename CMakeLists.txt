@@ -303,7 +303,9 @@ if(AJI_CUDA)
 # carry non-ASCII paths intact; benchmark.ps1 runs this from the installed
 # package, which may live under a non-ASCII path.
 add_executable(aji_harness src/harness.c $<$<BOOL:${WIN32}>:src/utf8-argv.manifest>)
-target_link_libraries(aji_harness PRIVATE aji CUDA::cudart)
+# Static cudart on Linux: it runs where the TensorRT pack (and its libcudart.so) is not installed
+target_link_libraries(aji_harness PRIVATE aji
+    $<IF:$<PLATFORM_ID:Windows>,CUDA::cudart,CUDA::cudart_static>)
 add_dependencies(aji_harness aji_trt aji_cuda)
 if(TARGET aji_trtrtx)
     add_dependencies(aji_harness aji_trtrtx)
@@ -346,13 +348,14 @@ else()
     if(FFMPEG_FOUND)
         find_package(Threads REQUIRED)    # --preview-session's stdin reader
         add_executable(aji_encode src/encode.c)
-        # CUDA is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows: the
-        # binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel)
-        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1
-            AJI_CUDART_SOVER="${CUDAToolkit_VERSION_MAJOR}")
+        # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
+        # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
+        # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
+        # TensorRT pack.
+        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1)
         target_include_directories(aji_encode SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(aji_encode PRIVATE
-            aji ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
+            aji CUDA::cudart_static ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
         add_dependencies(aji_encode aji_trt aji_cuda)
         set_target_properties(aji_encode PROPERTIES
             BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
