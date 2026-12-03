@@ -234,8 +234,10 @@ is parsed (`native/onnx_graph`, no onnx dependency) and lowered (`native/lower`)
 is instantiated for the chain's size (`native/executor`, `FrameNet::lowered`). A model the
 lowering refuses goes to the image builders on the whole frame (`FrameNet::image`,
 `native/framenet.h`). They size their buffers for their largest input (per input pixel: HAT-L /
-DAT-2 ~10 KB, ESRGAN 4x ~6.5 KB, ESRGAN 2x ~1.6 KB, FDAT_M 2x ~1.4 KB), so the model is first built at a 128x128
-probe for its size rule and per-pixel buffers, and the frame is refused (TensorRT) when weights
+DAT-2 ~10 KB, ESRGAN 4x ~1.3 KB with its default 256-row tail split or ~6.5 KB unsplit, ESRGAN 2x
+~0.6–1.6 KB, FDAT_M 2x ~1.4 KB; `AJI_IMG_TAIL_ROWS=n` overrides the strip height for both the image
+path and `FrameNet::image`, `0` disables splitting), so the model is first built at a 128x128
+probe (with a proportional strip when splitting) for its size rule and per-pixel buffers, and the frame is refused (TensorRT) when weights
 plus buffers scaled to it exceed the free memory less 1 GiB + 10% of the device; otherwise it is
 built at the frame size, reflect-padded at the right and bottom to the model's size rule (HAT: 16,
 as its own graph pads) and cropped back. Whole frames rather than tiles: no seams and no overlap

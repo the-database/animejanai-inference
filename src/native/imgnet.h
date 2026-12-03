@@ -15,12 +15,22 @@
 #ifndef AJI_NATIVE_IMGNET_H
 #define AJI_NATIVE_IMGNET_H
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 
 #include <cuda_runtime.h>
 
 namespace ajinative {
+
+// Default input-row strip height for models that split their upscale tail (ESRGAN), shared by
+// the image path and FrameNet::image. AJI_IMG_TAIL_ROWS=n overrides it (0 disables splitting).
+inline int default_tail_rows()
+{
+    constexpr int kTailRows = 256;
+    const char *tr = std::getenv("AJI_IMG_TAIL_ROWS");
+    return tr ? std::atoi(tr) : kTailRows;
+}
 
 struct OnnxGraph;
 

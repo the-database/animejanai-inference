@@ -218,11 +218,15 @@ std::unique_ptr<FrameNet> FrameNet::image(const OnnxGraph &g, int w, int h, cuda
 
     // The probe: the model's size rule and its buffers per input pixel (they scale with the area;
     // what does not makes the estimate high, not low). Models that split the upscale tail (ESRGAN)
-    // do so in kTailRows strips; probe with a proportional strip so the estimate reflects splitting.
-    constexpr int P = 128, kTailRows = 256;
-    const char *tr_env = std::getenv("AJI_IMG_TAIL_ROWS");
-    const int tail_rows = tr_env ? std::atoi(tr_env) : kTailRows;
-    const int probe_tail = (tail_rows > 0 && h > tail_rows) ? std::max(1, std::min(tail_rows, P / 4)) : 0;
+    // do so in default_tail_rows() strips; probe with a strip proportional to the frame height
+    // (rounded up to a multiple of 4 so unshuffle rounding never under-estimates).
+    constexpr int P = 128;
+    const int tail_rows = default_tail_rows();
+    int probe_tail = 0;
+    if (tail_rows > 0 && h > tail_rows) {
+        const int scaled = (P * tail_rows + h - 1) / h;
+        probe_tail = std::clamp((scaled + 3) / 4 * 4, 4, P - 4);
+    }
     std::unique_ptr<ImgNet> probe = ImgNet::create(g, P, P, s, why, probe_tail);
     if (!probe) return nullptr;
     int a = 1;

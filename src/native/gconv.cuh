@@ -142,8 +142,6 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
         p.dst += op * p.dstride;
         if (p.r1) p.r1 += op * p.r1s;
         if (p.r2) p.r2 += op * p.r2s;
-        if (p.r1f) p.r1f += op * p.r1fs;
-        if (p.dstf) p.dstf += op * p.dstride;
         if (p.ws) p.ws += op * p.coutp_all;
     }
     const int tx0 = blockIdx.x * TW, ty0 = by * TH;

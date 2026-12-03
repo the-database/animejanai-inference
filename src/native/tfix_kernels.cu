@@ -114,7 +114,9 @@ __global__ void k_down(TxMap src, int ih, int iw, TxMap dst, int oh, int ow, int
                     acc[2 * j + 1] += wgt * fv.y;
                 }
             } else {
-                for (int c = 0; c < C; c++) acc[c] += wgt * ld(src, pix, c);
+#pragma unroll
+                for (int c = 0; c < 8; c++)
+                    if (c < C) acc[c] += wgt * ld(src, pix, c);
             }
         }
     }
