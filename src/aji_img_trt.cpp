@@ -307,7 +307,7 @@ struct aji_img_model : TileModel {
         const int tr = native ? native->tail_rows() : 0;
         if (tr > 0) {
             if (e == cudaSuccess)
-                e = native->body(d_in, in_dt == nvinfer1::DataType::kFLOAT, tile_w, tile_h, stream);
+                e = native->body(d_in, in_dt == GpuDtype::F32, tile_w, tile_h, stream);
             const size_t es = dtype_size(out_dt);
             const size_t ow = (size_t)tile_w * scale, oh = (size_t)tile_h * scale, full_plane = ow * oh;
             double strip_unpack = 0.0;
@@ -317,7 +317,7 @@ struct aji_img_model : TileModel {
                 const size_t strip_plane = rows * ow;
                 if (P && r0 > 0)
                     cudaEventRecord(prof_ev[1], stream);
-                e = native->tail(tile_w, tile_h, r0, r1, d_out, out_dt == nvinfer1::DataType::kFLOAT, stream);
+                e = native->tail(tile_w, tile_h, r0, r1, d_out, out_dt == GpuDtype::F32, stream);
                 if (P)
                     cudaEventRecord(prof_ev[2], stream);
                 if (e == cudaSuccess)
