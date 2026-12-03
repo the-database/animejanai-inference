@@ -4,7 +4,9 @@
  * Forwards to the backend named in aji_img_create_params (aji_trt /
  * aji_trtrtx / aji_cuda / aji_dml / aji_vk from our own directory), so a consumer loads one library and
  * never links TensorRT or ONNX Runtime. Backend libraries are loaded on
- * first use and stay loaded for the life of the process.
+ * first use and stay loaded for the life of the process. AJI_IMG_TENSORRT
+ * falls back to aji_cuda (the native CUDA kernels without TensorRT) when
+ * aji_trt can't be loaded, as the video dispatcher does.
  */
 
 #include "aji_image.h"
@@ -141,6 +143,25 @@ ImgBackend *backend_for(int backend, std::string *err)
     return &b;
 }
 
+// The backend that serves `backend`: AJI_IMG_TENSORRT is aji_trt, or aji_cuda
+// when aji_trt can't be loaded (no TensorRT); *served is the value to pass on
+// (AJI_IMG_CUDA then) and *trt_err why aji_trt didn't load.
+ImgBackend *serving(int backend, int *served, std::string *err, std::string *trt_err = nullptr)
+{
+    *served = backend;
+    ImgBackend *be = backend_for(backend, err);
+    if (be || backend != AJI_IMG_TENSORRT)
+        return be;
+    std::string cuda_err;
+    ImgBackend *cuda = backend_for(AJI_IMG_CUDA, &cuda_err);
+    if (!cuda)
+        return nullptr;  // *err stays aji_trt's
+    if (trt_err)
+        *trt_err = *err;
+    *served = AJI_IMG_CUDA;
+    return cuda;
+}
+
 } // namespace
 
 /* Dispatcher handles wrap the backend's. */
@@ -158,30 +179,43 @@ extern "C" AJI_IMG_EXPORT int aji_img_enum_devices(int backend,
                                                    aji_img_device *out, int max)
 {
     std::string err;
-    ImgBackend *be = backend_for(backend, &err);
-    return be ? be->enum_devices(backend, out, max) : -1;
+    int served;
+    ImgBackend *be = serving(backend, &served, &err);
+    return be ? be->enum_devices(served, out, max) : -1;
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_release_device(int backend, uint64_t device_id)
 {
     std::string err;
-    ImgBackend *be = backend_for(backend, &err);
+    int served;
+    ImgBackend *be = serving(backend, &served, &err);
     if (!be)
         return -1;
-    return be->release_device ? be->release_device(backend, device_id) : -1;
+    return be->release_device ? be->release_device(served, device_id) : -1;
 }
 
 extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_params *p,
                                                       char *err, size_t err_size)
 {
-    std::string e;
-    ImgBackend *be = p ? backend_for(p->backend, &e) : nullptr;
+    std::string e, trt_err;
+    int served = 0;
+    ImgBackend *be = p ? serving(p->backend, &served, &e, &trt_err) : nullptr;
     if (!be) {
         if (err && err_size)
             snprintf(err, err_size, "%s", p ? e.c_str() : "no params");
         return nullptr;
     }
-    aji_img_ctx *inner = be->create(p, err, err_size);
+    aji_img_create_params cp = *p;
+    if (served != p->backend) {
+        cp.backend = served;
+        if (p->log) {
+            p->log(p->log_opaque, 2, ("TensorRT (aji_trt): " + trt_err).c_str());
+            p->log(p->log_opaque, 1,
+                   "TensorRT isn't available; using the CUDA native kernels alone "
+                   "(aji_cuda). Models they can't run will fail.");
+        }
+    }
+    aji_img_ctx *inner = be->create(&cp, err, err_size);
     if (!inner)
         return nullptr;
     return new aji_img_ctx{be, inner};

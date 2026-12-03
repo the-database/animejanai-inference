@@ -49,7 +49,13 @@ typedef struct aji_img_ctx aji_img_ctx;
 typedef struct aji_img_model aji_img_model;
 
 enum aji_img_backend {
-    AJI_IMG_TENSORRT = 1,
+    AJI_IMG_TENSORRT = 1,   /* NVIDIA: the native CUDA kernels first, a
+                               TensorRT engine for the models they can't
+                               run (aji_trt). Without TensorRT (aji_trt
+                               can't be loaded), libaji 0.35.1+ serves it
+                               with aji_cuda (as AJI_IMG_CUDA) and logs so;
+                               models the native kernels can't run then
+                               fail to load. */
     AJI_IMG_DIRECTML = 2,   /* Windows only */
     AJI_IMG_TENSORRT_RTX = 3, /* TensorRT for RTX (aji_trtrtx): engines
                                  build in-process in seconds; trtexec and
