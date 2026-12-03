@@ -17,7 +17,9 @@
  * AJI_IMG_PROFILE=1 prints a timing line per image to stderr.
  *
  * Also built into aji_trtrtx (AJI_TRTRTX) as the AJI_IMG_TENSORRT_RTX
- * backend: engines then build in-process (core/trt_engine).
+ * backend: engines then build in-process (core/trt_engine). And into
+ * aji_cuda (AJI_NO_TRT) as AJI_IMG_CUDA: native kernels only, no engines;
+ * aji_img_load refuses a model they can't run, with why.
  */
 
 #include <algorithm>
@@ -41,7 +43,9 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifndef AJI_NO_TRT
 #include <NvInfer.h>
+#endif
 
 #include "aji_image.h"
 #include "onnx_shape.h"
@@ -51,7 +55,11 @@
 #include "core/half_array.h"
 #include "core/tiling.h"
 #include "core/tiling_gpu.h"
+#ifdef AJI_NO_TRT
+#include "core/cuda_util.h"
+#else
 #include "core/trt_engine.h"
+#endif
 
 namespace fs = std::filesystem;
 using namespace ajicore;
@@ -61,7 +69,16 @@ extern bool aji_test_force_tile_blend;
 extern unsigned aji_test_tile_graph_launches;
 #endif
 
-#ifdef AJI_TRTRTX
+#ifdef AJI_NO_TRT
+#define AJI_IMG_THIS_BACKEND AJI_IMG_CUDA
+#define AJI_TRT_PRODUCT "TensorRT"
+// aji_cuda: no engines (every model runs on the native kernels)
+struct ModelEngine {};
+struct TrtLogger {
+    log_fn fn = nullptr;
+    void *opaque = nullptr;
+};
+#elif defined(AJI_TRTRTX)
 #define AJI_IMG_THIS_BACKEND AJI_IMG_TENSORRT_RTX
 #else
 #define AJI_IMG_THIS_BACKEND AJI_IMG_TENSORRT
@@ -80,21 +97,29 @@ uint64_t pci_id(const cudaDeviceProp &p)
            ((uint64_t)(uint32_t)p.pciBusID << 8) | (uint64_t)(p.pciDeviceID & 0xff);
 }
 
-size_t dtype_size(nvinfer1::DataType t)
+size_t dtype_size(GpuDtype t)
 {
-    switch (t) {
-    case nvinfer1::DataType::kFLOAT: return 4;
-    case nvinfer1::DataType::kHALF:
-    case nvinfer1::DataType::kBF16: return 2;
-    default: return 0;
-    }
+    return t == GpuDtype::F32 ? 4 : 2;
 }
 
-void pack(const float *src, void *dst, size_t n, nvinfer1::DataType t)
+#ifndef AJI_NO_TRT
+// An engine I/O type as the tiling's; false unless fp32, fp16 or bf16.
+bool from_trt(nvinfer1::DataType t, GpuDtype *out)
 {
-    if (t == nvinfer1::DataType::kFLOAT) {
+    switch (t) {
+    case nvinfer1::DataType::kFLOAT: *out = GpuDtype::F32; return true;
+    case nvinfer1::DataType::kHALF: *out = GpuDtype::F16; return true;
+    case nvinfer1::DataType::kBF16: *out = GpuDtype::BF16; return true;
+    default: return false;
+    }
+}
+#endif
+
+void pack(const float *src, void *dst, size_t n, GpuDtype t)
+{
+    if (t == GpuDtype::F32) {
         memcpy(dst, src, n * 4);
-    } else if (t == nvinfer1::DataType::kHALF) {
+    } else if (t == GpuDtype::F16) {
         f32_to_f16_array(src, static_cast<uint16_t *>(dst), n);
     } else {
         uint16_t *d = (uint16_t *)dst;
@@ -103,11 +128,11 @@ void pack(const float *src, void *dst, size_t n, nvinfer1::DataType t)
     }
 }
 
-void unpack(const void *src, float *dst, size_t n, nvinfer1::DataType t)
+void unpack(const void *src, float *dst, size_t n, GpuDtype t)
 {
-    if (t == nvinfer1::DataType::kFLOAT) {
+    if (t == GpuDtype::F32) {
         memcpy(dst, src, n * 4);
-    } else if (t == nvinfer1::DataType::kHALF) {
+    } else if (t == GpuDtype::F16) {
         f16_to_f32_array(static_cast<const uint16_t *>(src), dst, n);
     } else {
         const uint16_t *s = (const uint16_t *)src;
@@ -125,15 +150,19 @@ struct aji_img_ctx {
     int device = 0;  // CUDA ordinal
     CUdevice cu_dev = 0;
     CUcontext cu_ctx = nullptr;
+#ifndef AJI_NO_TRT
     std::unique_ptr<nvinfer1::IRuntime> runtime;
+#endif
     std::string cache_dir, trtexec, trtexec_env;
 
     // Guards everything below. Engine builds run one at a time: `building`
     // is the model whose trtexec is running, the rest wait in build_queue.
     std::mutex mu;
+#ifndef AJI_NO_TRT
     AsyncBuild build;
     aji_img_model *building = nullptr;
     std::deque<aji_img_model *> build_queue;
+#endif
     std::set<aji_img_model *> models;
     std::set<std::string> cleaned_dirs;
     std::string err;
@@ -177,8 +206,8 @@ struct aji_img_model : TileModel {
     size_t buf_bytes = 0;   // d_in + d_out
     int64_t native_act = 0; // native kernels: the model's own buffers for its tile (not in the shared activations)
     uint64_t act_gen = 0;   // c->act_gen when me.exec was pointed at c->act
-    nvinfer1::DataType in_dt = nvinfer1::DataType::kFLOAT;
-    nvinfer1::DataType out_dt = nvinfer1::DataType::kFLOAT;
+    GpuDtype in_dt = GpuDtype::F32;
+    GpuDtype out_dt = GpuDtype::F32;
     cudaStream_t stream = nullptr;
     void *d_in = nullptr, *d_out = nullptr;  // device tensors
     void *h_in = nullptr, *h_out = nullptr;  // pinned staging
@@ -192,12 +221,34 @@ struct aji_img_model : TileModel {
     cudaGraphExec_t tile_graph = nullptr;
     int graph_w = 0, graph_h = 0;
 
+    // The engine, for models not on the native kernels (aji_cuda has none:
+    // these are never reached there).
+#ifdef AJI_NO_TRT
+    bool engine_enqueue(cudaStream_t) { return false; }
+    bool engine_set_shape(int, int) { return false; }
+    void engine_release() {}
+#else
+    bool engine_enqueue(cudaStream_t s) { return me.exec->enqueueV3(s); }
+    bool engine_set_shape(int w, int h)
+    {
+        return me.exec->setInputShape(me.in_name, nvinfer1::Dims4{1, in_ch, h, w});
+    }
+    void engine_release()
+    {
+        me.exec.reset();
+        me.engine.reset();
+#ifdef AJI_TRTRTX
+        me.rt.save();  // needs the context, which the callers hold
+#endif
+    }
+#endif
+
     cudaError_t native_tile(int w, int h, bool replay)
     {
         auto issue = [&] {
-            if (native->tail_rows()) return native->body(d_in, in_dt == nvinfer1::DataType::kFLOAT, w, h, stream);
-            return native->run(d_in, in_dt == nvinfer1::DataType::kFLOAT, d_out,
-                               out_dt == nvinfer1::DataType::kFLOAT, w, h, stream);
+            if (native->tail_rows()) return native->body(d_in, in_dt == GpuDtype::F32, w, h, stream);
+            return native->run(d_in, in_dt == GpuDtype::F32, d_out,
+                               out_dt == GpuDtype::F32, w, h, stream);
         };
         if (!replay) return issue();
         if (w != graph_w || h != graph_h) {
@@ -254,9 +305,9 @@ struct aji_img_model : TileModel {
         if (P)
             cudaEventRecord(prof_ev[1], stream);
         if (e == cudaSuccess && native) {
-            e = native->run(d_in, in_dt == nvinfer1::DataType::kFLOAT, d_out,
-                            out_dt == nvinfer1::DataType::kFLOAT, tile_w, tile_h, stream);
-        } else if (e == cudaSuccess && !me.exec->enqueueV3(stream)) {
+            e = native->run(d_in, in_dt == GpuDtype::F32, d_out,
+                            out_dt == GpuDtype::F32, tile_w, tile_h, stream);
+        } else if (e == cudaSuccess && !engine_enqueue(stream)) {
             *err = AJI_TRT_PRODUCT " enqueue failed for " + name;
             return AJI_IMG_ERR;
         }
@@ -313,13 +364,9 @@ struct aji_img_model : TileModel {
             cudaStreamDestroy(stream);
         d_in = d_out = h_in = h_out = nullptr;
         stream = nullptr;
-        me.exec.reset();
-        me.engine.reset();
+        engine_release();
         native.reset();
         act_gen = 0;
-#ifdef AJI_TRTRTX
-        me.rt.save();  // needs the context, which the callers hold
-#endif
     }
 };
 
@@ -360,12 +407,17 @@ bool bind_activations(aji_img_model *m, std::string *err)
     aji_img_ctx *c = m->c;
     if (m->native)
         return true;
+#ifdef AJI_NO_TRT
+    (void)c;
+    (void)err;
+#else
     if (!reserve_activations(c, m->act_need, m->name, err))
         return false;
     if (m->act_gen != c->act_gen) {
         m->me.exec->setDeviceMemoryV2(c->act, c->act_cap);
         m->act_gen = c->act_gen;
     }
+#endif
     return true;
 }
 
@@ -389,6 +441,15 @@ void trim_activations(aji_img_ctx *c)
         std::string ignored;
         reserve_activations(c, need, "", &ignored);
     }
+}
+
+#ifdef AJI_NO_TRT
+void pump(aji_img_ctx *) {}  // no engine builds
+#else
+void fail(aji_img_model *m, const std::string &e)
+{
+    m->state = AJI_IMG_STATE_FAILED;
+    m->c->set_error(e);
 }
 
 bool finalize_locked(aji_img_model *m, std::string *err, bool *keep);
@@ -449,9 +510,8 @@ bool finalize_locked(aji_img_model *m, std::string *err, bool *keep)
     m->scale = m->me.out_w / m->tile_w;
     m->cur_w = m->tile_w;  // load_engine set the full tile shape
     m->cur_h = m->tile_h;
-    m->in_dt = m->me.engine->getTensorDataType(m->me.in_name);
-    m->out_dt = m->me.engine->getTensorDataType(m->me.out_name);
-    if (!dtype_size(m->in_dt) || !dtype_size(m->out_dt)) {
+    if (!from_trt(m->me.engine->getTensorDataType(m->me.in_name), &m->in_dt) ||
+        !from_trt(m->me.engine->getTensorDataType(m->me.out_name), &m->out_dt)) {
         *err = m->name + ": engine I/O must be fp32, fp16 or bf16";
         return false;
     }
@@ -478,12 +538,6 @@ bool finalize_locked(aji_img_model *m, std::string *err, bool *keep)
         return false;
     }
     return true;
-}
-
-void fail(aji_img_model *m, const std::string &e)
-{
-    m->state = AJI_IMG_STATE_FAILED;
-    m->c->set_error(e);
 }
 
 // Load a freshly built (or cached) engine; on failure the model fails.
@@ -528,6 +582,7 @@ void pump(aji_img_ctx *c)
         c->build.start(spec);
     }
 }
+#endif  // AJI_NO_TRT
 
 std::string stem_of(const std::string &path)
 {
@@ -606,6 +661,19 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
         copy_err("cannot retain the CUDA primary context", err, err_size);
         return nullptr;
     }
+#ifdef AJI_NO_TRT
+    {
+        // the native kernels are all there is: a GPU they don't support runs nothing
+        std::string why;
+        if (!ajinative::device_supported(ordinal, &why)) {
+            cuDevicePrimaryCtxRelease(c->cu_dev);
+            copy_err("the CUDA native kernels can't run on this GPU (" + why +
+                         "), and this backend (aji_cuda) has no " AJI_TRT_PRODUCT,
+                     err, err_size);
+            return nullptr;
+        }
+    }
+#else
     {
         CtxGuard guard(c->cu_ctx);
         c->runtime.reset(nvinfer1::createInferRuntime(c->logger));
@@ -615,6 +683,7 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
         copy_err("createInferRuntime failed (" AJI_TRT_PRODUCT " runtime missing?)", err, err_size);
         return nullptr;
     }
+#endif
     c->cache_dir = p->cache_dir ? p->cache_dir : "";
     c->trtexec_env = p->trtexec_env ? p->trtexec_env : "";
 #ifdef _WIN32
@@ -631,9 +700,14 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
 
 namespace {
 
+// (aji_cuda ignores AJI_NATIVE=off: the native kernels are all it has)
 bool native_enabled()
 {
+#ifdef AJI_NO_TRT
+    return true;
+#else
     return ajicore::env_switch(std::getenv("AJI_NATIVE")) != ajicore::EnvSwitch::Off;
+#endif
 }
 
 // The model on native kernels (src/native/imgnet.h) for its tile size: fp16 tile buffers, no
@@ -668,7 +742,7 @@ bool load_native(aji_img_model *m, const std::vector<char> &blob, std::string *w
     m->out_ch = 3;
     m->cur_w = m->tile_w;
     m->cur_h = m->tile_h;
-    m->in_dt = m->out_dt = nvinfer1::DataType::kHALF;
+    m->in_dt = m->out_dt = GpuDtype::F16;
     m->in_elems = (size_t)3 * m->tile_w * m->tile_h;
     m->out_elems = m->in_elems * m->scale * m->scale;
     if (const int tr = m->native->tail_rows(); tr > 0)  // the output of one tail strip
@@ -765,9 +839,10 @@ extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
         return nullptr;
 
     // Native kernels first (AJI_NATIVE=off to disable): no engine to build.
+    std::string why = m->in_ch != 3 ? "not 3-channel" : "fixed input size";
     if (native_candidate(*m, oin)) {
-        std::string why;
         CtxGuard guard(c->cu_ctx);
+        why.clear();
         if (load_native(m.get(), blob, &why)) {
             c->info("native kernels: " + m->name + " (" + m->native->describe() + ")");
             m->state = AJI_IMG_STATE_READY;
@@ -775,8 +850,16 @@ extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
             return m.release();
         }
         m->free_buffers();
+#ifndef AJI_NO_TRT
         c->info("native kernels not used for " + m->name + ": " + why + "; using " AJI_TRT_PRODUCT);
+#endif
     }
+#ifdef AJI_NO_TRT
+    c->set_error(m->name + ": the native kernels can't run this model (" + why +
+                 "), and this backend (aji_cuda) has no " AJI_TRT_PRODUCT);
+    return nullptr;
+#else
+    (void)why;
     blob.clear();
     blob.shrink_to_fit();
 
@@ -859,6 +942,7 @@ extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
     }
     c->models.insert(m.get());
     return m.release();
+#endif
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_model_state(aji_img_model *m)
@@ -886,18 +970,11 @@ extern "C" AJI_IMG_EXPORT int aji_img_model_info_get(aji_img_model *m,
 
 namespace {
 
-const char *dtype_name(nvinfer1::DataType t)
+const char *dtype_name(GpuDtype t)
 {
-    return t == nvinfer1::DataType::kFLOAT  ? "fp32"
-           : t == nvinfer1::DataType::kHALF ? "fp16"
-                                            : "bf16";
-}
-
-GpuDtype gpu_dtype(nvinfer1::DataType t)
-{
-    return t == nvinfer1::DataType::kFLOAT  ? GpuDtype::F32
-           : t == nvinfer1::DataType::kHALF ? GpuDtype::F16
-                                            : GpuDtype::BF16;
+    return t == GpuDtype::F32   ? "fp32"
+           : t == GpuDtype::F16 ? "fp16"
+                                : "bf16";
 }
 
 // Make a device buffer hold at least `need` bytes (grow only).
@@ -955,8 +1032,7 @@ int upscale_gpu(aji_img_model &m, const aji_img_buffer *in,
         ox = even_origins(W, m.tile_w, m.overlap, &Tw);
         oy = even_origins(H, m.tile_h, m.overlap, &Th);
         if (!m.native && (Tw != m.cur_w || Th != m.cur_h)) {
-            if (!m.me.exec->setInputShape(m.me.in_name,
-                                          nvinfer1::Dims4{1, m.in_ch, Th, Tw})) {
+            if (!m.engine_set_shape(Tw, Th)) {
                 *err = m.name + ": setInputShape " + std::to_string(Tw) + "x" +
                        std::to_string(Th) + " failed";
                 return AJI_IMG_ERR;
@@ -981,7 +1057,7 @@ int upscale_gpu(aji_img_model &m, const aji_img_buffer *in,
         graph_tiles = false;  // reference also issues every native kernel directly
     }
 #endif
-    const GpuDtype in_t = gpu_dtype(m.in_dt), out_t = gpu_dtype(m.out_dt);
+    const GpuDtype in_t = m.in_dt, out_t = m.out_dt;
     cudaStream_t st = m.stream;
     GpuTileScratch &g = m.c->gpu;
 
@@ -1082,7 +1158,7 @@ int upscale_gpu(aji_img_model &m, const aji_img_buffer *in,
                 e = m.native_tile(Tw, Th, graph_tiles);
                 if (e != cudaSuccess)
                     return cuda_fail(e, "native kernels");
-            } else if (!m.me.exec->enqueueV3(st)) {
+            } else if (!m.engine_enqueue(st)) {
                 cudaStreamSynchronize(st);
                 *err = AJI_TRT_PRODUCT " enqueue failed for " + m.name;
                 return AJI_IMG_ERR;
@@ -1160,9 +1236,7 @@ extern "C" AJI_IMG_EXPORT int aji_img_upscale(aji_img_model *m,
         } else if (std::getenv("AJI_IMG_CPU_TILING")) {
             // the host tiling path, for comparison; fixed full-size tiles
             if (!m->native && (m->cur_w != m->tile_w || m->cur_h != m->tile_h) &&
-                m->me.exec->setInputShape(
-                    m->me.in_name,
-                    nvinfer1::Dims4{1, m->in_ch, m->tile_h, m->tile_w})) {
+                m->engine_set_shape(m->tile_w, m->tile_h)) {
                 m->cur_w = m->tile_w;
                 m->cur_h = m->tile_h;
             }
@@ -1186,6 +1260,7 @@ extern "C" AJI_IMG_EXPORT void aji_img_release(aji_img_model **pm)
     aji_img_ctx *c = m->c;
     {
         std::lock_guard<std::mutex> lock(c->mu);
+#ifndef AJI_NO_TRT
         if (c->building == m) {
             c->build.stop();  // kills trtexec; the partial engine is removed
             c->build.done_flag = 0;
@@ -1194,6 +1269,7 @@ extern "C" AJI_IMG_EXPORT void aji_img_release(aji_img_model **pm)
         c->build_queue.erase(std::remove(c->build_queue.begin(),
                                          c->build_queue.end(), m),
                              c->build_queue.end());
+#endif
         c->models.erase(m);
         pump(c);
     }
@@ -1221,9 +1297,11 @@ extern "C" AJI_IMG_EXPORT void aji_img_destroy(aji_img_ctx **pc)
     std::vector<aji_img_model *> left;
     {
         std::lock_guard<std::mutex> lock(c->mu);
+#ifndef AJI_NO_TRT
         c->build.stop();
         c->building = nullptr;
         c->build_queue.clear();
+#endif
         left.assign(c->models.begin(), c->models.end());
     }
     for (aji_img_model *m : left)
@@ -1233,7 +1311,9 @@ extern "C" AJI_IMG_EXPORT void aji_img_destroy(aji_img_ctx **pc)
         c->gpu.release();
         cudaFree(c->act);
         c->act = nullptr;
+#ifndef AJI_NO_TRT
         c->runtime.reset();
+#endif
     }
     cuDevicePrimaryCtxRelease(c->cu_dev);
     {

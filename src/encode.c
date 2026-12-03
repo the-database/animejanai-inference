@@ -4728,7 +4728,7 @@ static void usage(void)
 "           [--no-audio] [--no-subs] [--no-chapters]"
 " [--progress none|line|json]\n"
 "           [--build-only] [--log <f>] [--decoder auto|nvdec|cpu]"
-" [--backend tensorrt|tensorrt-rtx|directml|vulkan]\n"
+" [--backend tensorrt|tensorrt-rtx|cuda|directml|vulkan]\n"
 "           [--device <id>] (a GPU id= from --probe-encoders; default: on\n"
 "                           DirectML the high-performance GPU, on TensorRT CUDA device 0)\n"
 "           [--deinterlace off|ivtc|bwdif] [--square-pixels off|before|after]\n"
@@ -4898,9 +4898,10 @@ int main(int argc, char **argv)
     } else if (!av_strcasecmp(c.o.backend, "vulkan")) {
         c.vk = 1;
     } else if (av_strcasecmp(c.o.backend, "tensorrt") &&
-               av_strcasecmp(c.o.backend, "tensorrt-rtx")) {
-        /* tensorrt-rtx: CUDA frames, like tensorrt */
-        loge("unknown --backend '%s' (tensorrt|tensorrt-rtx|directml|vulkan)",
+               av_strcasecmp(c.o.backend, "tensorrt-rtx") &&
+               av_strcasecmp(c.o.backend, "cuda")) {
+        /* tensorrt-rtx, cuda (native kernels, no TensorRT): CUDA frames, like tensorrt */
+        loge("unknown --backend '%s' (tensorrt|tensorrt-rtx|cuda|directml|vulkan)",
              c.o.backend);
         return 2;
     }

@@ -1,7 +1,10 @@
 /*
  * aji_trt — TensorRT backend for the aji C ABI (see include/aji.h).
  * Also built as aji_trtrtx (AJI_TRTRTX, TensorRT for RTX): the engine
- * plumbing differences live in core/trt_engine.
+ * plumbing differences live in core/trt_engine. And as aji_cuda
+ * (AJI_NO_TRT): the native kernels alone, with no TensorRT to load, for
+ * machines and packages without it. There every model and RIFE runs on
+ * the native kernels or the configure fails with why; nothing is built.
  *
  * Conf mode executes animejanai.conf chains: per-model Catmull-Rom resize
  * steps + 2x model steps, all on fp16 NCHW RGB ping-pong buffers, with
@@ -48,7 +51,9 @@
 #include <d3d11.h>
 #include <cuda_d3d11_interop.h>
 #endif
+#ifndef AJI_NO_TRT
 #include <NvInfer.h>
+#endif
 
 #include "aji.h"
 #include "aji_cuda_init.h"
@@ -58,7 +63,11 @@
 #include "onnx_shape.h"
 #include "core/env_switch.h"
 #include "core/fileio.h"
+#ifdef AJI_NO_TRT
+#include "core/cuda_util.h"
+#else
 #include "core/trt_engine.h"
+#endif
 #include "native/executor.h"
 #include "native/framenet.h"
 #include "native/guard.h"
@@ -80,20 +89,36 @@ const char *DEFAULT_TRT_ENGINE_SETTINGS =
     "--builderOptimizationLevel=5 --optShapes=input:%video_resolution% "
     "--skipInference";
 
-using ajicore::BuildSpec;
 using ajicore::CtxGuard;
 using ajicore::CudaPtr;
-using ajicore::ModelEngine;
-using ajicore::engine_path_for;
 using ajicore::file_exists;
 using ajicore::file_size;
 using ajicore::parse_shape_wh;
 using ajicore::read_file_bytes;
 using ajicore::remove_file;
+#ifdef AJI_NO_TRT
+constexpr bool kTensorRT = false;
+// aji_cuda: what the chain code reads of an engine, never filled (no model
+// runs on one). TensorRT is still the name in the logs: it is what a model
+// the native kernels can't run would need.
+#define AJI_TRT_PRODUCT "TensorRT"
+struct ModelEngine {
+    int out_w = 0, out_h = 0;
+};
+struct Logger {
+    ajicore::log_fn fn = nullptr;
+    void *opaque = nullptr;
+};
+#else
+constexpr bool kTensorRT = true;
+using ajicore::BuildSpec;
+using ajicore::ModelEngine;
+using ajicore::engine_path_for;
 using ajicore::run_build_spec;
 using ajicore::shapes_label;
 using ajicore::short_engine_path_for;
 using Logger = ajicore::TrtLogger;
+#endif
 
 
 struct Step {
@@ -126,7 +151,13 @@ struct aji_ctx {
     int cuda_dev = 0;
     std::string gpu_name;   // cu_dev's name, for the "GPU:" line of the log
 
+#ifdef AJI_NO_TRT
+    // why the native kernels can't run the model being configured (for the
+    // error that it needs TensorRT)
+    std::string no_native_why;
+#else
     std::unique_ptr<nvinfer1::IRuntime> runtime;
+#endif
 
     // conf mode
     bool conf_mode = false;
@@ -162,8 +193,10 @@ struct aji_ctx {
     // worker is running / in aji_poll).
     bool async_build = false;
     bool check_engines_only = false;
+#ifndef AJI_NO_TRT
     ajicore::AsyncBuild build;
     std::set<std::string> failed_builds;
+#endif
 #ifdef AJI_TRTRTX
     // engines built by this context: one that then fails to load is an
     // error, not a stale cache entry to rebuild (which would loop)
@@ -368,6 +401,51 @@ aji_csp make_csp(const aji_frame *f)
     return aji_make_csp(f->format, f->matrix, f->range);
 }
 
+#ifdef AJI_NO_TRT
+// aji_cuda keeps no engines, and must not run the stale cleanup: with no
+// TensorRT version of its own it would take aji_trt's engines for stale.
+void clean_stale_engines(aji_ctx *) {}
+
+// The detail under a model's step when the native kernels can't run it.
+std::string fallback_detail(aji_ctx *c, const std::string &why)
+{
+    c->no_native_why = why;
+    return "needs " AJI_TRT_PRODUCT ", which this backend (aji_cuda) doesn't have "
+           "(native kernels not used: " + why + ")";
+}
+
+// A model (or RIFE) the native kernels can't run: an error, since there is no
+// TensorRT to build an engine with. The step stays in the log with why.
+int ensure_engine(aji_ctx *c, const std::string &name, const std::string &,
+                  const std::string &, ModelEngine *, int, int, int,
+                  const std::string * = nullptr, int = 0)
+{
+    c->log_steps.push_back("Not applied: " + name);
+    c->set_error("%s: the native kernels can't run this model (%s), and this "
+                 "backend (aji_cuda) has no " AJI_TRT_PRODUCT,
+                 name.c_str(), c->no_native_why.c_str());
+    return -1;
+}
+
+void release_engine(ModelEngine &me) { me = {}; }
+
+std::string engine_path_for(const std::string &, const std::string &,
+                            const std::string &, int)
+{
+    return {};
+}
+#else
+std::string fallback_detail(aji_ctx *, const std::string &why)
+{
+    return aji_fallback_detail(AJI_TRT_PRODUCT, why);
+}
+
+void release_engine(ModelEngine &me)
+{
+    me.exec.reset();
+    me.engine.reset();
+}
+
 // Both engine directories: the models' and RIFE's (its own folder when
 // rife_model_dir is set), with the same rules.
 void clean_stale_engines(aji_ctx *c)
@@ -443,6 +521,7 @@ bool load_engine(aji_ctx *c, const std::string &engine_path, ModelEngine *me,
                    engine_path.c_str());
     return true;
 }
+#endif  // AJI_NO_TRT
 
 
 int round_even(double v)
@@ -546,6 +625,7 @@ bool ensure_buffers(aji_ctx *c, size_t first_bytes, size_t second_bytes)
     return true;
 }
 
+#ifndef AJI_NO_TRT
 // Kick a background build of one engine; the configure that called this
 // returns passthrough, and aji_poll() tells the caller when to reconfigure.
 void start_async_build(aji_ctx *c, const BuildSpec &spec)
@@ -766,6 +846,7 @@ int ensure_engine(aji_ctx *c, const std::string &name,
         return -1;
     return load_engine(c, build_epath, me, w, h, ch, rank5_t) ? 1 : -1;
 }
+#endif  // AJI_NO_TRT
 
 void rife_teardown(aji_ctx *c)
 {
@@ -778,8 +859,7 @@ void rife_teardown(aji_ctx *c)
     cudaFree(R.in_tensor);
     cudaFree(R.out_tensor);
     cudaFree(R.scd);
-    R.engine.exec.reset();
-    R.engine.engine.reset();
+    release_engine(R.engine);
     R.native.reset();
     R = {};
 }
@@ -844,7 +924,7 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
             }
         }
         detail = R.native ? aji_native_detail(R.native->describe())
-                          : aji_fallback_detail(AJI_TRT_PRODUCT, why);
+                          : fallback_detail(c, why);
     }
     if (!R.native) {
         const std::string epath =
@@ -1188,6 +1268,21 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
             c->gpu_name = name;
     }
 
+#ifdef AJI_NO_TRT
+    {
+        // The native kernels are all there is: a GPU they don't support can
+        // run nothing, so say so once here rather than per model.
+        std::string why;
+        if (!ajinative::device_supported(c->cuda_dev, &why)) {
+            c->set_error("the CUDA native kernels can't run on this GPU (%s), and "
+                         "this backend (aji_cuda) has no " AJI_TRT_PRODUCT,
+                         why.c_str());
+            if (c->owns_primary)
+                cuDevicePrimaryCtxRelease(c->cu_dev);
+            return nullptr;
+        }
+    }
+#else
     c->runtime.reset(nvinfer1::createInferRuntime(c->logger));
 #ifdef AJI_TRTRTX
     if (ajicore::forced_failure("create"))
@@ -1197,6 +1292,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         c->set_error("createInferRuntime failed");
         return nullptr;
     }
+#endif
 
     if (params->conf_path && params->conf_path[0]) {
         c->conf_mode = true;
@@ -1213,6 +1309,13 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     }
 
     // direct mode
+#ifdef AJI_NO_TRT
+    c->set_error("direct mode (engine_path) needs " AJI_TRT_PRODUCT
+                 ", which this backend (aji_cuda) doesn't have");
+    if (c->owns_primary)
+        cuDevicePrimaryCtxRelease(c->cu_dev);
+    return nullptr;
+#else
     if (!params->engine_path || params->max_width < 2 || params->max_height < 2) {
         c->set_error("direct mode requires engine_path and max dims");
         return nullptr;
@@ -1239,6 +1342,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
             return nullptr;
     }
     return c.release();
+#endif
 }
 
 extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
@@ -1323,6 +1427,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
         return AJI_ERR_CUDA;
     }
     reset_chain_graphs(c);
+#ifndef AJI_NO_TRT  // (aji_cuda has no direct mode: aji_create refuses it)
     if (!c->conf_mode) {
         if (w > c->max_w || h > c->max_h) {
             c->set_error("input %dx%d exceeds direct-mode max %dx%d", w, h,
@@ -1342,11 +1447,18 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
         if (out_h) *out_h = c->out_h;
         return 1;
     }
+#endif
 
     // Conf mode: re-read the conf each configure so edits apply without
     // restarting the player (matches the Python init() behavior).
     std::string err;
     aji_conf_load(c->conf_path.c_str(), &c->conf, &err);
+#ifdef AJI_NO_TRT
+    if (!c->conf.native) {
+        c->verbose("native=off ignored: this backend (aji_cuda) has only the native kernels");
+        c->conf.native = true;
+    }
+#endif
 
     c->engines.clear();
     c->natives.clear();
@@ -1429,7 +1541,8 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
         // Without a shape profile trtexec replaces dynamic dimensions with
         // 1, creating an unusable engine that gets rebuilt on every retry.
         // Temporal models get an explicit shape below regardless of preset.
-        if (t <= 1 && model_frames[mi].dynamic_input &&
+        // (aji_cuda builds no engines, so the settings don't apply there.)
+        if (kTensorRT && t <= 1 && model_frames[mi].dynamic_input &&
             settings_tpl.find("--minShapes=") == std::string::npos &&
             settings_tpl.find("--optShapes=") == std::string::npos &&
             settings_tpl.find("--maxShapes=") == std::string::npos) {
@@ -1590,7 +1703,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
                 max_bytes = std::max(max_bytes, (size_t)3 * cw * ch * 2);
                 continue;
             }
-            detail = aji_fallback_detail(AJI_TRT_PRODUCT, why);
+            detail = fallback_detail(c, why);
         }
 
         const bool rank5 = t > 1 && model_frames[mi].rank5;
@@ -1601,7 +1714,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
         if (c->conf.native && t > 1) {
             std::string why;
             tnative = try_native_temporal(c, m.name, bw, bh, t, &why);
-            detail = tnative ? aji_native_detail(tnative->describe()) : aji_fallback_detail(AJI_TRT_PRODUCT, why);
+            detail = tnative ? aji_native_detail(tnative->describe()) : fallback_detail(c, why);
         }
         if (tnative) {
             const int sc = tnative->scale();
@@ -2415,6 +2528,39 @@ static int run_pre(aji_ctx *c, const aji_frame *in, void *dst,
     return AJI_OK;
 }
 
+#ifdef AJI_NO_TRT
+// No engines in aji_cuda: configure never makes a MODEL step or an engine
+// temporal stage or RIFE, so these are never reached.
+static int enqueue_model(aji_ctx *c, ModelEngine &, void *, void *, cudaStream_t)
+{
+    c->set_error("no " AJI_TRT_PRODUCT " in this backend (aji_cuda)");
+    return AJI_ERR_ENGINE;
+}
+
+static int enqueue_raw(aji_ctx *c, ModelEngine &, void *, void *, cudaStream_t,
+                       const char *)
+{
+    c->set_error("no " AJI_TRT_PRODUCT " in this backend (aji_cuda)");
+    return AJI_ERR_ENGINE;
+}
+#else
+// Run one engine on fp16 tensors bound as they are (the temporal models and
+// RIFE, whose engines are fp16 typed). `what` prefixes the error ("rife ").
+static int enqueue_raw(aji_ctx *c, ModelEngine &me, void *in, void *out,
+                       cudaStream_t stream, const char *what)
+{
+    if (!me.exec->setTensorAddress(me.in_name, in) ||
+        !me.exec->setTensorAddress(me.out_name, out)) {
+        c->set_error("%ssetTensorAddress failed", what);
+        return AJI_ERR_ENGINE;
+    }
+    if (!me.exec->enqueueV3(stream)) {
+        c->set_error("%senqueueV3 failed", what);
+        return AJI_ERR_ENGINE;
+    }
+    return AJI_OK;
+}
+
 static size_t tensor_elems(const nvinfer1::Dims &d)
 {
     size_t n = 1;
@@ -2485,6 +2631,7 @@ static int enqueue_model(aji_ctx *c, ModelEngine &me, void *in, void *out,
     }
     return AJI_OK;
 }
+#endif  // AJI_NO_TRT
 
 // Run steps [first, last) over the ping-pong buffers, starting in buf[*cur];
 // *cur/*cw/*ch track the current buffer and dims.
@@ -2834,16 +2981,10 @@ static int run_temporal_stage(aji_ctx *c, size_t lv, int64_t center,
             return AJI_ERR_CUDA;
         }
     } else {
-        ModelEngine &me = c->engines[st.engine_idx];
-        if (!me.exec->setTensorAddress(me.in_name, T.in_tensor) ||
-            !me.exec->setTensorAddress(me.out_name, T.out_tensor)) {
-            c->set_error("setTensorAddress failed");
-            return AJI_ERR_ENGINE;
-        }
-        if (!me.exec->enqueueV3(stream)) {
-            c->set_error("enqueueV3 failed");
-            return AJI_ERR_ENGINE;
-        }
+        const int e = enqueue_raw(c, c->engines[st.engine_idx], T.in_tensor,
+                                  T.out_tensor, stream, "");
+        if (e != AJI_OK)
+            return e;
     }
     }
     T.runs++;
@@ -3299,6 +3440,10 @@ extern "C" AJI_EXPORT int aji_scale_factor(aji_ctx *c)
 
 extern "C" AJI_EXPORT int aji_poll(aji_ctx *c)
 {
+#ifdef AJI_NO_TRT
+    (void)c;
+    return 0;  // no background builds
+#else
     if (!c || !c->build.done_flag.exchange(0))
         return 0;
     if (c->build.thread.joinable())
@@ -3324,6 +3469,7 @@ extern "C" AJI_EXPORT int aji_poll(aji_ctx *c)
         c->built_engines.insert(c->build.epath);
 #endif
     return 1;  // reconfigure either way; failures latch to passthrough
+#endif
 }
 
 extern "C" AJI_EXPORT int aji_rife_factor(aji_ctx *c, int *num, int *den)
@@ -3582,16 +3728,9 @@ static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_fr
             return AJI_ERR_CUDA;
         }
     } else {
-        ModelEngine &me = R.engine;
-        if (!me.exec->setTensorAddress(me.in_name, R.in_tensor) ||
-            !me.exec->setTensorAddress(me.out_name, R.out_tensor)) {
-            c->set_error("rife setTensorAddress failed");
-            return AJI_ERR_ENGINE;
-        }
-        if (!me.exec->enqueueV3(stream)) {
-            c->set_error("rife enqueueV3 failed");
-            return AJI_ERR_ENGINE;
-        }
+        const int ee = enqueue_raw(c, R.engine, R.in_tensor, R.out_tensor, stream, "rife ");
+        if (ee != AJI_OK)
+            return ee;
     }
 
     // RGB -> padded YUV, then crop the window out
@@ -3647,7 +3786,9 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
     aji_ctx *c = *pc;
     // Stop any in-flight engine build (player quit shouldn't wait minutes
     // for trtexec); the worker's failure path removes the partial engine.
+#ifndef AJI_NO_TRT
     c->build.stop();
+#endif
     {
         CtxGuard guard(c->cu_ctx);
         cudaDeviceSynchronize();    // in-flight ticketed work
@@ -3679,12 +3820,13 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
         temporal_teardown(c);
         c->engines.clear();
         c->natives.clear();
-        c->direct.exec.reset();
-        c->direct.engine.reset();
+        release_engine(c->direct);
 #ifdef AJI_TRTRTX
         c->direct.rt.save();  // needs the context
 #endif
+#ifndef AJI_NO_TRT
         c->runtime.reset();
+#endif
     }
     if (c->owns_primary)
         cuDevicePrimaryCtxRelease(c->cu_dev);
@@ -3694,9 +3836,10 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
 
 extern "C" AJI_EXPORT int aji_stream_policy_version(void)
 {
-#ifdef AJI_TRTRTX
+#if defined(AJI_TRTRTX) || defined(AJI_NO_TRT)
     // The addon cached-only contract is qualified for classic TensorRT.
-    // TensorRT-RTX warm-up/build/fallback requires separate qualification.
+    // TensorRT-RTX warm-up/build/fallback requires separate qualification,
+    // and aji_cuda has no engines to check.
     return 0;
 #else
     return 1;

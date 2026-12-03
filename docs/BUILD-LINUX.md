@@ -118,16 +118,17 @@ ctest --test-dir build -L cpu --output-on-failure    # the CPU-only tests
 `-rpath-link` lets the linker resolve the libav libraries' own dependencies (libswresample,
 ...), which are not on any default search path.
 
-Staging ships **five files only**, flat, so the assembler extracts them straight into
+Staging ships **six files only**, flat, so the assembler extracts them straight into
 `animejanai/inference/`:
 
 ```bash
-cp build/libaji.so build/libaji_trt.so build/libaji_vk.so build/aji_harness build/aji_kernel_test stage/
+cp build/libaji.so build/libaji_trt.so build/libaji_cuda.so build/libaji_vk.so build/aji_harness build/aji_kernel_test stage/
 tar --zstd -C stage -cf aji-linux-x64.tar.zst .
 ```
 
 Note what is **not** in that tarball: `aji_encode` and both DML targets (Windows-only). The
-Windows zip carries eight files. `libaji_vk.so` is the Vulkan backend for every GPU vendor:
+Windows zip carries nine files. `libaji_cuda.so` is the native CUDA kernels without TensorRT
+(`backend=CUDA`, and the dispatcher's fallback when `libaji_trt.so` can't load). `libaji_vk.so` is the Vulkan backend for every GPU vendor:
 Vulkan frames (`aji_create_vk`, mpv's `hwdec=vulkan`) and the image ABI; it needs no CUDA, so
 `backend=Vulkan` runs on AMD and Intel machines that can't load `libaji_trt.so`.
 

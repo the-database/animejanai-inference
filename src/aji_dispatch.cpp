@@ -6,13 +6,14 @@
  * with a warning (NCNN is retired; DirectML serves its audience),
  * "tensorrt-rtx" (also "tensorrt_rtx", "trt-rtx", "trtrtx") -> TensorRT
  * for RTX, "vulkan" (also "vk") -> aji_vk, "metal" (also "mtl") -> aji_metal
- * (macOS; built outside this repo, no fallback when it's missing), anything
- * else incl. absent/no conf -> TensorRT). Loads the
- * sibling backend library (aji_trt / aji_trtrtx / aji_dml / aji_vk /
- * aji_metal) from its own
- * directory and
- * forwards the whole C ABI. Keeps nvinfer/onnxruntime out of the
- * process until the chosen backend actually needs them.
+ * (macOS; built outside this repo, no fallback when it's missing), "cuda"
+ * (also "cuda-native", "native") -> aji_cuda (the CUDA native kernels
+ * without TensorRT), anything else incl. absent/no conf -> TensorRT). Loads
+ * the sibling backend library (aji_trt / aji_trtrtx / aji_cuda / aji_dml /
+ * aji_vk / aji_metal) from its own directory and forwards the whole C ABI.
+ * Keeps nvinfer/onnxruntime out of the process until the chosen backend
+ * actually needs them. When aji_trt can't be loaded (no TensorRT), a conf
+ * context falls back to aji_cuda: the same frames, the native kernels only.
  */
 
 #include "aji.h"
@@ -266,6 +267,34 @@ static bool load_backend(const char *stem, aji_backend *be,
     return true;
 }
 
+/* TensorRT that can't be loaded (not installed, or no aji_trt): the CUDA
+ * native kernels without it (aji_cuda), for conf contexts (direct mode runs
+ * an engine). Not on a load that works and then fails to create: that is
+ * CUDA itself as likely, which aji_cuda needs too. Not for an addon's
+ * cached-only request, which must not switch backends. `err` is why the
+ * TensorRT backend `stem` didn't load; true with *be loaded on aji_cuda. */
+static bool load_cuda_instead(const aji_create_params *params, const char *backend,
+                              const char *stem, const std::string &err,
+                              aji_backend *be, std::string *packs)
+{
+    if (!params->conf_path || !params->conf_path[0] || params->async_build == 2)
+        return false;
+    std::string cuda_err;
+    aji_backend cuda_be = {};
+    if (!load_backend("aji_cuda", &cuda_be, &cuda_err, packs)) {
+        logf_to(params->log, params->log_opaque, 3,
+                "backend CUDA (aji_cuda): %s", cuda_err.c_str());
+        return false;
+    }
+    logf_to(params->log, params->log_opaque, 2, "backend %s (%s): %s", backend, stem,
+            err.c_str());
+    logf_to(params->log, params->log_opaque, 1,
+            "TensorRT failed to load; using the CUDA native kernels "
+            "instead (aji_cuda). Models they can't run will fail.");
+    *be = cuda_be;
+    return true;
+}
+
 extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
 {
     if (!params || params->api_version != AJI_API_VERSION)
@@ -298,6 +327,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         stem = "aji_vk";
     } else if (lower == "metal" || lower == "mtl") {
         stem = "aji_metal";
+    } else if (lower == "cuda" || lower == "cuda-native" || lower == "native") {
+        stem = "aji_cuda";
     } else if (lower == "ncnn") {
         logf_to(params->log, params->log_opaque, 2,
                 "backend=NCNN is retired; using DirectML instead");
@@ -310,7 +341,14 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     aji_ctx *inner = nullptr;
     std::string packs;
     const bool vk = !strcmp(stem, "aji_vk");
-    if (!load_backend(stem, &be, &err, &packs)) {
+    bool loaded = load_backend(stem, &be, &err, &packs);
+    if (!loaded && !strcmp(stem, "aji_trt") &&
+        load_cuda_instead(params, backend.c_str(), stem, err, &be, &packs)) {
+        stem = "aji_cuda";
+        backend = "CUDA";
+        loaded = true;
+    }
+    if (!loaded) {
         logf_to(params->log, params->log_opaque, rtx || vk ? 2 : 0,
                 "backend %s (%s): %s", backend.c_str(), stem, err.c_str());
     } else {
@@ -361,7 +399,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         logf_to(params->log, params->log_opaque, 1,
                 "TensorRT-RTX failed to start; using TensorRT instead");
         be = {};
-        if (!load_backend("aji_trt", &be, &err)) {
+        if (!load_backend("aji_trt", &be, &err) &&
+            !load_cuda_instead(params, "TensorRT", "aji_trt", err, &be, &packs)) {
             logf_to(params->log, params->log_opaque, 0,
                     "backend TensorRT (aji_trt): %s", err.c_str());
             return nullptr;
@@ -786,6 +825,9 @@ extern "C" AJI_EXPORT int aji_stream_policy_version_for_config(const char *path)
         backend = conf.backend;
     }
     for (char &ch : backend) ch = (char)tolower((unsigned char)ch);
+    // TensorRT-RTX and the CUDA native kernels (aji_cuda) aren't qualified
+    // for the cached-only contract (aji_cuda has no engines to check)
     return backend == "tensorrt-rtx" || backend == "tensorrt_rtx" ||
-           backend == "trt-rtx" || backend == "trtrtx" ? 0 : 1;
+           backend == "trt-rtx" || backend == "trtrtx" ||
+           backend == "cuda" || backend == "cuda-native" || backend == "native" ? 0 : 1;
 }

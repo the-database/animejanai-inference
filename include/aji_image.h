@@ -66,6 +66,12 @@ enum aji_img_backend {
                                iPadOS; built outside this repo). As Vulkan:
                                every model must lower, no engine fallback.
                                Older libaji builds reject it. */
+    AJI_IMG_CUDA = 6,       /* libaji's native kernels on CUDA without
+                               TensorRT (aji_cuda; NVIDIA, sm_80+): as
+                               Vulkan, every model must run on them (3
+                               channels, dynamic input size), no engine
+                               fallback; trtexec and trtexec_env are
+                               ignored. Older libaji builds reject it. */
 };
 
 enum aji_img_status {

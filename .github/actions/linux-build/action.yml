@@ -118,3 +118,8 @@ runs:
         cmake --build build -j"$(nproc)"
         test -x build/aji_encode || { echo "aji_encode was not built (ffmpeg not found)"; exit 1; }
         test -f build/libaji_vk.so || { echo "libaji_vk.so was not built"; exit 1; }
+        # aji_cuda is the native kernels without TensorRT: it must load with the driver alone
+        test -f build/libaji_cuda.so || { echo "libaji_cuda.so was not built"; exit 1; }
+        if readelf -d build/libaji_cuda.so | grep -E 'NEEDED.*(nvinfer|cudart)'; then
+          echo "libaji_cuda.so needs TensorRT or the shared CUDA runtime"; exit 1
+        fi

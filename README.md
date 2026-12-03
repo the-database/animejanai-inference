@@ -140,6 +140,9 @@ Things the header can't tell you:
   + `DirectML.dll` for DirectML; `nvinfer_11`, `nvinfer_plugin_11`,
   `nvonnxparser_11`, `cudart64_13`, the builder resource for the GPU's SM and
   `trtexec` for TensorRT (`trtexec` can be passed explicitly instead).
+  `AJI_IMG_CUDA` (`aji_cuda`) needs none of these, only the NVIDIA driver: it
+  runs the models the native CUDA kernels take (3 channels, dynamic input size,
+  sm_80+ GPU) and refuses the rest.
 - **First TensorRT load builds an engine** — minutes, once per model, tile
   size, GPU and TensorRT version; later loads hit the cache (`cache_dir`, or
   the model's directory). `aji_img_load` blocks through the build by default;
