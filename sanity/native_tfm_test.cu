@@ -365,7 +365,7 @@ static void test_dwgemm_gate(int H, int W, int C)
     ck(tmat_upload(tm, w.data(), b.data(), C, C));
     uint16_t *dn = dev(n2), *dh = dev(h1), *dp = dev(std::vector<uint16_t>((size_t)M * Cp, 0));
     float *o1 = dev(x), *o2 = dev(x), *ddw = dev(dw), *ddb = dev(dwb);
-    ck(tdwconv2(dn, Cp, dp, Cp, H, W, C8, ddw, ddb, false, dh, FS, nullptr, nullptr));
+    ck(tdwconv2(dn, Cp, dp, Cp, H, W, C8, ddw, ddb, false, dh, FS, nullptr, nullptr, nullptr));
     TGemm g;
     g.a = dp; g.sa = Cp; g.M = M; g.out = o1; g.so = Cp; g.out_f32 = true; g.add1 = o1; g.s1 = Cp; g.add1_f32 = true;
     ck(tgemm(tm, g, nullptr));
@@ -535,15 +535,15 @@ static void test_ln1_fused(int H, int W, int C, int N)
              *q2 = dev(std::vector<uint16_t>((size_t)M * Np, 0)), *c1 = dev(std::vector<uint16_t>((size_t)M * Cp, 0)),
              *c2 = dev(std::vector<uint16_t>((size_t)M * Cp, 0));
     float *dg = dev(gm), *db = dev(bt), *ddw = dev(dw), *st = dev(std::vector<float>((size_t)M * 2, NAN)), *s1 = dev(std::vector<float>(Cp, 0.f)),
-          *s2 = dev(std::vector<float>(Cp, 0.f));
+          *s2 = dev(std::vector<float>(Cp, 0.f)), *pr = dev(std::vector<float>(tdwconv_parts(H, W, C), 0.f));
     ck(tlayernorm(dx, Cp, dn, Cp, M, C, Cp, dg, db, 1e-5f, nullptr));
     TGemm g;
     g.a = dn; g.sa = Cp; g.M = M; g.out = q1; g.so = Np;
     ck(tgemm(tm, g, nullptr));
-    ck(tdwconv(dn, Cp, c1, Cp, H, W, C, ddw, true, s1, nullptr));
+    ck(tdwconv(dn, Cp, c1, Cp, H, W, C, ddw, true, s1, pr, nullptr));
     g.a = dx; g.out = q2; g.ln_gamma = dg; g.ln_beta = db; g.ln_eps = 1e-5f; g.a_stats_out = st;
     const cudaError_t e1 = tgemm(tm, g, nullptr);
-    const cudaError_t e2 = tdwconv_ln(dx, Cp, c2, Cp, H, W, C, ddw, true, s2, st, dg, db, nullptr);
+    const cudaError_t e2 = tdwconv_ln(dx, Cp, c2, Cp, H, W, C, ddw, true, s2, pr, st, dg, db, nullptr);
     sync();
     char nm[96];
     snprintf(nm, sizeof(nm), "ln1 fused %dx%d %d->%d vs layernorm stored", H, W, C, N);
@@ -662,17 +662,22 @@ static void test_dw_sums(int H, int W, int C)
     std::vector<float> w((size_t)C * 9);
     for (auto &v : w) v = ur(0.5f);
     uint16_t *di = dev(in), *dout = dev(std::vector<uint16_t>((size_t)H * W * st, 0));
-    float *dw = dev(w), *ds = dev(std::vector<float>(C, 0.f));
-    float *dfs = dev(std::vector<float>(C, 0.f));
+    // sums are written, not added to: start them at NaN
+    float *dw = dev(w), *ds = dev(std::vector<float>(C, NAN));
+    float *dfs = dev(std::vector<float>(C, NAN)), *dfs2 = dev(std::vector<float>(C, NAN)), *ds2 = dev(std::vector<float>(C, NAN));
+    float *pr = dev(std::vector<float>(std::max(tdwconv_parts(H, W, C), tcolsum_parts(H * W, C)), NAN));
     uint16_t *dout2 = dev(std::vector<uint16_t>((size_t)H * W * st, 0));
     ck(tdwconv(di, st, dout, st, H, W, C, dw, true, nullptr));
-    ck(tdwconv(di, st, dout2, st, H, W, C, dw, true, dfs, nullptr));  // fused channel sums of the output
-    ck(tcolsum(di, st, H * W, C, ds, nullptr));
+    ck(tdwconv(di, st, dout2, st, H, W, C, dw, true, dfs, pr, nullptr));  // fused channel sums of the output
+    ck(tcolsum(di, st, H * W, C, ds, pr, nullptr));
+    ck(tdwconv(di, st, dout2, st, H, W, C, dw, true, dfs2, pr, nullptr));  // again: the same bits
+    ck(tcolsum(di, st, H * W, C, ds2, pr, nullptr));
     sync();
     auto o = host(dout, (size_t)H * W * st);
     auto o2 = host(dout2, (size_t)H * W * st);
     auto sums = host(ds, C);
     auto fsums = host(dfs, C);
+    const bool same = fsums == host(dfs2, C) && sums == host(ds2, C);
     double mf = 0;
     for (int c = 0; c < C; c++) {
         double s = 0;
@@ -701,7 +706,8 @@ static void test_dw_sums(int H, int W, int C)
     report("dwconv gelu", me, 0.01);
     report("colsum", ms, 1e-4);
     report("dwconv + fused sums", mf, 1e-3);
-    cudaFree(di); cudaFree(dout); cudaFree(dw); cudaFree(ds); cudaFree(dfs); cudaFree(dout2);
+    report("dwconv sums, colsum: run twice, bit for bit", same ? 0.0 : 1.0, 0.0);
+    cudaFree(di); cudaFree(dout); cudaFree(dw); cudaFree(ds); cudaFree(dfs); cudaFree(dout2); cudaFree(dfs2); cudaFree(ds2); cudaFree(pr);
 }
 
 static void test_chanstats(int M, int heads, int hd)
@@ -711,10 +717,13 @@ static void test_chanstats(int M, int heads, int hd)
     for (auto &v : qkv) v = hb(ur(1.f));
     const int n = heads * hd * hd + 2 * C;
     uint16_t *dq = dev(qkv);
-    float *dst = dev(std::vector<float>(n, 0.f));
-    ck(tchanstats(dq, sq, 0, C, M, heads, hd, dst, nullptr));
+    float *dst = dev(std::vector<float>(n, NAN)), *dst2 = dev(std::vector<float>(n, NAN));
+    float *pr = dev(std::vector<float>(tchanstats_parts(M, heads, hd), NAN));
+    ck(tchanstats(dq, sq, 0, C, M, heads, hd, dst, pr, nullptr));
+    ck(tchanstats(dq, sq, 0, C, M, heads, hd, dst2, pr, nullptr));
     sync();
     auto st = host(dst, n);
+    const bool same = st == host(dst2, n);
     double me = 0;
     for (int h = 0; h < heads; h++)
         for (int d = 0; d < hd; d++) {
@@ -732,7 +741,8 @@ static void test_chanstats(int M, int heads, int hd)
             me = emax(me, std::fabs(k - st[heads * hd * hd + C + h * hd + d]) / (1 + k));
         }
     report("chanstats", me, 1e-4);
-    cudaFree(dq); cudaFree(dst);
+    report("chanstats: run twice, bit for bit", same ? 0.0 : 1.0, 0.0);
+    cudaFree(dq); cudaFree(dst); cudaFree(dst2); cudaFree(pr);
 }
 
 static void test_pack(int K, int N)

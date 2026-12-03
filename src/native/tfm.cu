@@ -1,17 +1,7 @@
 // native/tfm.cu — see tfm.h.
 #include "native/allocation_count.h"
 #include "native/tfm.h"
-#ifdef AJI_TEST_ORDERED_TFM
-#include "../../sanity/ordered_tfm.cuh"
-#define TFM_PARTIALS(dst, blocks, width) \
-    OrderedTfmPartials partial(dst, blocks, width, s); \
-    if (partial.error != cudaSuccess) return partial.error; \
-    dst = partial.parts
-#define TFM_REDUCTION_RESULT() partial.finish(cudaGetLastError())
-#else
-#define TFM_PARTIALS(dst, blocks, width) ((void)0)
-#define TFM_REDUCTION_RESULT() cudaGetLastError()
-#endif
+#include "native/psum.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -443,22 +433,19 @@ __global__ void k_dw(const half *in, int sin, half *out, int sout, int H, int W,
     *reinterpret_cast<half2 *>(out + (size_t)t * sout + c) = __floats2half2_rn(a0, a1);
 }
 
-// ---- channel sums: CTA of 256 threads over 256-token chunks
-__global__ void k_colsum(const half *in, int sin, int M, int C, float *sums)
+// ---- channel sums: a CTA over each 256-token chunk, its sums into its own row of parts (psum adds the rows)
+__global__ void k_colsum(const half *in, int sin, int M, int C, float *parts)
 {
     const int t0 = blockIdx.x * 256;
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
         float s = 0.f;
         for (int t = t0; t < min(M, t0 + 256); t++) s += __half2float(in[(size_t)t * sin + c]);
-#ifdef AJI_TEST_ORDERED_TFM
-        sums[(size_t)blockIdx.x * C + c] = s;
-#else
-        atomicAdd(sums + c, s);
-#endif
+        parts[(size_t)blockIdx.x * C + c] = s;
     }
 }
 
-// ---- channel attention statistics: CTA over 256 tokens in sub-chunks of 64 (q, k slices in smem)
+// ---- channel attention statistics: CTA over 256 tokens in sub-chunks of 64 (q, k slices in smem); stats
+// is the parts, the CTA writing its own row of total floats (psum adds the rows)
 __global__ void __launch_bounds__(256) k_chanstats(const half *qkv, int sq, int qo, int ko, int M, int heads, int hd, float *stats)
 {
     extern __shared__ __align__(16) unsigned char smraw[];
@@ -501,12 +488,7 @@ __global__ void __launch_bounds__(256) k_chanstats(const half *qkv, int sq, int 
         }
     }
     int n = 0;
-    for (int id = threadIdx.x; id < total; id += 256, n++)
-#ifdef AJI_TEST_ORDERED_TFM
-        stats[(size_t)blockIdx.x * total + id] = acc[n];
-#else
-        atomicAdd(stats + id, acc[n]);
-#endif
+    for (int id = threadIdx.x; id < total; id += 256, n++) stats[(size_t)blockIdx.x * total + id] = acc[n];
 }
 
 // ---- vector paths (8 channels per thread, uint4 access): strides and channel offsets multiples of 8
@@ -841,6 +823,24 @@ constexpr int DW_R = 8;
 template <int V> struct DwVec;
 template <> struct DwVec<8> { using T = uint4; };
 template <> struct DwVec<4> { using T = uint2; };
+
+// The CTA's channel sums (128 threads, thread t holding part[V] for channels g(t) * V + j, zeros if it
+// covers nothing) into its own row of parts [C]: the threads sharing a channel group, t, t + G, ...
+// (g(t) = (first + t) % G), added in thread order, so the row is the same on every run. psum adds the rows.
+template <int V>
+__device__ __forceinline__ void dw_sums_row(float *ss, const float (&part)[V], int G, int C, float *parts)
+{
+#pragma unroll
+    for (int j = 0; j < V; j++) ss[j * 128 + threadIdx.x] = part[j];
+    __syncthreads();
+    const int first = (int)(((long long)blockIdx.x * 128) % G);
+    for (int k = threadIdx.x; k < C; k += 128) {
+        const int g = k / V, j = k % V;
+        float t = 0.f;
+        for (int i = (g - first + G) % G; i < 128; i += G) t += ss[j * 128 + i];
+        parts[(size_t)blockIdx.x * C + k] = t;
+    }
+}
 // V channels per thread (8, or 4: half the registers, ~100 instead of ~190, for 4+ CTAs per SM). C may
 // stop inside the last group of V (C even; the rows are read V channels wide, so the strides cover the
 // rounded-up width): the channels past C get zero weights and are neither stored nor summed (depthwise,
@@ -859,11 +859,7 @@ __global__ void __launch_bounds__(128) k_dw8s(const half *in, int sin, half *out
             v[2 * j + 1] = f.y;
         }
     };
-    __shared__ float ss[1024];
-    if (sums) {
-        for (int i = threadIdx.x; i < C; i += blockDim.x) ss[i] = 0.f;
-        __syncthreads();
-    }
+    __shared__ float ss[128 * V];
     const int G = (C + V - 1) / V, strips = (H + DW_R - 1) / DW_R;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const bool live = i < G * W * strips;
@@ -935,18 +931,7 @@ __global__ void __launch_bounds__(128) k_dw8s(const half *in, int sin, half *out
             }
         }
     }
-    if (sums) {
-#ifdef AJI_TEST_ORDERED_TFM
-        ordered_dw_sums(sums, ss, c, C, live, part);
-#else
-        if (live)
-#pragma unroll
-            for (int j = 0; j < V; j++)
-                if (c + j < C) atomicAdd(ss + c + j, part[j]);
-        __syncthreads();
-        for (int k = threadIdx.x; k < C; k += blockDim.x) atomicAdd(sums + k, ss[k]);
-#endif
-    }
+    if (sums) dw_sums_row<V>(ss, part, G, C, sums);
 }
 
 // k_dw8s (no bias, no gate) of a LayerNorm of in that isn't stored: each pixel normalised as it loads from
@@ -966,11 +951,7 @@ __global__ void __launch_bounds__(128) k_dw8s_ln(const half *in, int sin, half *
             v[2 * j + 1] = f.y;
         }
     };
-    __shared__ float ss[1024];
-    if (sums) {
-        for (int i = threadIdx.x; i < C; i += blockDim.x) ss[i] = 0.f;
-        __syncthreads();
-    }
+    __shared__ float ss[128 * V];
     const int G = (C + V - 1) / V, strips = (H + DW_R - 1) / DW_R;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const bool live = i < G * W * strips;
@@ -1051,18 +1032,7 @@ __global__ void __launch_bounds__(128) k_dw8s_ln(const half *in, int sin, half *
             }
         }
     }
-    if (sums) {
-#ifdef AJI_TEST_ORDERED_TFM
-        ordered_dw_sums(sums, ss, c, C, live, part);
-#else
-        if (live)
-#pragma unroll
-            for (int j = 0; j < V; j++)
-                if (c + j < C) atomicAdd(ss + c + j, part[j]);
-        __syncthreads();
-        for (int k = threadIdx.x; k < C; k += blockDim.x) atomicAdd(sums + k, ss[k]);
-#endif
-    }
+    if (sums) dw_sums_row<V>(ss, part, G, C, sums);
 }
 
 // Channel attention statistics on tensor cores: per head the Gram matrix q^T k over the CTA's tokens
@@ -1075,9 +1045,7 @@ __global__ void __launch_bounds__(128) k_chanstats_mma(const half *qkv, int sq, 
 #if TFM_OK
     extern __shared__ __align__(16) unsigned char smraw[];
     const int P = heads * 32 + 8, C = heads * hd, pairs = C / 2;
-#ifdef AJI_TEST_ORDERED_TFM
-    stats += (size_t)blockIdx.x * (heads * hd * hd + 2 * C);
-#endif
+    stats += (size_t)blockIdx.x * (heads * hd * hd + 2 * C);  // the CTA's row of parts
     constexpr int R = CS_ROWS;  // tokens per step
     half *s_q = reinterpret_cast<half *>(smraw), *s_k = s_q + R * P;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1141,11 +1109,7 @@ __global__ void __launch_bounds__(128) k_chanstats_mma(const half *qkv, int sq, 
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
                     const int d = mt * 16 + lane / 4 + (q >> 1) * 8, e = nt * 8 + (lane % 4) * 2 + (q & 1);
-#ifdef AJI_TEST_ORDERED_TFM
                     if (d < hd && e < hd) stats[((size_t)h * hd + d) * hd + e] = acc[hi][mt][nt][q];
-#else
-                    if (d < hd && e < hd) atomicAdd(stats + ((size_t)h * hd + d) * hd + e, acc[hi][mt][nt][q]);
-#endif
                 }
     }
 #pragma unroll
@@ -1155,13 +1119,8 @@ __global__ void __launch_bounds__(128) k_chanstats_mma(const half *qkv, int sq, 
         const bool isk = sl >= pairs;
         const int c = 2 * (sl - (isk ? pairs : 0));
         float *dst = stats + heads * hd * hd + (isk ? C : 0) + c;
-#ifdef AJI_TEST_ORDERED_TFM
         dst[0] = nrm[j][0];
         dst[1] = nrm[j][1];
-#else
-        atomicAdd(dst, nrm[j][0]);
-        atomicAdd(dst + 1, nrm[j][1]);
-#endif
     }
 #endif
 }
@@ -2440,99 +2399,138 @@ static int dw_vec()
     return v;
 }
 
-cudaError_t tdwconv(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu_, float *sums,
-                    cudaStream_t s)
+// The partial-sum rows k_dw8s / k_dw8s_ln write: one per CTA (V 4 has twice V 8's CTAs).
+static long long dw_threads(int H, int W, int C) { return (long long)((C + 7) / 8) * W * ((H + DW_R - 1) / DW_R); }
+static long long dw_ctas(long long n) { return (n * (dw_vec() == 8 ? 1 : 2) + 127) / 128; }
+
+size_t tdwconv_parts(int H, int W, int C)
 {
+    // k_dw8s<4>'s rows, or tdwconv's fallback (k_dw, then tcolsum)
+    return std::max((size_t)((dw_threads(H, W, C) * 2 + 127) / 128) * C, tcolsum_parts(H * W, C));
+}
+
+size_t tcolsum_parts(int M, int C) { return (size_t)((M + 255) / 256) * C; }
+
+cudaError_t tdwconv(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu_, float *sums,
+                    float *parts, cudaStream_t s)
+{
+    if (sums && !parts) return cudaErrorInvalidValue;
     const int C8 = (C + 7) / 8 * 8;  // k_dw8s reads (not writes) the rows this wide
     const bool vec = C % 2 == 0 && C <= 1024 && sin % 8 == 0 && sout % 8 == 0 && sin >= C8 && sout >= C8 &&
                      ((uintptr_t)in | (uintptr_t)out) % 16 == 0;
     if (vec) {
-        const long long n = (long long)(C8 / 8) * W * ((H + DW_R - 1) / DW_R);
+        const long long n = dw_threads(H, W, C);
         if (n < (1ll << 31)) {
-            TFM_PARTIALS(sums, (n * (dw_vec() == 8 ? 1 : 2) + 127) / 128, C);
+            float *rows = sums ? parts : nullptr;
             if (dw_vec() == 8)
-                k_dw8s<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums);
+                k_dw8s<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows);
             else
-                k_dw8s<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums);
-            return TFM_REDUCTION_RESULT();
+                k_dw8s<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows);
+            const cudaError_t e = cudaGetLastError();
+            return e != cudaSuccess || !sums ? e : psum(parts, (int)dw_ctas(n), C, sums, s);
         }
     }
     const size_t n = (size_t)H * W * ((C + 1) / 2);
     k_dw<<<(unsigned)((n + 255) / 256), 256, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0);
     cudaError_t e = cudaGetLastError();
-    if (e == cudaSuccess && sums) e = tcolsum(out, sout, H * W, C, sums, s);
+    if (e == cudaSuccess && sums) e = tcolsum(out, sout, H * W, C, sums, parts, s);
     return e;
 }
 
 cudaError_t tdwconv2(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, const float *bias, bool gelu_,
-                     const void *mul, int smul, float *sums, cudaStream_t s)
+                     const void *mul, int smul, float *sums, float *parts, cudaStream_t s)
 {
     const int C8 = (C + 7) / 8 * 8;
     if (C % 2 || C > 1024 || sin % 8 || sout % 8 || sin < C8 || sout < C8 || (mul && (smul % 8 || smul < C8)) ||
-        ((uintptr_t)in | (uintptr_t)out | (uintptr_t)mul) % 16)
+        ((uintptr_t)in | (uintptr_t)out | (uintptr_t)mul) % 16 || (sums && !parts))
         return cudaErrorInvalidValue;
-    const long long n = (long long)(C8 / 8) * W * ((H + DW_R - 1) / DW_R);
-    TFM_PARTIALS(sums, (n * (dw_vec() == 8 ? 1 : 2) + 127) / 128, C);
+    const long long n = dw_threads(H, W, C);
+    float *rows = sums ? parts : nullptr;
     if (dw_vec() == 8)
-        k_dw8s<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums, bias,
+        k_dw8s<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows, bias,
                                                       (const half *)mul, smul);
     else
-        k_dw8s<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums, bias,
+        k_dw8s<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows, bias,
                                                       (const half *)mul, smul);
-    return TFM_REDUCTION_RESULT();
+    const cudaError_t e = cudaGetLastError();
+    return e != cudaSuccess || !sums ? e : psum(parts, (int)dw_ctas(n), C, sums, s);
 }
 
 cudaError_t tdwconv_ln(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu_, float *sums,
-                       const float *stats, const float *gamma, const float *beta, cudaStream_t s)
+                       float *parts, const float *stats, const float *gamma, const float *beta, cudaStream_t s)
 {
     const int C8 = (C + 7) / 8 * 8;
     if (C % 2 || C > 1024 || sin % 8 || sout % 8 || sin < C8 || sout < C8 || ((uintptr_t)in | (uintptr_t)out) % 16 || !stats || !gamma || !beta)
         return cudaErrorNotSupported;
-    const long long n = (long long)(C8 / 8) * W * ((H + DW_R - 1) / DW_R);
+    if (sums && !parts) return cudaErrorInvalidValue;
+    const long long n = dw_threads(H, W, C);
     if (n >= (1ll << 30)) return cudaErrorNotSupported;
-    TFM_PARTIALS(sums, (n * (dw_vec() == 8 ? 1 : 2) + 127) / 128, C);
+    float *rows = sums ? parts : nullptr;
     if (dw_vec() == 8)
-        k_dw8s_ln<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums, stats, gamma, beta);
+        k_dw8s_ln<8><<<(unsigned)((n + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows, stats, gamma, beta);
     else
-        k_dw8s_ln<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, sums, stats, gamma, beta);
-    return TFM_REDUCTION_RESULT();
+        k_dw8s_ln<4><<<(unsigned)((n * 2 + 127) / 128), 128, 0, s>>>((const half *)in, sin, (half *)out, sout, H, W, C, w, gelu_ ? 1 : 0, rows, stats, gamma, beta);
+    const cudaError_t e = cudaGetLastError();
+    return e != cudaSuccess || !sums ? e : psum(parts, (int)dw_ctas(n), C, sums, s);
 }
 
 cudaError_t tdwconv(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu_, cudaStream_t s)
 {
-    return tdwconv(in, sin, out, sout, H, W, C, w, gelu_, nullptr, s);
+    return tdwconv(in, sin, out, sout, H, W, C, w, gelu_, nullptr, nullptr, s);
 }
 
-cudaError_t tcolsum(const void *in, int sin, int M, int C, float *sums, cudaStream_t s)
+cudaError_t tcolsum(const void *in, int sin, int M, int C, float *sums, float *parts, cudaStream_t s)
 {
-    TFM_PARTIALS(sums, (M + 255) / 256, C);
-    k_colsum<<<(M + 255) / 256, 128, 0, s>>>((const half *)in, sin, M, C, sums);
-    return TFM_REDUCTION_RESULT();
+    if (!parts) return cudaErrorInvalidValue;
+    k_colsum<<<(M + 255) / 256, 128, 0, s>>>((const half *)in, sin, M, C, parts);
+    const cudaError_t e = cudaGetLastError();
+    return e != cudaSuccess ? e : psum(parts, (M + 255) / 256, C, sums, s);
 }
 
-cudaError_t tchanstats(const void *qkv, int sq, int qo, int ko, int M, int heads, int hd, float *stats, cudaStream_t s)
+namespace {
+bool chanstats_mma_ok(int sq, int qo, int ko, int heads, int hd, const void *qkv)
+{
+    const int C = heads * hd;
+    return hd <= 32 && hd % 2 == 0 && heads <= CS_MAXH && C <= 256 && sq % 2 == 0 && qo % 2 == 0 && ko % 2 == 0 && (uintptr_t)qkv % 4 == 0;
+}
+// k_chanstats_mma's tokens per CTA: ~2 waves of 3 CTAs per SM (fewer, longer CTAs: fewer partial rows)
+int chanstats_tpc(int M)
+{
+    const int sms = sm_count();
+    return std::max(CS_ROWS, (M + 6 * sms - 1) / (6 * sms) + CS_ROWS - 1) / CS_ROWS * CS_ROWS;
+}
+}  // namespace
+
+size_t tchanstats_parts(int M, int heads, int hd)
+{
+    // k_chanstats_mma: at most 6 CTAs per SM (tpc >= M / (6 SMs)) and M / 32; k_chanstats: M / 256. Grows
+    // with M, so the bound at the largest size covers every smaller one.
+    const size_t total = (size_t)heads * hd * hd + 2 * heads * hd;
+    return (size_t)std::min((M + CS_ROWS - 1) / CS_ROWS, 6 * sm_count()) * total;
+}
+
+cudaError_t tchanstats(const void *qkv, int sq, int qo, int ko, int M, int heads, int hd, float *stats, float *parts, cudaStream_t s)
 {
     const int C = heads * hd, total = heads * hd * hd + 2 * C;
-    if (hd <= 32 && hd % 2 == 0 && heads <= CS_MAXH && C <= 256 && sq % 2 == 0 && qo % 2 == 0 && ko % 2 == 0 && (uintptr_t)qkv % 4 == 0) {
+    if (!parts) return cudaErrorInvalidValue;
+    if (chanstats_mma_ok(sq, qo, ko, heads, hd, qkv)) {
         const int smem = 2 * CS_ROWS * (heads * 32 + 8) * 2;
         static const bool attr = [] {
             cudaFuncSetAttribute(k_chanstats_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * CS_ROWS * (CS_MAXH * 32 + 8) * 2);
             return true;
         }();
         (void)attr;
-        const int sms = sm_count();
-        // ~2 waves of 3 CTAs per SM (each CTA's partial sums go out as atomics: fewer, longer CTAs)
-        const int tpc = std::max(CS_ROWS, (M + 6 * sms - 1) / (6 * sms) + CS_ROWS - 1) / CS_ROWS * CS_ROWS;
-        TFM_PARTIALS(stats, (M + tpc - 1) / tpc, total);
-        k_chanstats_mma<<<(M + tpc - 1) / tpc, 128, smem, s>>>((const half *)qkv, sq, qo, ko, M, heads, hd, tpc, stats);
-        return TFM_REDUCTION_RESULT();
+        const int tpc = chanstats_tpc(M), ctas = (M + tpc - 1) / tpc;
+        k_chanstats_mma<<<ctas, 128, smem, s>>>((const half *)qkv, sq, qo, ko, M, heads, hd, tpc, parts);
+        const cudaError_t e = cudaGetLastError();
+        return e != cudaSuccess ? e : psum(parts, ctas, total, stats, s);
     }
     if ((total + 255) / 256 > 24) return cudaErrorInvalidValue;
     const int smem = 2 * 64 * C * 2;
     if (smem > 48 * 1024) cudaFuncSetAttribute(k_chanstats, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    TFM_PARTIALS(stats, (M + 255) / 256, total);
-    k_chanstats<<<(M + 255) / 256, 256, smem, s>>>((const half *)qkv, sq, qo, ko, M, heads, hd, stats);
-    return TFM_REDUCTION_RESULT();
+    k_chanstats<<<(M + 255) / 256, 256, smem, s>>>((const half *)qkv, sq, qo, ko, M, heads, hd, parts);
+    const cudaError_t e = cudaGetLastError();
+    return e != cudaSuccess ? e : psum(parts, (M + 255) / 256, total, stats, s);
 }
 
 }  // namespace ajinative

@@ -67,9 +67,12 @@ struct GConvArgs {
     bool out_f32 = false;
     const float *r1f = nullptr;
     int r1f_stride = 0;
-    // Optional: the output's channel sums (of the stored fp16 values) added to sums[cout_pad] (float,
-    // zeroed by the caller); fp16 NHWC output only; the launch then runs unsplit.
+    // Optional: the output's channel sums (of the stored fp16 values) written to sums[cout_pad] (float;
+    // overwritten, not added to); fp16 NHWC output only; the launch then runs unsplit. Each CTA writes its
+    // tile's sums to a row of sums_parts (gsums_parts floats), added in a fixed order: deterministic.
     float *sums = nullptr;
+    float *sums_parts = nullptr;
+    size_t sums_parts_floats = 0;
     // nb same-size images in one launch (NHWC stride-1 or stride-2 convs, no phase scatter, fp16 out): image b's
     // src, dst and residuals are b whole images (IH x IW, H x W pixels at their strides) further on.
     int nb = 1;
@@ -82,6 +85,8 @@ size_t gworkspace(const GWeights &w, const GConvArgs &a, bool all_variants = fal
 // Largest scratch a launch can use for any sub-tile up to largest, with the existing split cutoff.
 size_t gworkspace_for_subtiles(const GWeights &w, const GConvArgs &largest, size_t stock_limit);
 int gvariant_rows(int variant);
+// Floats of GConvArgs::sums_parts a launch with sums at H x W (or smaller) needs, whatever its variant.
+size_t gsums_parts(const GWeights &w, int H, int W);
 
 bool gsupported(const GWeights &w, const GConvArgs &a, std::string *why = nullptr);
 int gvariant_count();

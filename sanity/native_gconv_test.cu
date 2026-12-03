@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -128,11 +129,14 @@ static void run(const Case &c, int variant, bool split)
     a.R = c.R;
     a.up2 = c.up2;
     a.acc32 = c.acc32;
-    float *dws = nullptr, *dsums = nullptr;
+    float *dws = nullptr, *dsums = nullptr, *dparts = nullptr;
     if (!c.R && !c.outf) {  // the epilogue's channel sums, checked against the stored output below
         cudaMalloc(&dsums, (size_t)cout_pad * 4);
-        cudaMemset(dsums, 0, (size_t)cout_pad * 4);
+        cudaMemset(dsums, 0xff, (size_t)cout_pad * 4);  // NaN: the sums are written, not added to
         a.sums = dsums;
+        a.sums_parts_floats = gsums_parts(gw, a.H, a.W);
+        cudaMalloc(&dparts, a.sums_parts_floats * 4);
+        a.sums_parts = dparts;
     }
     if (split) {
         a.ws_floats = gworkspace(gw, a, true);
@@ -231,6 +235,12 @@ static void run(const Case &c, int variant, bool split)
             }
             if (!sum_ok(gs[o], ref, mag)) sums_ok = false;
         }
+        // a second run gives the same bits (the tiles' partial sums are added in a fixed order)
+        std::vector<float> gs2(cout_pad);
+        if (sums_ok && (glaunch(gw, a, variant, nullptr) != cudaSuccess ||
+                        cudaMemcpy(gs2.data(), dsums, (size_t)cout_pad * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(gs.data(), gs2.data(), (size_t)cout_pad * 4) != 0))
+            sums_ok = false;
     }
     const bool ok = maxx < 0.03 && rms < 0.004 && !clobber && sums_ok;
     checks++;
@@ -246,6 +256,7 @@ static void run(const Case &c, int variant, bool split)
     cudaFree(dr2);
     cudaFree(dws);
     cudaFree(dsums);
+    cudaFree(dparts);
     cudaFree(ddstf);
     cudaFree(dr1f);
     grelease(gw);

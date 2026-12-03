@@ -399,7 +399,7 @@ cudaError_t Sst::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
         for (Layer &L : bl.layers) {
             CK(lnorm(L.n1, S, true, N1, false));
             pr.mark(P_LN);
-            K(tdwconv2(N1, CP, GD, CP, h, w, CP, L.gdw, L.gdwb, false, nullptr, 0, nullptr, s));
+            K(tdwconv2(N1, CP, GD, CP, h, w, CP, L.gdw, L.gdwb, false, nullptr, 0, nullptr, nullptr, s));
             pr.mark(P_DW);
             CK(gemm(*L.gate, GD, CP, GL, CP, TAct::None, false));
             pr.mark(P_GATE);

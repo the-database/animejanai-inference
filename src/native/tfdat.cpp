@@ -85,7 +85,7 @@ private:
     // buffers
     static constexpr int CS1 = 80, CS2 = 144, CS3 = 192, CAT = 256;
     void *E1a, *E1N, *C1, *E2a, *E2N, *C2, *E3a, *C3, *D3a, *D3b, *D3, *D2a, *D2b, *D2, *D1a, *D1b, *D1;
-    float *F3, *U2, *F2, *U1, *F1, *sums, *cm, *wsp = nullptr;
+    float *F3, *U2, *F2, *U1, *F1, *sums, *cm, *wsp = nullptr, *parts = nullptr;  // parts: tcolsum's partial-sum rows
     void *US, *WUS, *CONF, *CF1, *CF2, *T1, *CATB, *AR1, *AL, *EC, *EN, *SLOT, *ACC, *FU, *X0, *TT;
     void *U0, *V1, *V2, *RZ, *S, *HR, *O16;
     size_t ws_floats = 0;
@@ -257,6 +257,7 @@ std::unique_ptr<VidNet> Tfdat::build(const OnnxGraph &g, int w, int h, cudaStrea
     f->X0 = r.alloc(MF * CP * 2);
     f->sums = (float *)r.alloc(CP * 4);
     f->cm = (float *)r.alloc(CP * 4);
+    f->parts = (float *)r.alloc(tcolsum_parts((int)MF, f->C) * 4);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
     auto carve = [&](Bump &bp) {
         auto B = [&](size_t n, int ch) { return bp.take(n * ch * 2); };
@@ -421,8 +422,7 @@ cudaError_t Tfdat::exec(const void *in, void *out, cudaStream_t s, std::vector<s
         pr.mark(P_FUSE);
     }
     CK(Gc(fuse2, act(ga(ACC, CP, hf, wf, FU, CP, hf, wf), 0.2f)));
-    K(cudaMemsetAsync(sums, 0, CP * 4, s));
-    K(tcolsum(FU, CP, MF, C, sums, s));
+    K(tcolsum(FU, CP, MF, C, sums, parts, s));
     K(fdat_aim_cg(sums, MF, C, ser, se1, se2, cm, CP, s));
     K(tf_colscale(FU, cm, X0, CP, C, MF, s));
     pr.mark(P_FUSE);

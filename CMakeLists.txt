@@ -133,7 +133,7 @@ set_target_properties(aji_trt_common PROPERTIES
 
 # Native tensor-core kernels and their ONNX lowering/executor (src/native), linked into both
 # TensorRT backends (used with [global] native=on) and the native tests.
-add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
+add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/psum.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
     ${AJI_NATIVE_HOST_SOURCES} src/native/executor.cpp src/native/framenet.cpp)
 target_include_directories(aji_native PRIVATE src)
 target_link_libraries(aji_native PRIVATE CUDA::cudart)
@@ -483,38 +483,29 @@ target_include_directories(aji_native_esrgan_lifetime_test PRIVATE include src $
 target_link_directories(aji_native_esrgan_lifetime_test PRIVATE ${AJI_TRT_LIB})
 target_link_libraries(aji_native_esrgan_lifetime_test PRIVATE ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
 set_target_properties(aji_native_esrgan_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
-# The test's HAT translation unit replays the CAB sums in fixed order. An archive supplies the
-# other native objects on demand, leaving the shipped HAT object and its atomic reductions alone.
-add_library(aji_native_test_archive STATIC $<TARGET_OBJECTS:aji_native>)
-add_executable(aji_native_hat_lifetime_test sanity/native_hat_lifetime_test.cpp sanity/hat_ordered_sums.cu
-    src/native/hat.cpp src/aji_img_trt.cpp src/core/trt_engine.cpp $<TARGET_OBJECTS:aji_trt_common>)
-target_compile_definitions(aji_native_hat_lifetime_test PRIVATE AJI_TEST_ORDERED_HAT)
-target_include_directories(aji_native_hat_lifetime_test PRIVATE include src ${AJI_TRT_INCLUDE})
-target_link_directories(aji_native_hat_lifetime_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_native_hat_lifetime_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
-set_target_properties(aji_native_hat_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
-add_library(aji_test_ordered_tfm OBJECT src/native/tfm.cu)
-target_include_directories(aji_test_ordered_tfm PRIVATE src)
-target_link_libraries(aji_test_ordered_tfm PRIVATE CUDA::cudart)
-target_compile_definitions(aji_test_ordered_tfm PRIVATE AJI_TEST_ORDERED_TFM)
-set_target_properties(aji_test_ordered_tfm PROPERTIES CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
-foreach(family IN ITEMS dat fdat)
+foreach(family IN ITEMS hat dat fdat)
     set(target aji_native_${family}_lifetime_test)
     add_executable(${target} sanity/native_${family}_lifetime_test.cpp src/aji_img_trt.cpp src/core/trt_engine.cpp
-        $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_test_ordered_tfm>)
+        $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
     target_include_directories(${target} PRIVATE include src ${AJI_TRT_INCLUDE})
     target_link_directories(${target} PRIVATE ${AJI_TRT_LIB})
-    target_link_libraries(${target} PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+    target_link_libraries(${target} PRIVATE ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
     set_target_properties(${target} PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 endforeach()
 add_executable(aji_image_single_tile_test sanity/image_single_tile_test.cpp sanity/image_tile_pack_test.cpp
-    src/native/hat.cpp sanity/hat_ordered_sums.cu src/aji_img_trt.cpp src/core/trt_engine.cpp
-    $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_test_ordered_tfm>)
-target_compile_definitions(aji_image_single_tile_test PRIVATE AJI_TEST_SINGLE_TILE_OUTPUT AJI_TEST_ORDERED_HAT)
+    src/aji_img_trt.cpp src/core/trt_engine.cpp $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
+target_compile_definitions(aji_image_single_tile_test PRIVATE AJI_TEST_SINGLE_TILE_OUTPUT)
 target_include_directories(aji_image_single_tile_test PRIVATE include src ${AJI_TRT_INCLUDE})
 target_link_directories(aji_image_single_tile_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_image_single_tile_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
-set_target_properties(aji_image_single_tile_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
+target_link_libraries(aji_image_single_tile_test PRIVATE ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+set_target_properties(aji_image_single_tile_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
+# Native image models upscale the same image twice to the same bytes (AJI_TEST_IMAGE_MODELS: a model directory).
+add_executable(aji_image_repeat_test sanity/image_repeat_test.cpp
+    src/aji_img_trt.cpp src/core/trt_engine.cpp $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
+target_include_directories(aji_image_repeat_test PRIVATE include src ${AJI_TRT_INCLUDE})
+target_link_directories(aji_image_repeat_test PRIVATE ${AJI_TRT_LIB})
+target_link_libraries(aji_image_repeat_test PRIVATE ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+set_target_properties(aji_image_repeat_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 add_executable(aji_msb444_test sanity/msb444.cu src/kernels.cu)
 target_include_directories(aji_msb444_test PRIVATE include src)
 target_link_libraries(aji_msb444_test PRIVATE CUDA::cudart)
@@ -750,6 +741,8 @@ if(AJI_CUDA)
     add_test(NAME aji_image_single_tile_pages COMMAND aji_image_single_tile_test pages)
     set_tests_properties(aji_image_single_tile_pages PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=64")
     add_test(NAME aji_image_cold_esrgan_page COMMAND aji_image_single_tile_test cold-esrgan)
+    add_test(NAME aji_image_repeat_test COMMAND aji_image_repeat_test)
+    set_tests_properties(aji_image_repeat_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on")
     set_tests_properties(aji_image_cold_esrgan_page PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=256")
     foreach(test IN ITEMS aji_pre_fusion_test aji_msb444_test aji_frame_diff_test aji_native_conv_test aji_native_gconv_test aji_native_tfm_test)
         add_test(NAME ${test} COMMAND ${test})

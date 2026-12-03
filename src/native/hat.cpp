@@ -24,9 +24,6 @@
 #include "native/hat_lifetimes.h"
 
 namespace ajinative {
-#ifdef AJI_TEST_ORDERED_HAT
-cudaError_t test_ordered_hat_sums(const GConvArgs &args, int channels, int rows, cudaStream_t stream);
-#endif
 namespace {
 
 using namespace onnxread;
@@ -80,6 +77,8 @@ private:
     std::vector<Group> groups;
     GOp first, after, cbu, up0[2], up2[2], last;
     float *sums = nullptr, *cm = nullptr;
+    float *parts = nullptr;  // the CAB sums' partial rows (gsums_parts / tcolsum_parts)
+    size_t parts_floats = 0;
     StepWorkspaces<36> scratch;
     LifetimeCheck *checks = LifetimeCheck::active;
     std::string what;
@@ -192,6 +191,10 @@ std::unique_ptr<ImgNet> Hat::build(const OnnxGraph &g, int max_w, int max_h, cud
     if (!lt.assign(r, f->checks)) return refuse(why, "out of GPU memory"), nullptr;
     f->sums = (float *)r.alloc(CP * 4);
     f->cm = (float *)r.alloc(CP * 4);
+    f->parts_floats = tcolsum_parts(max_w * max_h, CP);
+    for (const Group &gr : f->groups)
+        for (const Hab &b : gr.habs) f->parts_floats = std::max(f->parts_floats, gsums_parts(*b.cab2.w, max_h, max_w));
+    f->parts = (float *)r.alloc(f->parts_floats * 4);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
     std::vector<std::pair<GOp *, GConvArgs>> ops;
     std::vector<int> steps;
@@ -349,17 +352,13 @@ cudaError_t Hat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
             GConvArgs c0 = ga(N1, CP, h, w, T60, crp, h, w);
             c0.act = GAct::Gelu;
             CK(Gc(11, b.cab0, c0));
-            K(cudaMemsetAsync(sums, 0, CP * 4, s));
             GConvArgs c2 = ga(T60, crp, h, w, Y, CP, h, w);
             c2.sums = sums;  // the channel gate's sums from the conv's epilogue, where there's a kernel for it
+            c2.sums_parts = parts;
+            c2.sums_parts_floats = parts_floats;
             if (!gsupported(*b.cab2.w, c2)) c2.sums = nullptr;
             CK(Gc(12, b.cab2, c2));
-#ifdef AJI_TEST_ORDERED_HAT
-            if (!c2.sums) return cudaErrorNotSupported; // shipped HAT-L uses the CAB sums epilogue
-            K(test_ordered_hat_sums(c2, CP, gvariant_rows(b.cab2.variant), s));
-#else
-            if (!c2.sums) K(tcolsum(Y, CP, M, C, sums, s));
-#endif
+            if (!c2.sums) K(tcolsum(Y, CP, M, C, sums, parts, s));
             pr.mark(P_CONV);
             STEP(13);
             K(chan_gate(sums, M, C, cs, b.ca1, b.cab1, b.ca2, b.cab2b, 1, 1.f / b.conv_scale, cm, CP, s));

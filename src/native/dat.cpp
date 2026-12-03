@@ -77,6 +77,7 @@ private:
     TMat *ident = nullptr, foldm;
     float *identf = nullptr;
     float *sums = nullptr, *cg = nullptr, *tg = nullptr, *stats = nullptr, *attnb = nullptr, *fold = nullptr;
+    float *parts = nullptr;  // partial-sum rows of the channel sums and statistics (tfm.h's *_parts)
     StepWorkspaces<36> scratch;
     LifetimeCheck *checks = LifetimeCheck::active;
     int maxm = 0;
@@ -377,6 +378,8 @@ std::unique_ptr<ImgNet> Dat::build(const OnnxGraph &g, int max_w, int max_h, cud
     f->stats = (float *)r.alloc((size_t)(f->heads * f->hd * f->hd + 2 * C) * 4);
     f->attnb = (float *)r.alloc((size_t)f->heads * f->hd * f->hd * 4);
     f->fold = (float *)r.alloc((size_t)C * C * 4);
+    f->parts = (float *)r.alloc(std::max({tdwconv_parts(max_h, max_w, f->C8), tchanstats_parts((int)M, f->heads, f->hd),
+                                          tcolsum_parts((int)M, C)}) * 4);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
     std::vector<std::pair<GOp *, GConvArgs>> ops;
     std::vector<int> steps;
@@ -515,9 +518,8 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
             CK(gemm_ln(b.n1, *b.qkv, QKV, QS, TAct::None));
             pr.mark(P_QKV);
             // conv branch: GELU(dwconv(v) + b); its channel sums for the spatial blocks' channel gate
-            K(cudaMemsetAsync(sums, 0, CP * 4, s));
             STEP(12);
-            K(tdwconv2(q16 + 2 * C, QS, CX, CP, h, w, C8, b.dw, b.dwb, true, nullptr, 0, b.spatial ? sums : nullptr, s));
+            K(tdwconv2(q16 + 2 * C, QS, CX, CP, h, w, C8, b.dw, b.dwb, true, nullptr, 0, b.spatial ? sums : nullptr, parts, s));
             pr.mark(P_DW);
             STEP(13);
             if (b.spatial) {
@@ -547,8 +549,7 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
                 }
             } else {
                 if (!collect) {
-                    CK(cudaMemsetAsync(stats, 0, (size_t)(heads * hd * hd + 2 * C) * 4, s));
-                    CK(tchanstats(QKV, QS, 0, C, M, heads, hd, stats, s));
+                    CK(tchanstats(QKV, QS, 0, C, M, heads, hd, stats, parts, s));
                     CK(fdat_chan_soft(stats, b.temp, heads, hd, b.clip, attnb, s));
                     CK(fdat_chan_fold(attnb, identf, heads, hd, fold, s));
                     CK(tmat_pack(foldm, fold, s));
@@ -559,7 +560,7 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
                 pr.mark(P_CPROJ);
                 // channel gate from the attention's average, token gate from the conv branch
                 STEP(14);
-                K(tcolsum(AT, CP, M, C, sums, s));
+                K(tcolsum(AT, CP, M, C, sums, parts, s));
                 K(chan_gate(sums, M, C, b.cr, b.cw1, b.cb1, b.cw2, b.cb2, 0, 1.f, cg, CP, s));
                 if (!collect) {
                     const cudaError_t eg = token_gate_mix(b, CX, 1);
@@ -605,7 +606,7 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
                 CK(e2);
                 pr.mark(P_FC2);
             } else {
-                K(tdwconv2(N2, CP, PR, CP, h, w, C8, b.fdw, b.fdwb, false, H1, FS, nullptr, s));
+                K(tdwconv2(N2, CP, PR, CP, h, w, C8, b.fdw, b.fdwb, false, H1, FS, nullptr, nullptr, s));
                 pr.mark(P_SMIX);
                 STEP(20);
                 CK(gemm(*b.fc2, PR, CP, S, CP, TAct::None, true));

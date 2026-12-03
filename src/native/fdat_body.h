@@ -57,6 +57,7 @@ private:
     TMat foldm;
     LifetimeCheck *checks = nullptr;
     float *sums = nullptr, *cm = nullptr, *stats = nullptr, *attnb = nullptr, *fold = nullptr, *wsp = nullptr;
+    float *parts = nullptr;  // partial-sum rows of the channel sums and statistics (tfm.h's *_parts)
     float *lst = nullptr;
     bool shared = false;  // the large buffers are in a caller's scratch (not zeroed between runs)
     void carve(Bump &b, size_t M);

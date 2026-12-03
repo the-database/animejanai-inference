@@ -308,13 +308,14 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
                 *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
         }
         if constexpr (SUMS) {
-            // the tile's channel sums of the stored (fp16) values, one atomic per channel per CTA
+            // the tile's channel sums of the stored (fp16) values into the tile's own row of p.sums (the
+            // partial-sum rows, [tile][coutp_all]; glaunch adds them with psum: deterministic, unlike atomics)
             for (int c = tid; c < COUTP; c += WARPS * 32) {
                 float sum = 0.f;
                 for (int r = 0; r < TH; r++)
                     if (ty0 + r < p.H)
                         for (int px = 0; px < TW && tx0 + px < p.W; px++) sum += __half2float(sm[(r * TW + px) * SP + c]);
-                atomicAdd(p.sums + och * COUTP + c, sum);
+                p.sums[((size_t)blockIdx.y * gridDim.x + blockIdx.x) * p.coutp_all + och * COUTP + c] = sum;
             }
         }
     } else {

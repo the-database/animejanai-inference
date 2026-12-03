@@ -345,6 +345,19 @@ on an RTX 5090 it runs SPANF3 Performance 1080p→4K in ~2.0 ms vs ~3.6 ms on Te
 comparison). HD SPANF3 uses its tuned row order, gate/projection fusion and packed FP8 tile choices
 on SM 89 and SM 120, measured on the L4 and RTX 5090.
 
+**Native outputs are deterministic** (one GPU, one size): the same input gives the same bytes on
+every run. The channel sums and statistics (HAT's CAB gate from the gconv epilogue, DAT's and FDAT's
+channel attention statistics and depthwise-conv channel sums, `tcolsum`) are stored as one row of
+partial sums per CTA, and `psum` (`native/psum.h`) adds the rows in a fixed order into the result,
+which it overwrites; callers keep a `parts` buffer sized by `gsums_parts` / `tdwconv_parts` /
+`tcolsum_parts` / `tchanstats_parts` (DAT-2 at 512x512 tiles: ~24 MB, mostly the chanstats rows).
+Up to 0.35.1 these were float atomics, whose order follows the CTAs' scheduling: HAT-L, DAT-2 and
+FDAT outputs differed by one level in ~5% of bytes from run to run, so checksum tests of them
+were useless. Removing the atomics cost nothing measurable end to end (RTX 5090, 960x540, medians of
+33-44 runs: FDAT_M 2x -0.65%, DAT-2 4x -0.09%, HAT-L 4x -0.25%). Keep float atomics out of the
+native kernels' data path. `aji_image_repeat_test` (gpu; `AJI_TEST_IMAGE_MODELS`, a model
+directory) upscales one image twice with every native model in it and compares the bytes.
+
 ### The Metal backend (`aji_metal`, outside this repo)
 
 Native kernels on Metal for macOS and iPadOS, built in a separate repo against this one. Here

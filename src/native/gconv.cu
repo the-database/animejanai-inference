@@ -5,6 +5,7 @@
 #include "native/gconv.cuh"
 #include "native/device.h"
 #include "native/pack.h"
+#include "native/psum.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -177,7 +178,7 @@ gdev::GParams params(const GWeights &w, const GConvArgs &a, int ksplit, int cap)
     p.dstf = (float *)a.dst;
     p.r1f = a.r1f;
     p.r1fs = a.r1f_stride;
-    p.sums = a.sums;
+    p.sums = a.sums_parts;  // the kernels write the tiles' partial rows; glaunch adds them into a.sums
     p.slopef = a.slope;
     p.nb = a.nb;
     return p;
@@ -404,6 +405,15 @@ int gvariant_rows(int variant)
     return vrows(variant >= 0 && variant < kGVariants ? variant : 0);
 }
 
+static size_t sums_rows(int H, int W, int rows) { return (size_t)((W + gdev::TW - 1) / gdev::TW) * ((H + rows - 1) / rows); }
+
+size_t gsums_parts(const GWeights &w, int H, int W)
+{
+    int rows = vrows(0);
+    for (int v = 0; v < kGShapes; ++v) rows = std::min(rows, vrows(v));
+    return sums_rows(H, W, rows) * w.cout_pad;
+}
+
 size_t gworkspace_for_subtiles(const GWeights &w, const GConvArgs &largest, size_t stock_limit)
 {
     if (largest.sums) return 0; // the channel-sum epilogue always runs unsplit
@@ -422,8 +432,11 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
     if (!e) return cudaErrorInvalidValue;
     int ks = a.sums ? 1 : ksplit_for(w, a, vrows(variant), cap);  // the sums come from the unsplit epilogue
     if (ks > 1 && (!a.ws || (size_t)ks * a.nb * a.H * a.W * w.cout_pad > a.ws_floats)) ks = 1;
+    const size_t sum_rows = a.sums ? sums_rows(a.H, a.W, vrows(variant)) : 0;
+    if (a.sums && (!a.sums_parts || sum_rows * w.cout_pad > a.sums_parts_floats)) return cudaErrorInvalidValue;
     const gdev::GParams p = params(w, a, ks, cap);
     cudaError_t r = e->fn[variant % kGShapes](p, (w.cout_pad / w.coutp) * ks, s);
+    if (r == cudaSuccess && a.sums) return psum(a.sums_parts, (int)sum_rows, w.cout_pad, a.sums, s);
     if (r != cudaSuccess || ks == 1) return r;
     // batched: the reduce sees the images as one tall image ([split][image][pixel] is [split][pixel] of it)
     gdev::GParams pr = p;

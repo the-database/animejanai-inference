@@ -176,21 +176,26 @@ cudaError_t tdwconv(const void *in, int sin, void *out, int sout, int H, int W, 
 // gamma, beta: C floats) without storing it: as tlayernorm then tdwconv. cudaErrorNotSupported (nothing
 // launched) where the vector kernel doesn't apply.
 cudaError_t tdwconv_ln(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu_, float *sums,
-                       const float *stats, const float *gamma, const float *beta, cudaStream_t s);
-// The same, also adding the channel sums of the output to sums[C] (float device, zeroed by the caller).
+                       float *parts, const float *stats, const float *gamma, const float *beta, cudaStream_t s);
+// The same, also writing the channel sums of the output to sums[C] (float device; overwritten, not added
+// to). Every sum here is deterministic: each CTA writes its partials to a row of parts (float device,
+// tdwconv_parts(H, W, C) floats; null when sums is) and psum adds the rows in a fixed order.
 cudaError_t tdwconv(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, bool gelu, float *sums,
-                    cudaStream_t s);
+                    float *parts, cudaStream_t s);
+size_t tdwconv_parts(int H, int W, int C);
 // With a bias [C] (device, or null) before the GELU, and the result multiplied by mul (fp16 [H*W][smul],
 // or null) after it; C a multiple of 8, strides too.
 cudaError_t tdwconv2(const void *in, int sin, void *out, int sout, int H, int W, int C, const float *w, const float *bias, bool gelu,
-                     const void *mul, int smul, float *sums, cudaStream_t s);
-// sums[c] += sum over tokens of in[t][c] for c < C (sums: float device, zeroed by the caller).
-cudaError_t tcolsum(const void *in, int sin, int M, int C, float *sums, cudaStream_t s);
+                     const void *mul, int smul, float *sums, float *parts, cudaStream_t s);
+// sums[c] = sum over tokens of in[t][c] for c < C (sums: float device; parts: tcolsum_parts(M, C) floats).
+cudaError_t tcolsum(const void *in, int sin, int M, int C, float *sums, float *parts, cudaStream_t s);
+size_t tcolsum_parts(int M, int C);
 
 // Channel attention statistics per head (q, k at qo/ko + h*hd of each token): gram[h][d][e] =
-// sum_t q_d k_e, nq[h][d] = sum_t q_d^2, nk[h][e] = sum_t k_e^2 (float device, zeroed by the caller;
-// layout gram [heads][hd][hd], then nq [heads][hd], then nk [heads][hd]).
-cudaError_t tchanstats(const void *qkv, int sq, int qo, int ko, int M, int heads, int hd, float *stats, cudaStream_t s);
+// sum_t q_d k_e, nq[h][d] = sum_t q_d^2, nk[h][e] = sum_t k_e^2 (float device, overwritten; layout gram
+// [heads][hd][hd], then nq [heads][hd], then nk [heads][hd]). parts: tchanstats_parts(M, heads, hd) floats.
+cudaError_t tchanstats(const void *qkv, int sq, int qo, int ko, int M, int heads, int hd, float *stats, float *parts, cudaStream_t s);
+size_t tchanstats_parts(int M, int heads, int hd);
 
 }  // namespace ajinative
 

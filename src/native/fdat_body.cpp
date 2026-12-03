@@ -185,6 +185,7 @@ bool FdatBody::setup(int bw, int bh, cudaStream_t s, std::string *why, void *scr
     attnb = (float *)res.alloc((size_t)heads * hd * hd * 4);
     fold = (float *)res.alloc((size_t)C * C * 4);
     lst = (float *)res.alloc(M * 2 * 4);  // LN1's statistics per token (qkv -> the depthwise conv)
+    parts = (float *)res.alloc(std::max(tdwconv_parts(bh, bw, C), tchanstats_parts((int)M, heads, hd)) * 4);
     if (res.failed) return refuse(why, "out of GPU memory");
     std::vector<std::pair<GOp *, GConvArgs>> ops;
     for (int sz : {0, 1}) {
@@ -241,7 +242,6 @@ cudaError_t FdatBody::run(const void *x0, int bw, int bh, cudaStream_t s, StepPr
             const Block &b = blocks[(size_t)gi * nblk + bi];
             // LN1 applied by its two readers (qkv on its A load, which also gives the rows' statistics, and the
             // depthwise conv from them) where they can, else stored first
-            if (b.spatial) CK(cudaMemsetAsync(sums, 0, CP * 4, s));
             STEP(5);
             TGemm q;
             q.a = X; q.sa = CP; q.M = M; q.out = QKV; q.so = QS;
@@ -250,10 +250,10 @@ cudaError_t FdatBody::run(const void *x0, int bw, int bh, cudaStream_t s, StepPr
             if (eq == cudaSuccess) {
                 mark(P_QKV);
                 STEP(6);
-                eq = tdwconv_ln(X, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, lst, b.ln1g, b.ln1b, s);
+                eq = tdwconv_ln(X, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, parts, lst, b.ln1g, b.ln1b, s);
                 if (eq == cudaErrorNotSupported) {
                     CK(tlayernorm(X, CP, N1, CP, M, C, CP, b.ln1g, b.ln1b, b.eps1, s));
-                    eq = tdwconv(N1, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, s);
+                    eq = tdwconv(N1, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, parts, s);
                 }
                 CK(eq);
                 mark(P_DW);
@@ -265,7 +265,7 @@ cudaError_t FdatBody::run(const void *x0, int bw, int bh, cudaStream_t s, StepPr
                 CK(tgemm(*b.qkv, q, s));
                 mark(P_QKV);
                 STEP(6);
-                CK(tdwconv(N1, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, s));
+                CK(tdwconv(N1, CP, CF, CP, bh, bw, C, b.dw, true, b.spatial ? sums : nullptr, parts, s));
                 mark(P_DW);
             }
             STEP(7);
@@ -285,8 +285,7 @@ cudaError_t FdatBody::run(const void *x0, int bw, int bh, cudaStream_t s, StepPr
                 CK(tgemm(*b.proj, pj, s));
                 mark(P_PROJ);
             } else {
-                CK(cudaMemsetAsync(stats, 0, (size_t)(heads * hd * hd + 2 * C) * 4, s));
-                CK(tchanstats(QKV, QS, 0, C, M, heads, hd, stats, s));
+                CK(tchanstats(QKV, QS, 0, C, M, heads, hd, stats, parts, s));
                 mark(P_CSTATS);
                 CK(fdat_chan_soft(stats, b.temp, heads, hd, b.clip * std::pow((float)M, -b.pre), attnb, s));
                 CK(fdat_chan_fold(attnb, b.wp, heads, hd, fold, s));
