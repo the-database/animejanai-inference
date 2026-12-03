@@ -128,7 +128,7 @@ tar --zstd -C stage -cf aji-linux-x64.tar.zst .
 
 Note what is **not** in that tarball: `aji_encode` and both DML targets (Windows-only). The
 Windows zip carries nine files. `libaji_cuda.so` is the native CUDA kernels without TensorRT
-(`backend=CUDA`, and the dispatcher's fallback when `libaji_trt.so` can't load). `libaji_vk.so` is the Vulkan backend for every GPU vendor:
+(the dispatcher loads it for `backend=CUDA` / `TensorRT` when `libaji_trt.so` can't load). `libaji_vk.so` is the Vulkan backend for every GPU vendor:
 Vulkan frames (`aji_create_vk`, mpv's `hwdec=vulkan`) and the image ABI; it needs no CUDA, so
 `backend=Vulkan` runs on AMD and Intel machines that can't load `libaji_trt.so`.
 

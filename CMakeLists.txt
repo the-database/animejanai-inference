@@ -165,8 +165,8 @@ set_target_properties(aji_trt PROPERTIES
     CUDA_VISIBILITY_PRESET hidden)
 
 # aji_cuda: aji_trt's sources without TensorRT (AJI_NO_TRT): the native
-# kernels alone, needing only the NVIDIA driver. backend=CUDA, and where
-# aji_trt can't load (no TensorRT); AJI_IMG_CUDA for images. On Windows
+# kernels alone, needing only the NVIDIA driver. The dispatcher loads it
+# where aji_trt can't load (no TensorRT); AJI_IMG_CUDA for images. On Windows
 # cudart.lib binds to the driver's own runtime; on Linux the runtime is
 # linked statically, so no libcudart.so (it ships only in the TensorRT packs).
 add_library(aji_cuda SHARED src/aji_trt.cpp src/aji_img_trt.cpp

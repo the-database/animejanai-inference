@@ -42,10 +42,12 @@ TensorRT + CUDA   TensorRT for RTX   CUDA native     DirectML + D3D12  aji_dml +
 
 `[global] backend=` picks the library: `DirectML` (or the retired `NCNN`) -> `aji_dml`,
 `TensorRT-RTX` (also `TensorRT_RTX`, `TRT-RTX`, `TRTRTX`; case-insensitive) -> `aji_trtrtx`,
-`CUDA` (also `CUDA-Native`, `Native`) -> `aji_cuda`,
 `Vulkan` (also `VK`) -> `aji_vk` (built with `AJI_VULKAN` only; in development, see "The Vulkan
-backend"), anything else -> `aji_trt`. The image ABI selects them with `AJI_IMG_TENSORRT_RTX`
-and `AJI_IMG_CUDA`.
+backend"), anything else -> `aji_trt`. `CUDA` (also `CUDA-Native`) is the name for `aji_trt`'s
+behaviour, the CUDA native kernels first and TensorRT for the models they can't run; `TensorRT`
+(and an absent key) is its legacy name, and `native=off` still means TensorRT only. No
+`backend=` value selects `aji_cuda`: it is what loads when TensorRT can't (below). The image ABI
+selects the libraries directly: `AJI_IMG_TENSORRT_RTX`, and `AJI_IMG_CUDA` for `aji_cuda`.
 
 **`aji_cuda` is `aji_trt`'s sources compiled with `AJI_NO_TRT`**: the native CUDA kernels
 alone, without TensorRT (#128). It needs nothing but the NVIDIA driver (on Windows
@@ -58,12 +60,14 @@ they can't run fails `aji_configure` with `AJI_ERR_ENGINE` and why (`<model>: th
 kernels can't run this model (<why>), and this backend (aji_cuda) has no TensorRT`), and the
 image ABI's `aji_img_load` refuses it the same way. No engine is built or loaded, `native=off`
 / `AJI_NATIVE=off` are ignored, direct mode (`engine_path`) is refused, `aji_poll` is always 0,
-and the stale-engine cleanup doesn't run (it would take `aji_trt`'s engines for stale).
+and the stale-engine cleanup doesn't run (it would take `aji_trt`'s engines for stale). A
+conf with `native=off` gets a warning once per context (`native=off ignored: TensorRT isn't
+available (aji_cuda), ...`), since it can't do what it says there.
 `aji_stream_policy_version` is 0 (no engines to check). **When `aji_trt` can't be loaded**
 (no TensorRT: `nvinfer` missing, `aji_trt` itself missing, or a `trt` runtime pack that fails),
 the dispatcher loads `aji_cuda` instead for a conf context (not direct mode, not an addon's
-cached-only request): `TensorRT failed to load; using the CUDA native kernels instead
-(aji_cuda)` at level 1. The same applies when `backend=TensorRT-RTX` fails to start and its
+cached-only request): `TensorRT isn't available; using the CUDA native kernels alone
+(aji_cuda)` at level 1, after the load error at level 2. The same applies when `backend=TensorRT-RTX` fails to start and its
 TensorRT fallback can't load (`load_cuda_instead` in `aji_dispatch.cpp`); not to
 `fall_back_to_trt` (TensorRT-RTX already tried the native kernels on that model). A `aji_trt` that loads but whose `aji_create` fails doesn't fall back
 (that is CUDA itself as likely). There is no DirectML fallback: its frames differ.

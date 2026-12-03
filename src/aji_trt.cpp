@@ -155,6 +155,7 @@ struct aji_ctx {
     // why the native kernels can't run the model being configured (for the
     // error that it needs TensorRT)
     std::string no_native_why;
+    bool warned_native_off = false;
 #else
     std::unique_ptr<nvinfer1::IRuntime> runtime;
 #endif
@@ -1455,7 +1456,14 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     aji_conf_load(c->conf_path.c_str(), &c->conf, &err);
 #ifdef AJI_NO_TRT
     if (!c->conf.native) {
-        c->verbose("native=off ignored: this backend (aji_cuda) has only the native kernels");
+        // A warning, once per context: the conf asks for TensorRT only, and
+        // there is no TensorRT here, so the setting can't do what it says.
+        if (!c->warned_native_off && c->logger.fn) {
+            c->warned_native_off = true;
+            c->logger.fn(c->logger.opaque, /*kWARNING*/ 2,
+                         "native=off ignored: TensorRT isn't available (aji_cuda), "
+                         "so the native kernels run every model they can");
+        }
         c->conf.native = true;
     }
 #endif
