@@ -310,6 +310,7 @@ struct aji_img_model : TileModel {
                 e = native->body(d_in, in_dt == nvinfer1::DataType::kFLOAT, tile_w, tile_h, stream);
             const size_t es = dtype_size(out_dt);
             const size_t ow = (size_t)tile_w * scale, oh = (size_t)tile_h * scale, full_plane = ow * oh;
+            double strip_unpack = 0.0;
             for (int r0 = 0; r0 < tile_h && e == cudaSuccess; r0 += tr) {
                 const int r1 = std::min(tile_h, r0 + tr);
                 const size_t rows = (size_t)(r1 - r0) * scale;
@@ -342,7 +343,7 @@ struct aji_img_model : TileModel {
                         unpack((const char *)h_out + (size_t)c * strip_plane * es,
                                out + (size_t)c * full_plane + (size_t)r0 * scale * ow, strip_plane, out_dt);
                     if (P)
-                        prof.unpack += ms(tu0, clk::now());
+                        strip_unpack += ms(tu0, clk::now());
                 }
             }
             if (e != cudaSuccess) {
@@ -350,8 +351,10 @@ struct aji_img_model : TileModel {
                        cudaGetErrorString(e);
                 return AJI_IMG_ERR;
             }
-            if (P)
-                prof.wait += ms(t0, clk::now());
+            if (P) {
+                prof.wait += ms(t0, clk::now()) - strip_unpack;
+                prof.unpack += strip_unpack;
+            }
             return AJI_IMG_OK;
         }
         if (e == cudaSuccess && native) {

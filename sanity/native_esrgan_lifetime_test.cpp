@@ -196,6 +196,7 @@ int main(int argc, char **argv)
         if (strip > 0) {
             check_cpu_gpu_tiling(ctx, path, 600);
             check_video_split(graph, 640, 384, strip);
+            check_video_split(graph, 640, 383, strip);
         }
         aji_img_destroy(&ctx);
     } catch (const std::exception &e) {
