@@ -304,6 +304,59 @@ struct aji_img_model : TileModel {
                                         cudaMemcpyHostToDevice, stream);
         if (P)
             cudaEventRecord(prof_ev[1], stream);
+        const int tr = native ? native->tail_rows() : 0;
+        if (tr > 0) {
+            if (e == cudaSuccess)
+                e = native->body(d_in, in_dt == GpuDtype::F32, tile_w, tile_h, stream);
+            const size_t es = dtype_size(out_dt);
+            const size_t ow = (size_t)tile_w * scale, oh = (size_t)tile_h * scale, full_plane = ow * oh;
+            double strip_unpack = 0.0;
+            for (int r0 = 0; r0 < tile_h && e == cudaSuccess; r0 += tr) {
+                const int r1 = std::min(tile_h, r0 + tr);
+                const size_t rows = (size_t)(r1 - r0) * scale;
+                const size_t strip_plane = rows * ow;
+                if (P && r0 > 0)
+                    cudaEventRecord(prof_ev[1], stream);
+                e = native->tail(tile_w, tile_h, r0, r1, d_out, out_dt == GpuDtype::F32, stream);
+                if (P)
+                    cudaEventRecord(prof_ev[2], stream);
+                if (e == cudaSuccess)
+                    e = cudaMemcpyAsync(h_out, d_out, (size_t)3 * strip_plane * es, cudaMemcpyDeviceToHost, stream);
+                if (P)
+                    cudaEventRecord(prof_ev[3], stream);
+                if (e == cudaSuccess)
+                    e = cudaStreamSynchronize(stream);
+                if (e == cudaSuccess) {
+                    if (P) {
+                        float a = 0, b = 0, c = 0;
+                        if (r0 == 0) {
+                            cudaEventElapsedTime(&a, prof_ev[0], prof_ev[1]);
+                            prof.gpu_h2d += a;
+                        }
+                        cudaEventElapsedTime(&b, prof_ev[1], prof_ev[2]);
+                        cudaEventElapsedTime(&c, prof_ev[2], prof_ev[3]);
+                        prof.gpu_infer += b;
+                        prof.gpu_d2h += c;
+                    }
+                    const auto tu0 = P ? clk::now() : clk::time_point{};
+                    for (int c = 0; c < 3; c++)
+                        unpack((const char *)h_out + (size_t)c * strip_plane * es,
+                               out + (size_t)c * full_plane + (size_t)r0 * scale * ow, strip_plane, out_dt);
+                    if (P)
+                        strip_unpack += ms(tu0, clk::now());
+                }
+            }
+            if (e != cudaSuccess) {
+                *err = std::string("CUDA error running ") + name + ": " +
+                       cudaGetErrorString(e);
+                return AJI_IMG_ERR;
+            }
+            if (P) {
+                prof.wait += ms(t0, clk::now()) - strip_unpack;
+                prof.unpack += strip_unpack;
+            }
+            return AJI_IMG_OK;
+        }
         if (e == cudaSuccess && native) {
             e = native->run(d_in, in_dt == GpuDtype::F32, d_out,
                             out_dt == GpuDtype::F32, tile_w, tile_h, stream);
@@ -726,11 +779,8 @@ bool load_native(aji_img_model *m, const std::vector<char> &blob, std::string *w
     }
     if (!ajinative::guarded(why, [&] {
             // Models that split (ESRGAN) run the body over a tile and the upscale tail in strips of
-            // kTailRows input rows, so only a strip of the tail is in memory (ImgNet::tail_rows).
-            // AJI_IMG_TAIL_ROWS=n for comparisons (0: no split).
-            constexpr int kTailRows = 256;
-            const char *tr = std::getenv("AJI_IMG_TAIL_ROWS");
-            m->native = ajinative::ImgNet::create(g, m->tile_w, m->tile_h, m->stream, why, tr ? std::atoi(tr) : kTailRows);
+            // default_tail_rows() input rows, so only a strip of the tail is in memory (ImgNet::tail_rows).
+            m->native = ajinative::ImgNet::create(g, m->tile_w, m->tile_h, m->stream, why, ajinative::default_tail_rows());
             return m->native != nullptr;
         }))
         return false;

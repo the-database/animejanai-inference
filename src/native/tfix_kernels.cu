@@ -114,11 +114,15 @@ __global__ void k_down(TxMap src, int ih, int iw, TxMap dst, int oh, int ow, int
                     acc[2 * j + 1] += wgt * fv.y;
                 }
             } else {
-                for (int c = 0; c < C; c++) acc[c] += wgt * ld(src, pix, c);
+#pragma unroll
+                for (int c = 0; c < 8; c++)
+                    if (c < C) acc[c] += wgt * ld(src, pix, c);
             }
         }
     }
-    for (int c = 0; c < C; c++) st(dst, p, c, acc[c] * (c == 0 ? mx : c == 1 ? my : 1.f));
+#pragma unroll
+    for (int c = 0; c < (VEC == 2 ? 2 : 8); c++)
+        if (c < C) st(dst, p, c, acc[c] * (c == 0 ? mx : c == 1 ? my : 1.f));
 }
 
 // k_down for downscales of at most 2x (the half-resolution maps, nearly all of k_down's time): a
@@ -197,7 +201,9 @@ __global__ void __launch_bounds__(256) k_down_t(TxMap src, int ih, int iw, TxMap
         for (int j = 0; j < NC; j++) acc[j] += wy[r] * hs[(j * kDtSY + r0 + r) * kDtW + x];
     }
     const size_t p = (size_t)oy * ow + ox;
-    for (int c = 0; c < C; c++) st(dst, p, c, acc[c] * (c == 0 ? mx : c == 1 ? my : 1.f));
+#pragma unroll
+    for (int c = 0; c < (VEC == 2 ? 2 : 8); c++)
+        if (c < C) st(dst, p, c, acc[c] * (c == 0 ? mx : c == 1 ? my : 1.f));
 }
 
 

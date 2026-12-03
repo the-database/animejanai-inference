@@ -1,6 +1,7 @@
 #include "aji_image.h"
 #include "core/fileio.h"
 #include "native/allocation_count.h"
+#include "native/framenet.h"
 #include "native/imgnet.h"
 #include "native_lifetime_gpu.h"
 #include "native/onnx_graph.h"
@@ -25,7 +26,7 @@ static void stock(LifetimePlan &plan)
         if (b.name && (!std::strcmp(b.name, "D1") || !std::strcmp(b.name, "D2"))) b.live = {{2,4}};
 }
 
-static std::vector<Output> render(const OnnxGraph &graph, Shape built, const std::vector<Shape> &shapes,
+static std::vector<lifetime_test::Output> render(const OnnxGraph &graph, Shape built, const std::vector<Shape> &shapes,
                                   int tail_rows, bool reference)
 {
     LifetimeCheck check;
@@ -36,10 +37,10 @@ static std::vector<Output> render(const OnnxGraph &graph, Shape built, const std
     auto net = ImgNet::create(graph, built.first, built.second, nullptr, &why, tail_rows);
     LifetimeCheck::active = nullptr;
     require(net && net->scale() == 2 && net->tail_rows() == tail_rows, why + " (ESRGAN 2x / tail)");
-    std::vector<Output> results;
+    std::vector<lifetime_test::Output> results;
     for (auto [w, h] : shapes) {
         const size_t area = size_t(w) * h, plane = 4 * area;
-        Output input(3 * area), result(3 * plane);
+        lifetime_test::Output input(3 * area), result(3 * plane);
         uint32_t state = 167;
         for (auto &pixel : input) {
             state = 1664525u * state + 1013904223u;
@@ -97,6 +98,73 @@ static uint64_t account(aji_img_ctx *ctx, const std::string &path, int side, boo
     return total;
 }
 
+static void set_env(const char *name, const char *val)
+{
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+static void check_cpu_gpu_tiling(aji_img_ctx *ctx, const std::string &path, int side)
+{
+    const aji_img_model_params params{path.c_str(), side, side, 32, 0};
+    aji_img_model *m = aji_img_load(ctx, &params);
+    require(m != nullptr, aji_img_last_error(ctx));
+    std::vector<uint8_t> in((size_t)side * side * 3);
+    uint32_t state = 170;
+    for (auto &px : in) {
+        state = 1664525u * state + 1013904223u;
+        px = (uint8_t)(state >> 24);
+    }
+    const int os = side * 2;
+    std::vector<uint8_t> gpu_out((size_t)os * os * 3), cpu_out((size_t)os * os * 3);
+    aji_img_buffer ib{side, side, 3, side * 3, in.data()};
+    aji_img_buffer gb{os, os, 3, os * 3, gpu_out.data()};
+    aji_img_buffer cb{os, os, 3, os * 3, cpu_out.data()};
+    set_env("AJI_IMG_CPU_TILING", nullptr);
+    require(aji_img_upscale(m, &ib, &gb, nullptr, nullptr) == AJI_IMG_OK, aji_img_last_error(ctx));
+    set_env("AJI_IMG_CPU_TILING", "1");
+    const int rc = aji_img_upscale(m, &ib, &cb, nullptr, nullptr);
+    set_env("AJI_IMG_CPU_TILING", nullptr);
+    aji_img_release(&m);
+    require(rc == AJI_IMG_OK, aji_img_last_error(ctx));
+    require(gpu_out == cpu_out, "CPU vs GPU tiling mismatch for split-tail ESRGAN");
+    std::printf("cpu vs gpu tiling %dx%d: %zu bytes exact\n", side, side, gpu_out.size());
+}
+
+static void check_video_split(const OnnxGraph &graph, int w, int h, int strip)
+{
+    std::string why;
+    const std::string saved = std::to_string(strip);
+    set_env("AJI_IMG_TAIL_ROWS", saved.c_str());
+    auto split = FrameNet::image(graph, w, h, nullptr, &why);
+    require(split != nullptr, why + " (FrameNet::image split)");
+    set_env("AJI_IMG_TAIL_ROWS", "0");
+    auto unsplit = FrameNet::image(graph, w, h, nullptr, &why);
+    set_env("AJI_IMG_TAIL_ROWS", saved.c_str());
+    require(unsplit != nullptr, why + " (FrameNet::image unsplit)");
+    require(split->device_bytes() < unsplit->device_bytes(), "video split tail did not reduce device_bytes");
+    const size_t area = (size_t)w * h, plane = (size_t)split->out_w() * split->out_h();
+    lifetime_test::Output input(3 * area), a(3 * plane), b(3 * plane);
+    uint32_t state = 171;
+    for (auto &px : input) {
+        state = 1664525u * state + 1013904223u;
+        px = float_to_half_bits(float(state >> 16) / 65535.0f);
+    }
+    Device din(input.size()), da(a.size()), db(b.size());
+    gpu(cudaMemcpy(din.p, input.data(), input.size() * 2, cudaMemcpyHostToDevice));
+    gpu(split->run(din.p, da.p, nullptr));
+    gpu(unsplit->run(din.p, db.p, nullptr));
+    gpu(cudaMemcpy(a.data(), da.p, a.size() * 2, cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(b.data(), db.p, b.size() * 2, cudaMemcpyDeviceToHost));
+    require(a == b, "FrameNet::image split vs unsplit output mismatch");
+    std::printf("video split %dx%d tail %d: %zu vs %zu bytes, %zu FP16 values exact\n", w, h, strip,
+                split->device_bytes(), unsplit->device_bytes(), a.size());
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = std::getenv("AJI_TEST_IMAGE_MODELS");
@@ -124,6 +192,11 @@ int main(int argc, char **argv)
             const uint64_t before = account(ctx, path, side, true), after = account(ctx, path, side, false);
             const uint64_t saved = strip ? uint64_t(side / 2) * (side / 2) * 64 * 2 : 0;
             require(before == after + saved, "unexpected ESRGAN arena size change");
+        }
+        if (strip > 0) {
+            check_cpu_gpu_tiling(ctx, path, 600);
+            check_video_split(graph, 640, 384, strip);
+            check_video_split(graph, 640, 383, strip);
         }
         aji_img_destroy(&ctx);
     } catch (const std::exception &e) {

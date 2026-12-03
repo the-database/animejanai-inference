@@ -394,7 +394,7 @@ size_t gworkspace(const GWeights &w, const GConvArgs &a, bool all_variants)
     for (int v = 0; v < kGVariants; v++) {
         if (!all_variants && v > 2 && v != pick) continue;
         const int k = ksplit_for(w, a, vrows(v), vcap(v));
-        if (k > 1 || a.out_f32) m = std::max(m, (size_t)k * a.nb * a.H * a.W * w.cout_pad);
+        if (k > 1) m = std::max(m, (size_t)k * a.nb * a.H * a.W * w.cout_pad);
     }
     return m;
 }
@@ -410,8 +410,7 @@ size_t gworkspace_for_subtiles(const GWeights &w, const GConvArgs &largest, size
     static_assert(gdev::TW == gconv_tile_width);
     int max_rows = 0;
     for (int v = 0; v < kGShapes; ++v) max_rows = std::max(max_rows, vrows(v));
-    const size_t full = largest.out_f32 ? (size_t)largest.nb * largest.H * largest.W * w.cout_pad : 0;
-    return gconv_workspace_bound(sm_count(), max_rows, w.coutp, full, stock_limit);
+    return gconv_workspace_bound(sm_count(), max_rows, w.coutp, 0, stock_limit);
 }
 
 cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStream_t s)
@@ -423,10 +422,9 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
     if (!e) return cudaErrorInvalidValue;
     int ks = a.sums ? 1 : ksplit_for(w, a, vrows(variant), cap);  // the sums come from the unsplit epilogue
     if (ks > 1 && (!a.ws || (size_t)ks * a.nb * a.H * a.W * w.cout_pad > a.ws_floats)) ks = 1;
-    if (a.out_f32 && (!a.ws || (size_t)ks * a.H * a.W * w.cout_pad > a.ws_floats)) return cudaErrorInvalidValue;
     const gdev::GParams p = params(w, a, ks, cap);
     cudaError_t r = e->fn[variant % kGShapes](p, (w.cout_pad / w.coutp) * ks, s);
-    if (r != cudaSuccess || (ks == 1 && !a.out_f32)) return r;
+    if (r != cudaSuccess || ks == 1) return r;
     // batched: the reduce sees the images as one tall image ([split][image][pixel] is [split][pixel] of it)
     gdev::GParams pr = p;
     pr.H *= a.nb;
