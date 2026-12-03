@@ -321,32 +321,6 @@ std::string shapes_label(const std::string &settings)
     return !mx.empty() ? mx : mn;
 }
 
-bool parse_shape_wh(const std::string &settings, const char *key, int *w, int *h)
-{
-    size_t p = settings.find(key);
-    if (p == std::string::npos)
-        return false;
-    p = settings.find(':', p);
-    if (p == std::string::npos)
-        return false;
-    long v[8];
-    int n = 0;
-    size_t i = p + 1;
-    while (n < 8 && i < settings.size() &&
-           isdigit((unsigned char)settings[i])) {
-        v[n++] = strtol(settings.c_str() + i, nullptr, 10);
-        while (i < settings.size() && isdigit((unsigned char)settings[i]))
-            i++;
-        if (i < settings.size() && settings[i] == 'x')
-            i++;
-    }
-    if (n < 2)
-        return false;
-    *w = (int)v[n - 1];  // ...HxW
-    *h = (int)v[n - 2];
-    return true;
-}
-
 #if defined(_WIN32) && !defined(AJI_TRTRTX)
 // This process's environment block with `prefix` put in front of PATH
 // (double-NUL terminated, for CreateProcessW).
@@ -1150,17 +1124,6 @@ void RuntimeCache::save()
     cache.reset();
 }
 #endif
-
-std::string gpu_memory_note()
-{
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return "free GPU memory unknown";
-    }
-    return std::to_string(free_b >> 20) + " of " + std::to_string(total_b >> 20) +
-           " MB of GPU memory free";
-}
 
 bool load_engine(nvinfer1::IRuntime *runtime, const std::string &engine_path,
                  ModelEngine *me, int in_w, int in_h, int in_ch, int rank5_t,

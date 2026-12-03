@@ -29,6 +29,8 @@
 #include <cuda_runtime.h>
 #include <NvInfer.h>
 
+#include "cuda_util.h"
+
 // Product name for logs ("Building TensorRT engine for ...").
 #ifdef AJI_TRTRTX
 #define AJI_TRT_PRODUCT "TensorRT-RTX"
@@ -37,8 +39,6 @@
 #endif
 
 namespace ajicore {
-
-typedef void (*log_fn)(void *opaque, int level, const char *msg);
 
 class TrtLogger : public nvinfer1::ILogger {
 public:
@@ -50,24 +50,6 @@ public:
     std::atomic<int> oom_errors{0};
     void log(Severity sev, const char *msg) noexcept override;
 };
-
-// Pushes a CUcontext current for the guard's lifetime.
-struct CtxGuard {
-    CUcontext ctx;
-    bool ok;
-    explicit CtxGuard(CUcontext c) : ctx(c), ok(cuCtxPushCurrent(c) == CUDA_SUCCESS) {}
-    ~CtxGuard() {
-        if (ok) {
-            CUcontext dummy;
-            cuCtxPopCurrent(&dummy);
-        }
-    }
-};
-
-struct CudaFree {
-    void operator()(void *p) const { cudaFree(p); }
-};
-using CudaPtr = std::unique_ptr<void, CudaFree>;
 
 #ifdef AJI_TRTRTX
 // TensorRT-RTX compiles kernels for the GPU at first inference (JIT). The
@@ -172,8 +154,6 @@ void remove_engine_files(const std::string &engine_path);
 
 // Human-readable build resolution from the trtexec shape flags.
 std::string shapes_label(const std::string &settings);
-// W,H of a trtexec shape flag (input:NxCxHxW) in `settings`.
-bool parse_shape_wh(const std::string &settings, const char *key, int *w, int *h);
 
 // Everything a build needs, with no context references, so it can run on
 // a background thread.
@@ -272,9 +252,6 @@ struct AsyncBuild {
 // load_engine's `bind`); false with *err if it can't.
 using BindMemory =
     std::function<bool(nvinfer1::IExecutionContext *exec, int64_t bytes, std::string *err)>;
-
-// "1234 of 8188 MB of GPU memory free", for out-of-memory messages.
-std::string gpu_memory_note();
 
 // Deserialize `engine_path`, bind its single input/output and set the
 // input shape: [1, in_ch, in_h, in_w], or [1, rank5_t, 3, in_h, in_w]

@@ -2,7 +2,7 @@
  * aji_img_dispatch.cpp — the image ABI (aji_image.h) in aji.dll.
  *
  * Forwards to the backend named in aji_img_create_params (aji_trt /
- * aji_trtrtx / aji_dml / aji_vk from our own directory), so a consumer loads one library and
+ * aji_trtrtx / aji_cuda / aji_dml / aji_vk from our own directory), so a consumer loads one library and
  * never links TensorRT or ONNX Runtime. Backend libraries are loaded on
  * first use and stay loaded for the life of the process.
  */
@@ -48,7 +48,7 @@ struct ImgBackend {
 };
 
 std::mutex g_mu;
-ImgBackend g_trt, g_trtrtx, g_dml, g_vk, g_metal;
+ImgBackend g_trt, g_trtrtx, g_dml, g_vk, g_metal, g_cuda;
 
 void *sym(void *lib, const char *name)
 {
@@ -67,6 +67,7 @@ ImgBackend *backend_for(int backend, std::string *err)
                      : backend == AJI_IMG_DIRECTML     ? "aji_dml"
                      : backend == AJI_IMG_VULKAN       ? "aji_vk"
                      : backend == AJI_IMG_METAL        ? "aji_metal"
+                     : backend == AJI_IMG_CUDA         ? "aji_cuda"
                                                        : nullptr;
     if (!stem) {
         *err = "unknown backend " + std::to_string(backend);
@@ -77,6 +78,7 @@ ImgBackend *backend_for(int backend, std::string *err)
                   : backend == AJI_IMG_TENSORRT_RTX ? g_trtrtx
                   : backend == AJI_IMG_VULKAN       ? g_vk
                   : backend == AJI_IMG_METAL        ? g_metal
+                  : backend == AJI_IMG_CUDA         ? g_cuda
                                                     : g_dml;
     if (!b.tried) {
         b.tried = true;

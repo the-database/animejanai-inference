@@ -52,7 +52,7 @@ if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
 cmake --build build --parallel ([Environment]::ProcessorCount)
 if ($LASTEXITCODE -ne 0) { throw 'Inference build failed' }
 [IO.Directory]::CreateDirectory('build/Release') | Out-Null
-foreach ($name in @('aji.dll','aji_dml.dll','aji_trt.dll','aji_analysis.dll','aji_analysis_trt.dll','aji_harness.exe','aji_harness_dml.exe','aji_kernel_test.exe','aji_scene_dml_test.exe')) {
+foreach ($name in @('aji.dll','aji_dml.dll','aji_trt.dll','aji_cuda.dll','aji_analysis.dll','aji_analysis_trt.dll','aji_harness.exe','aji_harness_dml.exe','aji_kernel_test.exe','aji_scene_dml_test.exe')) {
     Copy-Item -LiteralPath "build/$name" -Destination 'build/Release'
 }
 [ordered]@{ commit = (git rev-parse HEAD); cuda = $pins.cuda; tensorRT = $pins.tensorRT; onnxRuntime = $pins.onnxRuntime; directML = $pins.directML;
