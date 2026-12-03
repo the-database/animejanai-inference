@@ -115,7 +115,9 @@ typedef struct aji_img_device {
 
 /* Number of usable devices for `backend`, filling up to `max` entries
  * of `out` (which may be NULL). Negative if the backend or its runtime
- * cannot be loaded. Each physical GPU is listed once (DirectML skips the
+ * cannot be loaded; AJI_IMG_TENSORRT counts as loaded when aji_cuda serves
+ * it (no TensorRT; see AJI_IMG_TENSORRT above), so this is not a test for
+ * TensorRT being installed. Each physical GPU is listed once (DirectML skips the
  * adapters Windows adds for virtual displays). DirectML lists the
  * high-performance GPU first (a hybrid laptop's discrete GPU), and that is
  * the device id 0 picks. */

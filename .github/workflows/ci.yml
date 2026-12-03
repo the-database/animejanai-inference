@@ -93,8 +93,9 @@ jobs:
         run: |
           ctest --test-dir build -L cpu --output-on-failure
           echo 'GPU tests (`ctest -L gpu`, aji_kernel_test, the harnesses) were built but not run: no GPU on hosted runners.' >> "$GITHUB_STEP_SUMMARY"
-      # aji_encode loads CUDA when first used (encode_cuda_dl.h): it must not need libcuda /
-      # libcudart to start, and the runner has no NVIDIA driver, so it can show that it doesn't
+      # aji_encode loads the driver when first used (encode_cuda_dl.h) and links cudart statically:
+      # it must not need libcuda / libcudart to start, and the runner has no NVIDIA driver, so it
+      # can show that it doesn't
       - name: aji_encode starts without the NVIDIA driver
         run: |
           if readelf -d build/aji_encode | grep -E 'NEEDED.*lib(cuda|cudart)[.]so'; then

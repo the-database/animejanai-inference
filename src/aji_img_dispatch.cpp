@@ -154,8 +154,10 @@ ImgBackend *serving(int backend, int *served, std::string *err, std::string *trt
         return be;
     std::string cuda_err;
     ImgBackend *cuda = backend_for(AJI_IMG_CUDA, &cuda_err);
-    if (!cuda)
-        return nullptr;  // *err stays aji_trt's
+    if (!cuda) {
+        *err += "; aji_cuda: " + cuda_err;
+        return nullptr;
+    }
     if (trt_err)
         *trt_err = *err;
     *served = AJI_IMG_CUDA;
