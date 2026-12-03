@@ -57,12 +57,14 @@ static void allocations(aji_img_ctx *ctx, const std::string &path, Shape built)
     separate_probe.workspace_arena_limit = separate_load.workspace_arena_limit = 0;
     const auto before = account_native(ctx, params, separate_probe, separate_load);
     const auto after = account_native(ctx, params, arena_probe, arena_load);
-    const size_t workspace = size_t(built.first) * built.second * 192 * sizeof(float);
-    require(before[0] == after[0] && before[2] == after[2] && before[1] == after[1] + workspace,
-            "unexpected HAT fallback or workspace saving at " + dimensions(built));
-    std::printf("HAT check %s: weights %llu, activations %llu -> %llu, I/O %llu, fallback %zu bytes\n",
+    // The residual group convs write fp32 straight from their epilogue (no split), so they need no
+    // full-map workspace; what split-K workspace is left must not cost more inside the arena.
+    const size_t full_map = size_t(built.first) * built.second * 192 * sizeof(float);
+    std::printf("HAT check %s: weights %llu, activations %llu (separate workspace) -> %llu (arena), I/O %llu\n",
                 dimensions(built).c_str(), (unsigned long long)after[0], (unsigned long long)before[1],
-                (unsigned long long)after[1], (unsigned long long)after[2], workspace);
+                (unsigned long long)after[1], (unsigned long long)after[2]);
+    require(before[0] == after[0] && before[2] == after[2] && after[1] <= before[1] && before[1] - after[1] < full_map,
+            "unexpected HAT fallback or workspace allocation at " + dimensions(built));
 }
 
 int main()

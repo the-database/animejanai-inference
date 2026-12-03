@@ -33,6 +33,7 @@ struct Case {
     int R;
     bool up2 = false;
     bool acc32 = false;
+    bool outf = false;  // fp32 output (acc32, no phase); nres 1 is then an fp32 residual (r1f)
 };
 
 static int fails = 0, checks = 0;
@@ -86,6 +87,8 @@ static void run(const Case &c, int variant, bool split)
     const int dstride = c.R ? CH + c.dst_extra : cout_pad + c.dst_extra;
     const int DH = c.R ? c.R * OH : OH, DW = c.R ? c.R * OW : OW;
     std::vector<uint16_t> out((size_t)DH * DW * dstride, h(7.f));
+    std::vector<float> outf(c.outf ? (size_t)OH * OW * dstride : 0, 7.f), r1f(c.outf ? (size_t)OH * OW * (cout_pad + 8) : 0);
+    for (auto &x : r1f) x = urand(1.f);
 
     void *dsrc, *ddst, *dr1, *dr2;
     cudaMalloc(&dsrc, in.size() * 2);
@@ -96,6 +99,13 @@ static void run(const Case &c, int variant, bool split)
     cudaMemcpy(ddst, out.data(), out.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dr1, r1.data(), r1.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dr2, r2.data(), r2.size() * 2, cudaMemcpyHostToDevice);
+    float *ddstf = nullptr, *dr1f = nullptr;
+    if (c.outf) {
+        cudaMalloc(&ddstf, outf.size() * 4);
+        cudaMalloc(&dr1f, r1f.size() * 4);
+        cudaMemcpy(ddstf, outf.data(), outf.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dr1f, r1f.data(), r1f.size() * 4, cudaMemcpyHostToDevice);
+    }
     GConvArgs a;
     a.src = dsrc;
     a.src_stride = sstride;
@@ -105,8 +115,12 @@ static void run(const Case &c, int variant, bool split)
     a.dst_stride = dstride;
     a.H = OH;
     a.W = OW;
-    if (c.nres >= 1) { a.r1 = dr1; a.r1_stride = cout_pad + 8; a.c1 = c1; }
-    if (c.nres >= 2) { a.r2 = dr2; a.r2_stride = cout_pad; a.c2 = c2; }
+    if (c.outf) {
+        a.dst = ddstf + c.dst_off;
+        a.out_f32 = true;
+        if (c.nres >= 1) { a.r1f = dr1f; a.r1f_stride = cout_pad + 8; }
+    } else if (c.nres >= 1) { a.r1 = dr1; a.r1_stride = cout_pad + 8; a.c1 = c1; }
+    if (c.nres >= 2 && !c.outf) { a.r2 = dr2; a.r2_stride = cout_pad; a.c2 = c2; }
     a.act = c.act;
     a.slope = 0.2f;
     a.stride = c.stride;
@@ -115,7 +129,7 @@ static void run(const Case &c, int variant, bool split)
     a.up2 = c.up2;
     a.acc32 = c.acc32;
     float *dws = nullptr, *dsums = nullptr;
-    if (!c.R) {  // the epilogue's channel sums, checked against the stored output below
+    if (!c.R && !c.outf) {  // the epilogue's channel sums, checked against the stored output below
         cudaMalloc(&dsums, (size_t)cout_pad * 4);
         cudaMemset(dsums, 0, (size_t)cout_pad * 4);
         a.sums = dsums;
@@ -147,6 +161,7 @@ static void run(const Case &c, int variant, bool split)
     }
     cudaError_t e = cudaDeviceSynchronize();
     cudaMemcpy(out.data(), ddst, out.size() * 2, cudaMemcpyDeviceToHost);
+    if (c.outf) cudaMemcpy(outf.data(), ddstf, outf.size() * 4, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
         printf("FAIL %s: %s\n", c.name, cudaGetErrorString(e));
         fails++;
@@ -166,8 +181,9 @@ static void run(const Case &c, int variant, bool split)
                     for (int t = 0; t < 9; t++)
                         for (int k = 0; k < c.cin; k++)
                             v += inv(c.stride * y + t / 3 - 1, c.stride * x + t % 3 - 1, k) * f(w[((size_t)t * c.cin + k) * c.cout + o]);
-                if (c.nres >= 1) v += c1 * f(r1[((size_t)y * OW + x) * (cout_pad + 8) + o]);
-                if (c.nres >= 2) v += c2 * f(r2[((size_t)y * OW + x) * cout_pad + o]);
+                if (c.nres >= 1 && c.outf) v += r1f[((size_t)y * OW + x) * (cout_pad + 8) + o];
+                else if (c.nres >= 1) v += c1 * f(r1[((size_t)y * OW + x) * (cout_pad + 8) + o]);
+                if (c.nres >= 2 && !c.outf) v += c2 * f(r2[((size_t)y * OW + x) * cout_pad + o]);
                 if (c.act == GAct::Relu) v = v > 0 ? v : 0;
                 if (c.act == GAct::LRelu) v = v > 0 ? v : 0.2 * v;
                 if (c.act == GAct::Gelu) v = 0.5 * v * (1.0 + std::erf(v / 1.4140625));
@@ -188,7 +204,7 @@ static void run(const Case &c, int variant, bool split)
                     continue;
                 }
                 idx = ((size_t)y * OW + x) * dstride + c.dst_off + o;
-                const double d = err(f(out[idx]), v);
+                const double d = err(c.outf ? outf[idx] : f(out[idx]), v);
                 maxe = std::max(maxe, d);
                 maxx = std::max(maxx, d - tol_rel * std::fabs(v));
                 se += d * d;
@@ -198,7 +214,9 @@ static void run(const Case &c, int variant, bool split)
     if (!c.R && (c.dst_extra || c.dst_off))
         for (int p = 0; p < OH * OW && !clobber; p++)
             for (int k = 0; k < dstride; k++)
-                if ((k < c.dst_off || k >= c.dst_off + cout_pad) && out[(size_t)p * dstride + k] != h(7.f)) clobber = true;
+                if ((k < c.dst_off || k >= c.dst_off + cout_pad) &&
+                    (c.outf ? outf[(size_t)p * dstride + k] != 7.f : out[(size_t)p * dstride + k] != h(7.f)))
+                    clobber = true;
     const double rms = std::sqrt(se / std::max(n, 1L));
     bool sums_ok = true;
     if (dsums) {
@@ -228,6 +246,8 @@ static void run(const Case &c, int variant, bool split)
     cudaFree(dr2);
     cudaFree(dws);
     cudaFree(dsums);
+    cudaFree(ddstf);
+    cudaFree(dr1f);
     grelease(gw);
 }
 
@@ -268,6 +288,10 @@ int main()
         {"acc32 192->64 two residuals", 192, 64, 1, 0, 0, false, 0, 0, 0, 2, GAct::None, 0, false, true},
         {"acc32 96->32 prefix + slice", 96, 32, 1, 0, 0, false, 96, 64, 32, 0, GAct::LRelu, 0, false, true},
         {"acc32 up2 64->64", 64, 64, 1, 0, 0, false, 0, 0, 0, 0, GAct::LRelu, 0, true, true},
+        // fp32 output: unsplit straight from the epilogue, split through the workspace and k_gconv_reduce
+        {"fp32 out 180->180 residual (HAT/DAT group conv)", 180, 180, 1, 0, 0, false, 0, 0, 0, 1, GAct::None, 0, false, true, true},
+        {"fp32 out 64->64 lrelu", 64, 64, 1, 0, 0, false, 0, 0, 0, 0, GAct::LRelu, 0, false, true, true},
+        {"fp32 out 96->32 prefix + slice, residual relu", 96, 32, 1, 0, 0, false, 96, 64, 32, 1, GAct::Relu, 0, false, true, true},
         {"phase R2 128->256 gelu (4 chunks)", 128, 256, 1, 0, 0, false, 0, 0, 0, 0, GAct::Gelu, 2},
         {"s1 120->120 gelu", 120, 120, 1, 0, 0, false, 8, 0, 0, 1, GAct::Gelu, 0},
     };
