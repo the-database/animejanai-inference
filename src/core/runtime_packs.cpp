@@ -476,8 +476,8 @@ bool preload_backend_deps(const char *stem, std::string *err, std::string *what)
     if (!strcmp(stem, "aji_trtrtx")) {
         if (rp.trtrtx.empty())
             return true;
-        // aji_trtrtx imports cudart too: from the TensorRT-RTX pack, else
-        // from the TensorRT one
+        // cudart from the TensorRT-RTX pack, else from the TensorRT one, when
+        // the build names one (Windows builds import none since CUDA 13)
         const char *cudart = AJI_PACK_CUDART;
         std::string cudart_dir = rp.trtrtx;
         if (*cudart && !file_exists(rp.trtrtx + SEP + cudart) && !rp.trt.empty())

@@ -203,7 +203,8 @@ What differs from TensorRT:
   `tensorrt_onnxparser_rtx_1_7.dll` 2.3 MB), against ~2.4 GB for TensorRT 11.4's DLLs. There are
   no per-SM builder resources and no `trtexec`: `aji_trtrtx` builds engines in-process. The DLLs
   import only Windows system libraries — no CUDA DLL (the driver is reached at run time).
-  `aji_trtrtx.dll` itself links `cudart64_13.dll`, like `aji_trt`.
+  `aji_trtrtx.dll` imports no CUDA DLL either: CUDA 13's `cudart.lib` binds to the driver's own
+  runtime, as in `aji_trt` and `aji_cuda`.
 - **GPUs**: compute capability 7.5+ per NVIDIA's support matrix (Turing through Blackwell; the
   header's build targets are sm75/80/86/89/120/121). Engines are built for the current GPU
   (`ComputeCapability::kCURRENT`), so Turing works too.

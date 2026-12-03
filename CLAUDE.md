@@ -47,7 +47,8 @@ backend"), anything else -> `aji_trt`. `CUDA` (also `CUDA-Native`) is the name f
 behaviour, the CUDA native kernels first and TensorRT for the models they can't run; `TensorRT`
 (and an absent key) is its legacy name, and `native=off` still means TensorRT only. No
 `backend=` value selects `aji_cuda`: it is what loads when TensorRT can't (below). The image ABI
-selects the libraries directly: `AJI_IMG_TENSORRT_RTX`, and `AJI_IMG_CUDA` for `aji_cuda`.
+selects the libraries directly: `AJI_IMG_TENSORRT_RTX`, and `AJI_IMG_CUDA` for `aji_cuda`;
+`AJI_IMG_TENSORRT` falls back to `aji_cuda` when `aji_trt` can't load, like video, and logs it.
 
 **`aji_cuda` is `aji_trt`'s sources compiled with `AJI_NO_TRT`**: the native CUDA kernels
 alone, without TensorRT (#128). It needs nothing but the NVIDIA driver (on Windows
@@ -626,7 +627,7 @@ Linux: `<root>/lib`). The import-library names carry the SDK's major/minor on Wi
 | `aji_cuda` | SHARED | `CUDA::cuda_driver`, `CUDA::cudart` (Windows) / `CUDA::cudart_static` (Linux); no TensorRT | `aji_trt`'s sources + `AJI_NO_TRT`, + `aji_trt_common`; the native kernels alone; non-Windows adds `-Wl,-Bsymbolic` |
 | `aji_trtrtx` | SHARED | `tensorrt_rtx_<M>_<m>`, `tensorrt_onnxparser_rtx_<M>_<m>`, CUDA | `aji_trt`'s sources + `AJI_TRTRTX`, + `aji_trt_common`; **only with `AJI_TRTRTX_ROOT`** |
 | `aji_dml` | SHARED | `d3d12 d3d11 dxgi d3dcompiler` | **WIN32 only**; ORT/DirectML loaded at runtime, not import-linked |
-| `aji_harness` | EXE | `aji`, `CUDA::cudart` | depends on `aji_trt` (and `aji_trtrtx`); prints wall-clock create/configure/first-frame `timing:` lines; `--async-build` = the player's build mode (poll + reconfigure) |
+| `aji_harness` | EXE | `aji`, `CUDA::cudart` (Windows) / `CUDA::cudart_static` (Linux) | depends on `aji_trt` (and `aji_trtrtx`); prints wall-clock create/configure/first-frame `timing:` lines; `--async-build` = the player's build mode (poll + reconfigure) |
 | `aji_harness_dml` | EXE | `aji`, `d3d11` | **WIN32 only** |
 | `aji_encode` | EXE | `aji`, CUDA, ffmpeg libs | **conditional** — see below |
 | `aji_kernel_test` | EXE | `CUDA::cudart` | kernel unit tests |
@@ -677,8 +678,8 @@ matrices, so cm16), readback for the encoder, 4:2:0 only, held-frame copies thro
 `fill_aji_frame` and written back by `vk_sync` after every libaji call. SPANF3 1080p to 4K ffv1:
 55 fps on the 5090, within 1 level of `--backend directml` with the same backend=Vulkan conf, the
 same 23 of 191 frames reused. On Linux `aji_encode` loads CUDA when first used
-(`encode_cuda_dl.h`: dlopen of libcuda.so.1 and libcudart.so.<major>, each call a macro onto the
-dlsym table, so a missed one fails to link), as `/DELAYLOAD` does on Windows: it starts without the
+(`encode_cuda_dl.h`: dlopen of libcuda.so.1, each driver call a macro onto the dlsym table, so a
+missed one fails to link; cudart is static and loads the driver itself), as `/DELAYLOAD` does on Windows: it starts without the
 NVIDIA driver. CI checks it has no NEEDED CUDA library and runs it on the driverless runner.
 
 ### The CUDA-architecture trap
@@ -799,7 +800,7 @@ error):
   Without the file, everything loads from libaji's own folder as before.
 
 Tests: `aji_runtime_packs_test` (parser, CPU-only). Hosts' own executables (`aji_harness`,
-`aji_encode`) still import cudart themselves.
+`aji_encode`) link cudart themselves: on Linux statically, so they run without the `trt` pack.
 
 ## The ABI contract
 
