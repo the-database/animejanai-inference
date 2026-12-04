@@ -78,6 +78,10 @@ enum aji_img_backend {
                                channels, dynamic input size), no engine
                                fallback; trtexec and trtexec_env are
                                ignored. Older libaji builds reject it. */
+    AJI_IMG_QNN = 7,        /* the Hexagon NPU of Snapdragon SoCs through
+                               QNN (aji_qnn, Android; built outside this
+                               repo). aji_vk serves it when aji_qnn is
+                               missing. Older libaji builds reject it. */
 };
 
 enum aji_img_status {
