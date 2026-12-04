@@ -528,6 +528,13 @@ Linux and Android). Plan, phases and measurements: animejan.ai-site
   window gathered padded to 32 (PASS 2) with the same clamping and cut rules, the model's frame
   cache, stacked stages through `rec_ensure`; `aji_ingest` and `aji_infer_seq` are one submit
   each, their per-dispatch parameters written in the command buffer (`vkCmdUpdateBuffer`).
+  **Host frames** (plain `aji_create` on Linux and Android; `VkVideo::create_host` on libaji's
+  own device): `plane[0..1]` are CPU pointers with byte strides (aji.h); `aji_infer` copies the
+  rows into `FrameIO`'s pitch-padded input buffers, runs pre + chain + post in one submit and
+  waits, and copies the output rows back before it returns (ticket 0); `aji_frame_diff` runs on
+  the CPU (`core/frame_diff_host`, k_tile_diff's integer arithmetic, so the same numbers);
+  RIFE, temporal models, `aji_resize` and `aji_copy_frame` are Vulkan frames only (logged
+  passthrough / refused). This is what a QNN context (aji_qnn, host frames too) falls back to.
   `aji_frame_diff` (so the dispatcher's held-frame engine) on two Vulkan frames:
   `frame_diff.comp`, the HLSL cs_frame_diff with the same weights table and atomics, synchronous,
   its own scratch. `aji_copy_frame` (additive, Vulkan frames only): an exact `vkCmdCopyImage` of

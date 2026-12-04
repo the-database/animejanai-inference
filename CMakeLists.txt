@@ -683,10 +683,10 @@ if(AJI_VULKAN)
         add_dependencies(aji_harness_dml aji_vk)
     else()
         # libaji_vk.so (Linux, Android): the image ABI on Vulkan (aji_img_vk.cpp) and the video ABI
-        # for Vulkan frames (aji_vk_frames.cpp: aji_create_vk, vk/video.h).
+        # for Vulkan frames and host frames (aji_vk_frames.cpp: aji_create_vk, aji_create, vk/video.h).
         find_package(Threads REQUIRED)
         add_library(aji_vk SHARED src/aji_img_vk.cpp src/aji_vk_frames.cpp src/vk/video.cpp src/aji_conf.cpp src/onnx_shape.cpp
-            src/core/tiling.cpp ${AJI_HALF_SOURCES}
+            src/core/tiling.cpp src/core/frame_diff_host.cpp ${AJI_HALF_SOURCES}
             $<TARGET_OBJECTS:aji_vk_core> $<TARGET_OBJECTS:aji_vk_shaders> $<TARGET_OBJECTS:aji_native_host>)
         target_include_directories(aji_vk PUBLIC include PRIVATE src)
         target_include_directories(aji_vk SYSTEM PRIVATE "${AJI_VK_INCLUDE}")

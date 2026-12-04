@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "core/fileio.h"
+#include "core/frame_diff_host.h"
 #include "frame_diff.h"
 #include "native/lower.h"
 #include "native/onnx_graph.h"
@@ -158,6 +159,34 @@ std::unique_ptr<VkVideo> VkVideo::create(const aji_create_params *p, const aji_v
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
     if (vkCreateSemaphore(v->dev_->device(), &si, nullptr, &v->tl_) != VK_SUCCESS) return refuse("timeline semaphore");
     v->logf(2, "Vulkan frames on %s (%s kernels)", v->dev_->info().name.c_str(), family_name(v->dev_->family()));
+    return v;
+}
+
+std::unique_ptr<VkVideo> VkVideo::create_host(const aji_create_params *p, std::string *why)
+{
+    if (!p || !p->conf_path) {
+        if (why) *why = "host frames need conf mode (conf_path)";
+        return nullptr;
+    }
+    std::unique_ptr<VkVideo> v(new VkVideo());
+    v->host_ = true;
+    v->log_fn_ = p->log;
+    v->log_opaque_ = p->log_opaque;
+    v->conf_path_ = p->conf_path;
+    v->model_dir_ = p->model_dir ? p->model_dir : "";
+    v->rife_dir_ = "";  // RIFE is Vulkan frames only
+    v->slot_ = p->slot;
+    v->dev_ = Device::create(-1, nullptr, why);
+    if (!v->dev_) return nullptr;
+    if (!v->model_dir_.empty()) v->dev_->set_cache_dir(v->model_dir_);
+    VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
+    if (vkCreateSemaphore(v->dev_->device(), &si, nullptr, &v->tl_) != VK_SUCCESS) {
+        if (why) *why = "timeline semaphore";
+        return nullptr;
+    }
+    v->logf(2, "Vulkan on %s (%s kernels), host frames", v->dev_->info().name.c_str(), family_name(v->dev_->family()));
     return v;
 }
 
@@ -568,6 +597,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
         if (m.frames > 0) t = m.frames;
         if (t > 1 && (t % 2 == 0 || t > AJI_TEMPORAL_MAX_FRAMES))
             return passthrough(m.name + ": temporal models need an odd frame count up to 15: passthrough");
+        if (t > 1 && host_) return passthrough(m.name + ": temporal models need Vulkan frames, not host frames: passthrough");
         // resizes before upscale: the factor, then the height (fitted to 16:9), as aji_dml.cpp's
         const auto resize_to = [&](int nw, int nh, const char *what) {
             Step r;
@@ -670,6 +700,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
     }
     if (steps_.empty()) {
         if (!chain->rife) return passthrough("");
+        if (host_) return passthrough("RIFE needs Vulkan frames, not host frames; interpolation disabled");
         if (rife_dir_.empty()) return passthrough("RIFE requested by the chain but no rife model dir is configured; interpolation disabled");
         // RIFE alone: no upscale (0, as the D3D12 path), the interpolation at the source size
         teardown();
@@ -682,7 +713,9 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
     }
     if ((cw & 1) || (ch & 1)) return passthrough("the chain's output size is odd: passthrough");
     if (chain->rife) {
-        if (rife_dir_.empty()) {
+        if (host_) {
+            log_steps_.push_back("RIFE needs Vulkan frames, not host frames; interpolation disabled");
+        } else if (rife_dir_.empty()) {
             log_steps_.push_back("RIFE requested by the chain but no rife model dir is configured; interpolation disabled");
         } else {
             // RIFE-first would feed interpolated frames into a temporal model's window: interpolate
@@ -764,6 +797,7 @@ int VkVideo::infer(const aji_frame *in, const aji_frame *out)
         fail("aji_infer: the chain has a temporal model: drive it with aji_ingest + aji_infer_seq");
         return AJI_ERR;
     }
+    if (host_) return infer_host(in, out);
     if (!in || !out || !in->plane[0] || !out->plane[0]) {
         fail("aji_infer: a Vulkan frame needs an aji_vk_image in plane[0]");
         return AJI_ERR;
@@ -870,6 +904,82 @@ int VkVideo::infer(const aji_frame *in, const aji_frame *out)
     oi->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     oi->access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     oi->queue_family = owner_after(oi, dev_->queue_family());
+    return AJI_OK;
+}
+
+// Host frames: the caller's rows into the pitch-padded input buffers, pre + chain + post, and the
+// output rows back, all before returning (ticket 0).
+int VkVideo::infer_host(const aji_frame *in, const aji_frame *out)
+{
+    if (!in || !out || !in->plane[0] || !in->plane[1] || !out->plane[0] || !out->plane[1]) {
+        fail("aji_infer: a host frame needs CPU pointers in plane[0] (Y) and plane[1] (CbCr)");
+        return AJI_ERR;
+    }
+    if (in->width != in_w_ || in->height != in_h_ || out->width != out_w_ || out->height != out_h_) {
+        fail("aji_infer: frame sizes %dx%d -> %dx%d, configured %dx%d -> %dx%d", in->width, in->height, out->width, out->height, in_w_,
+             in_h_, out_w_, out_h_);
+        return AJI_ERR_SHAPE;
+    }
+    for (const aji_frame *f : {in, out})
+        if (f->format != AJI_FMT_NV12 && f->format != AJI_FMT_P010) {
+            fail("aji_infer: host frames are NV12 or P010");
+            return AJI_ERR_FORMAT;
+        }
+    const size_t irow = (size_t)in_w_ * (in->format == AJI_FMT_P010 ? 2 : 1);
+    const size_t orow = (size_t)out_w_ * (out->format == AJI_FMT_P010 ? 2 : 1);
+    if (in->stride[0] < (int)irow || in->stride[1] < (int)irow || out->stride[0] < (int)orow || out->stride[1] < (int)orow) {
+        fail("aji_infer: a host frame's strides are shorter than its rows");
+        return AJI_ERR;
+    }
+    const FrameFormat fi{in->format, in->matrix, in->range, in->siting}, fo{out->format, out->matrix, out->range, AJI_SITING_LEFT};
+    std::string why;
+    if (!io_ || !(io_->in_format() == fi) || !(io_->out_format() == fo)) {
+        io_ = FrameIO::create(*dev_, in_w_, in_h_, out_w_, out_h_, fi, fo, chain_[0].buf, chain_[steps_.size() % 2].buf, &why);
+        if (!io_) {
+            fail("aji_infer: %s", why.c_str());
+            return AJI_ERR;
+        }
+        host_io_[0].assign((size_t)io_->in_pitch() * in_h_, 0);
+        host_io_[1].assign((size_t)io_->in_pitch() * (in_h_ / 2), 0);
+        host_io_[2].assign((size_t)io_->out_pitch() * out_h_, 0);
+        host_io_[3].assign((size_t)io_->out_pitch() * (out_h_ / 2), 0);
+    }
+    const auto *iy = (const uint8_t *)in->plane[0], *iuv = (const uint8_t *)in->plane[1];
+    for (int y = 0; y < in_h_; y++) std::memcpy(host_io_[0].data() + (size_t)y * io_->in_pitch(), iy + (size_t)y * in->stride[0], irow);
+    for (int y = 0; y < in_h_ / 2; y++)
+        std::memcpy(host_io_[1].data() + (size_t)y * io_->in_pitch(), iuv + (size_t)y * in->stride[1], irow);
+    if (!dev_->upload(io_->in_y(), host_io_[0].data(), host_io_[0].size(), &why) ||
+        !dev_->upload(io_->in_uv(), host_io_[1].data(), host_io_[1].size(), &why)) {
+        fail("aji_infer: upload: %s", why.c_str());
+        return AJI_ERR;
+    }
+    VkCommandBuffer cb = dev_->begin();
+    io_->record_pre(cb);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    for (const Step &s : steps_) {
+        if (s.rs) {
+            s.rs->record(cb);  // ends with its barrier
+            continue;
+        }
+        (void)s.net->record(cb, s.in_w, s.in_h);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    io_->record_post(cb);
+    if (!dev_->submit_wait(cb, &why)) {
+        fail("aji_infer: %s", why.c_str());
+        return AJI_ERR;
+    }
+    if (!dev_->download(io_->out_y(), host_io_[2].data(), host_io_[2].size(), &why) ||
+        !dev_->download(io_->out_uv(), host_io_[3].data(), host_io_[3].size(), &why)) {
+        fail("aji_infer: download: %s", why.c_str());
+        return AJI_ERR;
+    }
+    auto *oy = (uint8_t *)out->plane[0], *ouv = (uint8_t *)out->plane[1];
+    for (int y = 0; y < out_h_; y++) std::memcpy(oy + (size_t)y * out->stride[0], host_io_[2].data() + (size_t)y * io_->out_pitch(), orow);
+    for (int y = 0; y < out_h_ / 2; y++)
+        std::memcpy(ouv + (size_t)y * out->stride[1], host_io_[3].data() + (size_t)y * io_->out_pitch(), orow);
     return AJI_OK;
 }
 
@@ -1427,6 +1537,11 @@ bool VkVideo::diff_setup(int w, int h, int fmt, std::string *why)
 
 int VkVideo::frame_diff(const aji_frame *a, const aji_frame *b, aji_frame_diff_result *out)
 {
+    if (host_) {
+        const int r = ajicore::frame_diff_host(a, b, out);
+        if (r != AJI_OK) fail("aji_frame_diff: host frames must be NV12 or P010 of one size (%d)", r);
+        return r;
+    }
     if (!a || !b || !out || !a->plane[0] || !b->plane[0]) return AJI_ERR;
     const int fmt = a->format;
     if (fmt != AJI_FMT_NV12 && fmt != AJI_FMT_P010) {
@@ -1585,6 +1700,10 @@ int VkVideo::resize(const aji_frame *in, const aji_frame *out)
 
 int VkVideo::copy_frame(const aji_frame *in, const aji_frame *out)
 {
+    if (host_) {
+        fail("aji_copy_frame takes Vulkan frames, not host frames");
+        return AJI_ERR;
+    }
     if (!in || !out || !in->plane[0] || !out->plane[0]) return AJI_ERR;
     if (in->format != out->format || (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010)) {
         fail("aji_copy_frame: the frames must be NV12 or P010, the same format");
