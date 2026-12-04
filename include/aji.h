@@ -17,6 +17,17 @@
  *  - Vulkan frames (a context from aji_create_vk): aji_frame.plane[0] =
  *    aji_vk_image* (below); plane[1..2], stride[] and cu_stream are
  *    ignored.
+ *  - Host frames (a context from plain aji_create on Linux and Android:
+ *    aji_vk on libaji's own Vulkan device, aji_qnn): plane[0] = Y and
+ *    plane[1] = interleaved CbCr as CPU pointers, stride[0..1] in bytes
+ *    (at least a row's bytes); NV12, or P010 as little-endian u16 with
+ *    the 10 bits in the high bits. plane[2] and cu_stream are ignored.
+ *    Exactly `width` samples per row are read or written, never the
+ *    padding. Input planes are read before the call returns; output
+ *    planes are written by the time a ticket taken after the call
+ *    (aji_flush) completes, maybe from another thread, so keep them valid
+ *    and unread until then. RIFE, temporal models, aji_resize and
+ *    aji_copy_frame are Vulkan frames only.
  *
  * Two modes:
  *  - conf mode: create with conf_path/model_dir; aji_configure() selects
@@ -164,7 +175,8 @@ typedef struct aji_frame {
     void *plane[3];           /* CUdeviceptr: Y, CbCr (4:2:0) or Y, Cb, Cr
                                  (4:4:4). DirectML: plane[0] is the
                                  ID3D11Texture2D*, plane[1] the subresource
-                                 index. */
+                                 index. Host frames: CPU pointers to Y and
+                                 CbCr. */
     ptrdiff_t stride[3];      /* bytes */
 } aji_frame;
 

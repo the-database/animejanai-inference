@@ -449,7 +449,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         return nullptr;
     aji_ctx *c = new aji_ctx{be, inner, nullptr, nullptr, params->slot};
     // conf mode only: a direct-mode engine is backend-specific anyway
-    if ((rtx || qnn) && params->conf_path) {
+    // not for a streaming addon request (async_build 2): it never switches backends
+    if ((rtx || qnn) && params->conf_path && params->async_build != 2) {
         c->fb = rtx ? &kRtxToTrt : &kQnnToVk;
         c->params = std::make_unique<saved_params>(*params);
     }

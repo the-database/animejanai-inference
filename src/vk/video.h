@@ -36,6 +36,10 @@ namespace ajivk {
 class VkVideo {
 public:
     static std::unique_ptr<VkVideo> create(const aji_create_params *p, const aji_vk_device *d, std::string *why);
+    // Host frames (aji.h): planes are CPU pointers, on libaji's own Vulkan device. Each aji_infer
+    // uploads, runs and downloads before it returns (ticket 0); RIFE, temporal models, aji_resize
+    // and aji_copy_frame are Vulkan frames only.
+    static std::unique_ptr<VkVideo> create_host(const aji_create_params *p, std::string *why);
     ~VkVideo();
 
     int set_slot(int slot);
@@ -91,6 +95,9 @@ private:
     AjiConf conf_;
     int slot_ = 1;
     // the configured chain
+    bool host_ = false;  // host frames (create_host)
+    std::vector<uint8_t> host_io_[4];  // pitch-padded staging rows: in Y, in CbCr, out Y, out CbCr
+    int infer_host(const aji_frame *in, const aji_frame *out);
     bool active_ = false;
     int in_w_ = 0, in_h_ = 0, out_w_ = 0, out_h_ = 0;
     std::vector<Step> steps_;

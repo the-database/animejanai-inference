@@ -1,7 +1,8 @@
 /*
  * aji_vk_frames.cpp — libaji_vk's video ABI where there is no D3D (Linux, Android): Vulkan
- * frames only (aji_create_vk), each export forwarding to vk/video.h. On Windows aji_vk.dll's
- * exports are aji_dml.cpp's, which forward a Vulkan-frames context to the same class.
+ * frames (aji_create_vk) and host frames (aji_create: CPU planes on libaji's own device), each
+ * export forwarding to vk/video.h. On Windows aji_vk.dll's exports are aji_dml.cpp's, which
+ * forward a Vulkan-frames context to the same class.
  */
 #include <memory>
 #include <string>
@@ -19,10 +20,16 @@ struct aji_ctx {
 
 extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
 {
-    if (params && params->log)
-        params->log(params->log_opaque, 0,
-                    "this aji_vk takes Vulkan frames only (aji_create_vk): no D3D11 or CUDA frames here");
-    return nullptr;
+    if (!params || params->api_version != AJI_API_VERSION) return nullptr;
+    std::string why;
+    std::unique_ptr<ajivk::VkVideo> v = ajivk::VkVideo::create_host(params, &why);
+    if (!v) {
+        if (params->log) params->log(params->log_opaque, 0, ("Vulkan (host frames): " + why).c_str());
+        return nullptr;
+    }
+    aji_ctx *c = new aji_ctx;
+    c->v = std::move(v);
+    return c;
 }
 
 extern "C" AJI_EXPORT aji_ctx *aji_create_vk(const aji_create_params *params, const aji_vk_device *device)

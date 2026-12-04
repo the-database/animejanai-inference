@@ -28,6 +28,11 @@
  * f0, i01, f1, i12, ..., the left frame in place of an interpolated one on a scene change.
  * --rife-same also interpolates each frame with itself, through one aji_vk_image and through two
  * of the same image (a held frame), and checks the semaphore reached the value the frames record.
+ *
+ * --host (Linux): host frames instead (aji.h): plain aji_create (the conf's backend, Vulkan for
+ * aji_vk) with CPU planes straight from the raw file, the output written as returned; with
+ * --diff, aji_frame_diff on host frames. Output and diff lines must match the Vulkan-frames run's
+ * byte for byte.
  */
 #include <chrono>
 #include <cstdio>
@@ -395,13 +400,93 @@ bool run_diff(Device &dev, aji_ctx *c, const char *input, int w, int h, int fram
     return true;
 }
 
+// --host: plain aji_create, CPU planes (aji.h's host frames)
+int run_host(const char *conf, const char *model_dir, int slot, const char *input, const char *output, int w, int h, int frames,
+             bool p010, bool out_p010, bool diff)
+{
+    aji_create_params p{};
+    p.api_version = AJI_API_VERSION;
+    p.conf_path = conf;
+    p.model_dir = model_dir;
+    p.slot = slot;
+    p.log = log_cb;
+    aji_ctx *c = aji_create(&p);
+    if (!c) {
+        std::fprintf(stderr, "aji_create failed\n");
+        return 1;
+    }
+    int ow = w, oh = h;
+    const int act = diff ? 0 : aji_configure(c, w, h, 23.976, &ow, &oh);
+    if (!diff) std::printf("%s", aji_current_log(c));
+    if (!diff && act != 1) {
+        std::fprintf(stderr, "aji_configure: %d (%s)\n", act, aji_last_error(c));
+        aji_destroy(&c);
+        return act == 0 ? 0 : 1;
+    }
+    const int ibps = p010 ? 2 : 1, obps = out_p010 ? 2 : 1;
+    const size_t in_bytes = (size_t)w * h * 3 / 2 * ibps, out_bytes = (size_t)ow * oh * 3 / 2 * obps;
+    std::ifstream fi(input, std::ios::binary);
+    std::ofstream fo;
+    if (output) fo.open(output, std::ios::binary);
+    std::vector<char> buf[2] = {std::vector<char>(in_bytes), std::vector<char>(in_bytes)}, obuf(out_bytes);
+    const auto frame = [](void *base, int fw, int fh, bool wide) {
+        aji_frame f{};
+        f.width = fw;
+        f.height = fh;
+        f.format = wide ? AJI_FMT_P010 : AJI_FMT_NV12;
+        f.matrix = AJI_MATRIX_BT709;
+        f.range = AJI_RANGE_LIMITED;
+        f.siting = AJI_SITING_LEFT;
+        const size_t row = (size_t)fw * (wide ? 2 : 1);
+        f.plane[0] = base;
+        f.plane[1] = static_cast<char *>(base) + row * fh;
+        f.stride[0] = f.stride[1] = (ptrdiff_t)row;
+        return f;
+    };
+    int n = 0;
+    double total = 0;
+    while (n < frames && fi.read(buf[n % 2].data(), (std::streamsize)in_bytes)) {
+        const aji_frame fin = frame(buf[n % 2].data(), w, h, p010);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (diff) {
+            if (n > 0) {
+                const aji_frame prev = frame(buf[(n - 1) % 2].data(), w, h, p010);
+                aji_frame_diff_result r{};
+                const int ret = aji_frame_diff(c, &prev, &fin, &r, nullptr);
+                if (ret != AJI_OK) {
+                    std::fprintf(stderr, "aji_frame_diff: %d: %s\n", ret, aji_last_error(c));
+                    return 1;
+                }
+                std::printf("diff %d %d %.9g", n - 1, n, r.max_tile);
+                for (float v : r.region_mean) std::printf(" %.9g", v);
+                std::printf("\n");
+            }
+        } else {
+            const aji_frame fout = frame(obuf.data(), ow, oh, out_p010);
+            if (aji_infer(c, &fin, &fout, nullptr) != AJI_OK || aji_wait(c, aji_flush(c, nullptr)) != AJI_OK) {
+                std::fprintf(stderr, "aji_infer: %s\n", aji_last_error(c));
+                return 1;
+            }
+            if (fo) fo.write(obuf.data(), (std::streamsize)out_bytes);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (n >= 2) total += ms;
+        n++;
+    }
+    std::printf("host frames: %d, %dx%d -> %dx%d, %.3f ms a frame (frames after the first two)\n", n, w, h, ow, oh,
+                n > 2 ? total / (n - 2) : 0.0);
+    aji_destroy(&c);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
 {
     const char *conf = nullptr, *model_dir = nullptr, *input = nullptr, *output = nullptr, *rife_dir = nullptr;
     int w = 0, h = 0, frames = 1 << 30, slot = 1, reset_at = -1;
-    bool p010 = false, out_p010 = false, no_cm = false, rife = false, rife_same = false, diff = false, owned = false, shared_sem = false;
+    bool p010 = false, out_p010 = false, no_cm = false, rife = false, rife_same = false, diff = false, owned = false, shared_sem = false,
+         host = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
         if (!std::strcmp(a, "--no-coopmat")) {
@@ -422,6 +507,10 @@ int main(int argc, char **argv)
         }
         if (!std::strcmp(a, "--shared-sem")) {
             diff = shared_sem = true;
+            continue;
+        }
+        if (!std::strcmp(a, "--host")) {
+            host = true;
             continue;
         }
         if (!std::strcmp(a, "--owned")) {
@@ -447,6 +536,7 @@ int main(int argc, char **argv)
                              "[--frames N] [--output out.raw] [--format nv12|p010] [--out-format nv12|p010] [--no-coopmat]\n");
         return 2;
     }
+    if (host) return run_host(conf, model_dir, slot, input, output, w, h, frames, p010, out_p010, diff);
     std::string why;
     // the caller's device
     auto dev = Device::create(-1, nullptr, &why);
