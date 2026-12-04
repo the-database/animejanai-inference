@@ -11,6 +11,12 @@
  *     "trt_builder": ["C:\\...\\packs\\trt-sm120\\11.4.0.106"],
  *     "trtrtx": "C:\\...\\packs\\trtrtx-runtime\\1.7.1.116-cuda13.4" }
  *
+ * On Android the QNN runtime (aji_qnn, the Hexagon NPU) can come from packs
+ * too: "qnn" (libQnnHtp.so, libQnnSystem.so), "qnn_htp" (the Stub and Skel
+ * of the device's HTP architecture; an array, as trt_builder) and
+ * "qnn_prepare" (libQnnHtpPrepare.so, for finalizing graphs on the device).
+ * aji_qnn reads them itself; the dispatchers don't preload anything for it.
+ *
  * Every key but "format" is optional; a relative path is relative to the
  * file's folder. Keys this reader doesn't know are skipped (aji-runtime also
  * writes "models", the app's model pack folders, for the app itself).
@@ -48,6 +54,9 @@ struct RuntimePacks {
     std::string trt;        // TensorRT runtime pack folder ("" = own folder)
     std::vector<std::string> trt_builder;  // per-GPU builder resource folders
     std::string trtrtx;     // TensorRT-RTX runtime pack folder
+    std::string qnn;        // QNN runtime pack folder (Android)
+    std::vector<std::string> qnn_htp;  // QNN HTP Stub / Skel folders
+    std::string qnn_prepare;           // QNN prepare library folder
 };
 
 // Parses <own_dir>/aji-runtime.json once per library and process; the AJI_RUNTIME_JSON environment
