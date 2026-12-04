@@ -79,6 +79,23 @@ int main()
           "trailing data is an error");
     check(!parse_runtime_packs("{\"format\": 1, \"trt_builder\": \"x\"}", DIR).error.empty(),
           "trt_builder must be an array");
+    check(!parse_runtime_packs("{\"format\": 1, \"qnn_htp\": \"x\"}", DIR).error.empty(),
+          "qnn_htp must be an array");
+    {
+        RuntimePacks r = parse_runtime_packs(
+            "{ \"format\": 1, \"qnn\": \"q\", \"qnn_htp\": [\"v75\", \"" + ABS + "\"],"
+            " \"qnn_prepare\": \"p/\" }", DIR);
+        check(r.error.empty() && r.trt.empty() && r.trt_builder.empty(), "QNN packs parse");
+#ifdef _WIN32
+        check(r.qnn == "C:\\app\\q" && r.qnn_prepare == "C:\\app\\p", "relative QNN paths");
+        check(r.qnn_htp.size() == 2 && r.qnn_htp[0] == "C:\\app\\v75" && r.qnn_htp[1] == ABS_VAL,
+              "QNN HTP folders");
+#else
+        check(r.qnn == "/app/q" && r.qnn_prepare == "/app/p", "relative QNN paths");
+        check(r.qnn_htp.size() == 2 && r.qnn_htp[0] == "/app/v75" && r.qnn_htp[1] == ABS_VAL,
+              "QNN HTP folders");
+#endif
+    }
     check(!parse_runtime_packs("{\"format\": 1, \"trt\": \"x", DIR).error.empty(),
           "unterminated string is an error");
     check(!parse_runtime_packs("", DIR).error.empty(), "empty file is an error");
