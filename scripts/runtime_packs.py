@@ -16,6 +16,14 @@ apps share:
                                    apps keep it in their own folder
     models-*                       the MangaJaNai / IllustrationJaNai model archives, not
                                    re-uploaded: their entries point at the MangaJaNai releases
+    qnn-runtime-android-arm64.7z   Qualcomm's QNN runtime for aji_qnn (the Hexagon NPU): libQnnHtp,
+                                   libQnnSystem
+    qnn-htp-v<NN>-android-arm64.7z one Hexagon architecture's libQnnHtpV<NN>Stub + Skel (a device
+                                   installs only its own)
+    qnn-prepare-android-arm64.7z   libQnnHtpPrepare (~84 MB), for building graphs on the device;
+                                   optional, without it only cached graphs run
+                                   Every QNN pack carries Qualcomm's license (QNN_LICENSE.pdf, the
+                                   Qualcomm AI Hub Model License) and QNN_NOTICE.txt
 
 plus packs-<platform>.json, the index apps pin by SHA-256 (format 1):
 
@@ -24,7 +32,8 @@ plus packs-<platform>.json, the index apps pin by SHA-256 (format 1):
                 "asset": "...", "url": "...", "sha256": "...", "bytes": N, "installed_bytes": M,
                 "files": [{"path": "nvinfer_11.dll", "sha256": "...", "bytes": n}, ...]}, ...]}
 
-    kind: trt | trt-builder (+ "sm": "sm120" / "ptx") | trtrtx | models | private
+    kind: trt | trt-builder (+ "sm": "sm120" / "ptx") | trtrtx | qnn | qnn-htp | qnn-prepare
+          | models | private
     version: the content version (store folder packs/<name>/<version>), not the release tag
 
 A store folder never changes, so a name/version must always mean the same files. Each build compares
@@ -45,14 +54,16 @@ against its SHA-256:
              cudart zip + the ONNX Runtime / DirectML NuGet packages
     linux    NVIDIA's CUDA apt-repo packages (per-file SHA-256 from its Packages index) + the CUDA
              redistributable cudart tarball. Needs dpkg-deb (Debian/Ubuntu).
-    models   the MangaJaNai model releases
+    android  Qualcomm's qnn-runtime AAR from Maven Central (arm64-v8a)
+    models   the MangaJaNai model releases (not for android)
 
 usage: runtime_packs.py --print-tag
-       runtime_packs.py --platform windows|linux --out DIR [--work DIR] [--local-dir DIR ...]
+       runtime_packs.py --platform windows|linux|android --out DIR [--work DIR] [--local-dir DIR ...]
                         [--sevenzip PATH] [--no-models]
                         [--previous-index FILE|URL ... | --no-previous] [--no-url-check]
   --local-dir       take the TensorRT / TensorRT-RTX / cudart / ORT files from folders that already
-                    hold them (flat), instead of downloading; repeat for several folders
+                    hold them (flat), instead of downloading; repeat for several folders (not for
+                    android: put the AAR in --work, where it's taken when its SHA-256 matches)
   --previous-index  the earlier releases' indexes for this platform, oldest first, instead of
                     downloading packs-<platform>.json from runtime-2 up to the release before TAG
   --no-previous     compare with nothing, so every pack gets a new archive (local test builds only)
@@ -73,11 +84,13 @@ import zipfile
 
 # The release these packs go on. Bump it whenever a pinned version below changes; apps pin it and
 # each index's SHA-256. (runtime-1 is MangaJaNaiCLI's older, CLI-only release.)
-TAG = "runtime-2"
+TAG = "runtime-3"
 REPO = "the-database/animejanai-inference"
 # The first release this script built, and so the first one in any store. A build compares its packs
 # with every release from this one on.
 FIRST_STORE_TAG = 2
+# A platform's first release, where it starts later: the earlier ones have no index for it.
+FIRST_PLATFORM_TAG = {"android-arm64": 3}
 # The modification time every packed file gets, so that the same files pack to the same bytes.
 PACK_MTIME = 1704067200  # 2024-01-01T00:00:00Z
 
@@ -119,6 +132,19 @@ MODELS = [
     ("models-illustrationjanai-fp32", "3.0.0", "IllustrationJaNai_V3_ONNX_fp32.7z", "8b38bfdc95f194fb18eaa51d7ca869839ebbb1c29bed1e7a943a65b372d090ac"),
     ("models-illustrationjanai-bf16", "3.0.0", "IllustrationJaNai_V3_ONNX_bf16.7z", "48e292c3f92aa2df79f9f83c6318a6c2052c29e6ea9fe2ed23b61cc526900247"),
 ]
+
+# Qualcomm's QNN runtime for Android arm64 (aji_qnn), from Maven Central: the version must match the
+# QNN headers aji_qnn builds against (QAIRT 2.42.0.251225). SHA-256 recorded from a download whose
+# SHA-1 matched Maven Central's .sha1.
+QNN_VERSION = "2.42.0"
+QNN_AAR_SHA256 = "ecb69bd6a7b1be4717ef10805199fb49ec6b60ca3f481d3068ed9605fba91d5b"
+# The Hexagon (HTP) architectures that get a qnn-htp pack. v75 is the only one aji_qnn supports so
+# far; v73, v79 and v81 later (the AAR has them).
+QNN_HTP_ARCHS = ("75",)
+QNN_RUNTIME = {"libQnnHtp.so", "libQnnSystem.so"}
+QNN_PREPARE = "libQnnHtpPrepare.so"
+QNN_HTP = re.compile(r"libQnnHtpV(\d+)(Stub|Skel)\.so")
+QNN_NOTICES = {"LICENSE.pdf": "QNN_LICENSE.pdf", "NOTICE.txt": "QNN_NOTICE.txt"}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRTRTX_NOTICE = os.path.join(HERE, "..", "ci", "windows", "TensorRT-RTX-NOTICE.txt")
@@ -270,6 +296,39 @@ def stage_trt_linux(work, stage):
     stage_cudart(work, "linux", rt)
 
 
+def stage_qnn(work, stage):
+    """The QNN packs from the AAR: qnn-runtime, one qnn-htp-v<NN> per QNN_HTP_ARCHS, qnn-prepare, each
+    with Qualcomm's license and notice."""
+    asset = f"qnn-runtime-{QNN_VERSION}.aar"
+    z = fetch(f"https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/{QNN_VERSION}/{asset}",
+              os.path.join(work, asset), QNN_AAR_SHA256)
+    packs = ["qnn-runtime", "qnn-prepare"] + [f"qnn-htp-v{a}" for a in QNN_HTP_ARCHS]
+    for d in packs:
+        os.makedirs(os.path.join(stage, d), exist_ok=True)
+    with zipfile.ZipFile(z) as zf:
+        for info in zf.infolist():
+            name = os.path.basename(info.filename)
+            if name in QNN_NOTICES and info.filename == name:
+                for d in packs:
+                    copy_member(zf, info, os.path.join(stage, d, QNN_NOTICES[name]))
+                continue
+            if not info.filename.startswith("jni/arm64-v8a/"):
+                continue
+            m = QNN_HTP.fullmatch(name)
+            if name in QNN_RUNTIME:
+                copy_member(zf, info, os.path.join(stage, "qnn-runtime", name))
+            elif name == QNN_PREPARE:
+                copy_member(zf, info, os.path.join(stage, "qnn-prepare", name))
+            elif m and m.group(1) in QNN_HTP_ARCHS:
+                copy_member(zf, info, os.path.join(stage, f"qnn-htp-v{m.group(1)}", name))
+    for d in packs:
+        have = set(os.listdir(os.path.join(stage, d)))
+        want = set(QNN_NOTICES.values()) | (QNN_RUNTIME if d == "qnn-runtime" else {QNN_PREPARE} if d == "qnn-prepare"
+                                            else {f"libQnnHtpV{d[len('qnn-htp-v'):]}{k}.so" for k in ("Stub", "Skel")})
+        if have != want:
+            sys.exit(f"{asset}: {d} has {sorted(have)}, not {sorted(want)}")
+
+
 def stage_local(dirs, plat, stage):
     """Take the runtime files from folders that already hold them (flat)."""
     for d in dirs:
@@ -309,10 +368,11 @@ def file_list(folder):
     return sorted(out, key=lambda e: e["path"])
 
 
-def history_tags():
-    """The earlier runtime-<k> releases this one is compared with, oldest first."""
+def history_tags(plat):
+    """The earlier runtime-<k> releases this one is compared with, oldest first: those that have an
+    index for the platform."""
     n = int(TAG.split("-")[1])
-    return [f"runtime-{k}" for k in range(FIRST_STORE_TAG, n)]
+    return [f"runtime-{k}" for k in range(max(FIRST_STORE_TAG, FIRST_PLATFORM_TAG.get(plat, 0)), n)]
 
 
 def load_history(plat, sources, none):
@@ -321,7 +381,7 @@ def load_history(plat, sources, none):
     if none:
         return []
     if not sources:
-        sources = [f"https://github.com/{REPO}/releases/download/{t}/packs-{plat}.json" for t in history_tags()]
+        sources = [f"https://github.com/{REPO}/releases/download/{t}/packs-{plat}.json" for t in history_tags(plat)]
     out = []
     for src in sources:
         try:
@@ -416,6 +476,13 @@ def pack_meta(name):
         return f"{TRTRTX_VERSION}-cuda{TRTRTX_CUDA}", "trtrtx", {}
     if name == "dml-runtime":
         return f"ort-{ORT_DML[1]}+dml-{DIRECTML[1]}", "private", {}
+    if name == "qnn-runtime":
+        return QNN_VERSION, "qnn", {}
+    if name == "qnn-prepare":
+        return QNN_VERSION, "qnn-prepare", {}
+    if re.fullmatch(r"qnn-htp-v\d+", name):
+        # aji-runtime picks the device's pack by this name (--htp v75 -> qnn-htp-v75)
+        return QNN_VERSION, "qnn-htp", {}
     if name.startswith("trt-"):
         return TRT_VERSION, "trt-builder", {"sm": name[len("trt-"):]}
     sys.exit(f"unknown pack {name}")
@@ -441,7 +508,7 @@ def model_packs(work, sevenzip):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--print-tag", action="store_true", help="print the release tag and exit")
-    ap.add_argument("--platform", choices=["windows", "linux"])
+    ap.add_argument("--platform", choices=["windows", "linux", "android"])
     ap.add_argument("--out")
     ap.add_argument("--work", default="runtime-work")
     ap.add_argument("--local-dir", action="append", default=[])
@@ -457,14 +524,19 @@ def main():
         return
     if not a.platform or not a.out:
         ap.error("--platform and --out are required")
-    plat = f"{a.platform}-x64"
+    android = a.platform == "android"
+    if android and a.local_dir:
+        ap.error("--local-dir isn't for android: put the AAR in --work")
+    plat = "android-arm64" if android else f"{a.platform}-x64"
     os.makedirs(a.work, exist_ok=True)
     os.makedirs(a.out, exist_ok=True)
     stage = os.path.join(a.work, "stage")
     shutil.rmtree(stage, ignore_errors=True)
-    for d in ("trt-runtime",) + (("trtrtx-runtime", "dml-runtime") if a.platform == "windows" else ()):
+    for d in () if android else ("trt-runtime",) + (("trtrtx-runtime", "dml-runtime") if a.platform == "windows" else ()):
         os.makedirs(os.path.join(stage, d))
-    if a.local_dir:
+    if android:
+        stage_qnn(a.work, stage)
+    elif a.local_dir:
         stage_local(a.local_dir, a.platform, stage)
     elif a.platform == "windows":
         stage_trt_windows(a.work, stage)
@@ -476,12 +548,16 @@ def main():
         os.chmod(os.path.join(stage, "trt-runtime", "trtexec"), 0o755)
 
     groups = sorted(d for d in os.listdir(stage) if os.listdir(os.path.join(stage, d)))
-    if "trt-runtime" not in groups or not any(g.startswith("trt-") and g != "trt-runtime" for g in groups):
+    if android:
+        if not {"qnn-runtime", "qnn-prepare"} <= set(groups) or not any(g.startswith("qnn-htp-") for g in groups):
+            sys.exit(f"incomplete QNN runtime: {groups}")
+    elif "trt-runtime" not in groups or not any(g.startswith("trt-") and g != "trt-runtime" for g in groups):
         sys.exit(f"incomplete runtime: {groups}")
     if a.no_previous and a.previous_index:
         ap.error("--no-previous and --previous-index don't go together")
     history = load_history(plat, a.previous_index, a.no_previous)
-    log(f"comparing with {', '.join(label for label, _ in history) or 'no earlier release (--no-previous)'}")
+    log(f"comparing with {', '.join(label for label, _ in history) or 'no earlier release'}"
+        + (" (--no-previous)" if a.no_previous else ""))
     index = {"format": 1, "tag": TAG, "platform": plat, "packs": []}
     for name in groups:
         folder = os.path.join(stage, name)
@@ -514,7 +590,7 @@ def main():
             "asset": asset, "url": url, "sha256": digest, "bytes": size,
             "installed_bytes": sum(f["bytes"] for f in files), "files": files,
         })
-    if not a.no_models:
+    if not a.no_models and not android:
         models = model_packs(a.work, a.sevenzip)
         # Their versions are MangaJaNai's release tags: a change there needs a new tag, not -r2.
         for m in models:

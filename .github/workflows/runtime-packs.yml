@@ -3,8 +3,10 @@ name: Runtime packs
 # The shared runtime packs every libaji app installs into the per-user pack store
 # (the-database/aji-runtime): NVIDIA's TensorRT split into trt-runtime plus one builder-resource
 # pack per GPU generation (Windows and Linux), the TensorRT-RTX runtime and ONNX Runtime + DirectML
-# (Windows), with packs-<platform>.json: versions, kinds, SHA-256s, sizes and per-file SHA-256s,
-# and entries for the MangaJaNai model archives (not re-uploaded). See scripts/runtime_packs.py.
+# (Windows), Qualcomm's QNN runtime for aji_qnn split into qnn-runtime, one qnn-htp-v<NN> pack per
+# Hexagon architecture and qnn-prepare (Android), with packs-<platform>.json: versions, kinds,
+# SHA-256s, sizes and per-file SHA-256s, and entries for the MangaJaNai model archives (not
+# re-uploaded). See scripts/runtime_packs.py.
 # Published on their own tag (TAG in the script, runtime-<n>). Run this only after bumping TAG
 # along with a pinned version; apps pin the tag and each index's SHA-256.
 # The script compares each pack with the earlier runtime-<k> releases (it downloads their indexes):
@@ -44,8 +46,21 @@ jobs:
           name: runtime-packs-linux
           path: packs/*
 
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+      - name: Build packs
+        run: python3 scripts/runtime_packs.py --platform android --out packs --work ${{ runner.temp }}/runtime-work
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runtime-packs-android
+          path: packs/*
+
   publish:
-    needs: [windows, linux]
+    needs: [windows, linux, android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -84,9 +99,10 @@ jobs:
           - NVIDIA TensorRT 11.4.0.106 (CUDA 13.4), split into trt-runtime plus one builder-resource pack per GPU generation (trt-sm75 … trt-sm120; trt-ptx is the fallback), for Windows and Linux.
           - NVIDIA TensorRT for RTX 1.7.1.116 (CUDA 13.4) for Windows (trtrtx-runtime).
           - ONNX Runtime 1.24.4 + DirectML 1.15.4 for Windows (dml-runtime; apps keep it in their own folder).
+          - Qualcomm QNN runtime 2.42.0 for Android arm64 (the Hexagon NPU): qnn-runtime, qnn-htp-v75 (a device installs only its own architecture's pack) and qnn-prepare (optional: building graphs on the device).
           - The MangaJaNai and IllustrationJaNai models, from the-database/MangaJaNai's releases.
 
-          packs-<platform>.json lists each pack's version, kind, URL, SHA-256, size and files. Packs that didn't change since an earlier runtime release keep that release's archive and URL, so they aren't attached here and installed apps don't download them again. TensorRT and TensorRT for RTX are NVIDIA proprietary software, redistributed under their licenses; NVIDIA's and Microsoft's notices ship in the packs.
+          packs-<platform>.json lists each pack's version, kind, URL, SHA-256, size and files. Packs that didn't change since an earlier runtime release keep that release's archive and URL, so they aren't attached here and installed apps don't download them again. TensorRT and TensorRT for RTX are NVIDIA proprietary software, redistributed under their licenses; NVIDIA's and Microsoft's notices ship in the packs. The QNN runtime is Qualcomm's, redistributed under the Qualcomm AI Hub Model License, which ships in each QNN pack with Qualcomm's notices.
           NOTES
 
   # Ask the apps that pin the shared runtime packs to open bump PRs (their bump-pins.yml,
