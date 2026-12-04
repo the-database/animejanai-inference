@@ -580,10 +580,14 @@ extern "C" AJI_IMG_EXPORT int aji_img_upscale(aji_img_model *m, const aji_img_bu
                                               aji_img_progress_fn progress, void *opaque)
 {
     if (!m) return AJI_IMG_ERR_ARGS;
-    std::lock_guard<std::mutex> run(m->c->run_mu);
     std::string e;
-    const int rc = std::getenv("AJI_IMG_CPU_TILING") ? upscale_tiled(*m, m->overlap, in, out, progress, opaque, &e)
-                                                     : upscale_gpu(*m, in, out, progress, opaque, &e);
+    int rc;
+    {
+        std::lock_guard<std::mutex> run(m->c->run_mu);
+        rc = std::getenv("AJI_IMG_CPU_TILING") ? upscale_tiled(*m, m->overlap, in, out, progress, opaque, &e)
+                                               : upscale_gpu(*m, in, out, progress, opaque, &e);
+    }
+    // mu only after run_mu is released: aji_img_load holds mu while it takes run_mu
     if (rc != AJI_IMG_OK && rc != AJI_IMG_CANCELLED) {
         std::lock_guard<std::mutex> lock(m->c->mu);
         m->c->set_error(e);
