@@ -757,14 +757,17 @@ MangaJaNaiCLI, VideoJaNai, MangaJaNaiGUI and mpv-AnimeJaNai to open PRs that pin
 **Shared runtime packs** ship from this repo too, under their own tag (`runtime-<n>`, `TAG` in
 `scripts/runtime_packs.py`), published by `.github/workflows/runtime-packs.yml` (manual dispatch):
 TensorRT split into `trt-runtime` + one builder pack per GPU generation, the TensorRT-RTX runtime,
-ONNX Runtime + DirectML, and index entries for the MangaJaNai model archives. Each platform's
+ONNX Runtime + DirectML, Qualcomm's QNN runtime for Android (`qnn-runtime`, `qnn-htp-v<NN>` per
+Hexagon architecture in `QNN_HTP_ARCHS`, `qnn-prepare`; from the Maven Central AAR, Qualcomm's
+license in each pack; aji-runtime installs only the device's `--htp` pack), and index entries for
+the MangaJaNai model archives. Each platform's
 `packs-<platform>.json` (format 1: version, kind, SHA-256 and per-file SHA-256s) is what apps pin
 by SHA-256 and install with [aji-runtime](https://github.com/the-database/aji-runtime) into the
 per-user pack store; libaji then loads from it through `aji-runtime.json`. To change a pinned
 version (a new TensorRT, say):
 
 1. Bump it and `TAG` (`runtime-<n+1>`).
-2. Run the script locally (`--platform windows|linux --out DIR`).
+2. Run the script locally (`--platform windows|linux|android --out DIR`).
 3. Run the workflow. Its last job asks the apps that pin the packs for bump PRs (an
    `upstream-release` dispatch, `source=runtime-packs`; MangaJaNaiCLI, MangaJaNai GUI, VideoJaNai and mpv-AnimeJaNai). Add an app there once
    its `bump_pins.py` knows that source.
