@@ -2,8 +2,8 @@
  * aji_image — CLI harness for the image ABI (aji_image.h).
  *
  * Usage:
- *   aji_image --list-devices [--backend trt|trtrtx|cuda|dml|vulkan|metal]
- *   aji_image --model M.onnx [--backend trt|trtrtx|cuda|dml|vulkan|metal] [--device ID]
+ *   aji_image --list-devices [--backend trt|trtrtx|cuda|dml|vulkan|metal|qnn]
+ *   aji_image --model M.onnx [--backend trt|trtrtx|cuda|dml|vulkan|metal|qnn] [--device ID]
  *             [--tile N|WxH] [--overlap N] [--cache DIR] [--trtexec PATH] [--gray]
  *             [--repeat N] [--async] [--even] [--probe] IN.(pgm|ppm) OUT.(pgm|ppm)
  *   aji_image --model M.onnx [--backend ...] --probe-only
@@ -109,8 +109,8 @@ double now_ms()
 int usage()
 {
     fprintf(stderr,
-            "usage: aji_image --list-devices [--backend trt|trtrtx|cuda|dml|vulkan|metal]\n"
-            "       aji_image --model M.onnx [--backend trt|trtrtx|cuda|dml|vulkan|metal] [--device ID]\n"
+            "usage: aji_image --list-devices [--backend trt|trtrtx|cuda|dml|vulkan|metal|qnn]\n"
+            "       aji_image --model M.onnx [--backend trt|trtrtx|cuda|dml|vulkan|metal|qnn] [--device ID]\n"
             "                 [--tile N|WxH] [--overlap N] [--cache DIR] [--trtexec PATH]\n"
             "                 [--gray] [--repeat N] [--async] [--even] [--probe] IN.(pgm|ppm) OUT.(pgm|ppm)\n");
     return 2;
@@ -141,6 +141,7 @@ int main(int argc, char **argv)
                     : !strcmp(v, "vulkan") || !strcmp(v, "vk") ? AJI_IMG_VULKAN
                     : !strcmp(v, "metal") || !strcmp(v, "mtl") ? AJI_IMG_METAL
                     : !strcmp(v, "cuda")     ? AJI_IMG_CUDA
+                    : !strcmp(v, "qnn") || !strcmp(v, "npu") ? AJI_IMG_QNN
                                              : AJI_IMG_TENSORRT;
         }
         else if (a == "--model") model = next();

@@ -2,11 +2,12 @@
  * aji_img_dispatch.cpp — the image ABI (aji_image.h) in aji.dll.
  *
  * Forwards to the backend named in aji_img_create_params (aji_trt /
- * aji_trtrtx / aji_cuda / aji_dml / aji_vk from our own directory), so a consumer loads one library and
+ * aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal / aji_qnn from our own directory), so a consumer loads one library and
  * never links TensorRT or ONNX Runtime. Backend libraries are loaded on
  * first use and stay loaded for the life of the process. AJI_IMG_TENSORRT
  * falls back to aji_cuda (the native CUDA kernels without TensorRT) when
- * aji_trt can't be loaded, as the video dispatcher does.
+ * aji_trt can't be loaded, as the video dispatcher does, and AJI_IMG_QNN to
+ * aji_vk when aji_qnn can't be loaded.
  */
 
 #include "aji_image.h"
@@ -50,7 +51,7 @@ struct ImgBackend {
 };
 
 std::mutex g_mu;
-ImgBackend g_trt, g_trtrtx, g_dml, g_vk, g_metal, g_cuda;
+ImgBackend g_trt, g_trtrtx, g_dml, g_vk, g_metal, g_cuda, g_qnn;
 
 void *sym(void *lib, const char *name)
 {
@@ -70,6 +71,7 @@ ImgBackend *backend_for(int backend, std::string *err)
                      : backend == AJI_IMG_VULKAN       ? "aji_vk"
                      : backend == AJI_IMG_METAL        ? "aji_metal"
                      : backend == AJI_IMG_CUDA         ? "aji_cuda"
+                     : backend == AJI_IMG_QNN          ? "aji_qnn"
                                                        : nullptr;
     if (!stem) {
         *err = "unknown backend " + std::to_string(backend);
@@ -81,6 +83,7 @@ ImgBackend *backend_for(int backend, std::string *err)
                   : backend == AJI_IMG_VULKAN       ? g_vk
                   : backend == AJI_IMG_METAL        ? g_metal
                   : backend == AJI_IMG_CUDA         ? g_cuda
+                  : backend == AJI_IMG_QNN          ? g_qnn
                                                     : g_dml;
     if (!b.tried) {
         b.tried = true;
@@ -144,24 +147,26 @@ ImgBackend *backend_for(int backend, std::string *err)
 }
 
 // The backend that serves `backend`: AJI_IMG_TENSORRT is aji_trt, or aji_cuda
-// when aji_trt can't be loaded (no TensorRT); *served is the value to pass on
-// (AJI_IMG_CUDA then) and *trt_err why aji_trt didn't load.
-ImgBackend *serving(int backend, int *served, std::string *err, std::string *trt_err = nullptr)
+// when aji_trt can't be loaded (no TensorRT); AJI_IMG_QNN is aji_qnn, or aji_vk
+// when aji_qnn can't be loaded. *served is the value to pass on (AJI_IMG_CUDA /
+// AJI_IMG_VULKAN then) and *first_err why the first choice didn't load.
+ImgBackend *serving(int backend, int *served, std::string *err, std::string *first_err = nullptr)
 {
     *served = backend;
     ImgBackend *be = backend_for(backend, err);
-    if (be || backend != AJI_IMG_TENSORRT)
+    if (be || (backend != AJI_IMG_TENSORRT && backend != AJI_IMG_QNN))
         return be;
-    std::string cuda_err;
-    ImgBackend *cuda = backend_for(AJI_IMG_CUDA, &cuda_err);
-    if (!cuda) {
-        *err += "; aji_cuda: " + cuda_err;
+    const int alt = backend == AJI_IMG_QNN ? AJI_IMG_VULKAN : AJI_IMG_CUDA;
+    std::string alt_err;
+    ImgBackend *other = backend_for(alt, &alt_err);
+    if (!other) {
+        *err += std::string(alt == AJI_IMG_VULKAN ? "; aji_vk: " : "; aji_cuda: ") + alt_err;
         return nullptr;
     }
-    if (trt_err)
-        *trt_err = *err;
-    *served = AJI_IMG_CUDA;
-    return cuda;
+    if (first_err)
+        *first_err = *err;
+    *served = alt;
+    return other;
 }
 
 } // namespace
@@ -199,9 +204,9 @@ extern "C" AJI_IMG_EXPORT int aji_img_release_device(int backend, uint64_t devic
 extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_params *p,
                                                       char *err, size_t err_size)
 {
-    std::string e, trt_err;
+    std::string e, first_err;
     int served = 0;
-    ImgBackend *be = p ? serving(p->backend, &served, &e, &trt_err) : nullptr;
+    ImgBackend *be = p ? serving(p->backend, &served, &e, &first_err) : nullptr;
     if (!be) {
         if (err && err_size)
             snprintf(err, err_size, "%s", p ? e.c_str() : "no params");
@@ -210,8 +215,11 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
     aji_img_create_params cp = *p;
     if (served != p->backend) {
         cp.backend = served;
-        if (p->log) {
-            p->log(p->log_opaque, 2, ("TensorRT (aji_trt): " + trt_err).c_str());
+        if (p->log && served == AJI_IMG_VULKAN) {
+            p->log(p->log_opaque, 2, ("QNN (aji_qnn): " + first_err).c_str());
+            p->log(p->log_opaque, 1, "QNN isn't available; using Vulkan (aji_vk) instead.");
+        } else if (p->log) {
+            p->log(p->log_opaque, 2, ("TensorRT (aji_trt): " + first_err).c_str());
             p->log(p->log_opaque, 1,
                    "TensorRT isn't available; using the CUDA native kernels alone "
                    "(aji_cuda). Models they can't run will fail.");

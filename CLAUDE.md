@@ -353,6 +353,14 @@ there is only its name: `backend=Metal` (alias `MTL`) and `AJI_IMG_METAL` load
 libaji's core builds on macOS with `-DAJI_CUDA=OFF` (the `macos` CI job runs `ctest -L cpu`).
 Plan: animejan.ai-site `plans/metal-backend/plan.md`.
 
+### The QNN backend (`aji_qnn`, outside this repo)
+
+The Hexagon NPU of Snapdragon SoCs through Qualcomm's QNN, for Android, built in a separate repo
+against this one. Here there is only its name: `backend=QNN` (aliases `NPU`, `HTP`) and
+`AJI_IMG_QNN` load `libaji_qnn.so` from the dispatcher's directory. When it is missing or fails
+to start (no HTP on the device), both dispatchers use `aji_vk` instead and log why. Plan:
+animejan.ai-site `plans/qnn-backend/plan.md`.
+
 ### The Vulkan backend (`aji_vk`, in development)
 
 The native kernels on Vulkan, for GPUs without the CUDA native path (AMD, Intel, RTX 20, later

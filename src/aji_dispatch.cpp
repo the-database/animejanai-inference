@@ -6,11 +6,13 @@
  * with a warning (NCNN is retired; DirectML serves its audience),
  * "tensorrt-rtx" (also "tensorrt_rtx", "trt-rtx", "trtrtx") -> TensorRT
  * for RTX, "vulkan" (also "vk") -> aji_vk, "metal" (also "mtl") -> aji_metal
- * (macOS; built outside this repo, no fallback when it's missing), anything
+ * (macOS; built outside this repo, no fallback when it's missing), "qnn"
+ * (also "npu", "htp") -> aji_qnn (the Hexagon NPU on Android; built outside
+ * this repo, aji_vk when it's missing or the device has no HTP), anything
  * else incl. "cuda" (also "cuda-native"), absent or no conf -> aji_trt: the
  * CUDA native kernels first, TensorRT for the models they can't run;
  * "TensorRT" is the legacy name for that). Loads the sibling backend library
- * (aji_trt / aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal) from its
+ * (aji_trt / aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal / aji_qnn) from its
  * own directory and forwards the whole C ABI. Keeps nvinfer/onnxruntime out
  * of the process until the chosen backend actually needs them. When aji_trt
  * can't be loaded (no TensorRT), a conf context loads aji_cuda instead: the
@@ -331,6 +333,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         stem = "aji_vk";
     } else if (lower == "metal" || lower == "mtl") {
         stem = "aji_metal";
+    } else if (lower == "qnn" || lower == "npu" || lower == "htp") {
+        stem = "aji_qnn";
     } else if (lower == "ncnn") {
         logf_to(params->log, params->log_opaque, 2,
                 "backend=NCNN is retired; using DirectML instead");
@@ -343,6 +347,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     aji_ctx *inner = nullptr;
     std::string packs;
     const bool vk = !strcmp(stem, "aji_vk");
+    const bool qnn = !strcmp(stem, "aji_qnn");
     bool loaded = load_backend(stem, &be, &err, &packs);
     if (!loaded && !strcmp(stem, "aji_trt") &&
         load_cuda_instead(params, backend.c_str(), stem, err, &be, &packs)) {
@@ -351,7 +356,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         loaded = true;
     }
     if (!loaded) {
-        logf_to(params->log, params->log_opaque, rtx || vk ? 2 : 0,
+        logf_to(params->log, params->log_opaque, rtx || vk || qnn ? 2 : 0,
                 "backend %s (%s): %s", backend.c_str(), stem, err.c_str());
     } else {
         if (!packs.empty())
@@ -395,6 +400,22 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         return new aji_ctx{be, inner, false, nullptr, params->slot};
     }
 #endif
+    if (!inner && qnn) {
+        // aji_qnn missing, or no usable HTP on this device (its error is logged
+        // above): run on the GPU with aji_vk.
+        logf_to(params->log, params->log_opaque, 1, "QNN failed to start; using Vulkan instead");
+        be = {};
+        if (!load_backend("aji_vk", &be, &err)) {
+            logf_to(params->log, params->log_opaque, 0, "backend Vulkan (aji_vk): %s", err.c_str());
+            return nullptr;
+        }
+        inner = be.create(params);
+        if (!inner) {
+            lib_close(be.lib);
+            return nullptr;
+        }
+        return new aji_ctx{be, inner, false, nullptr, params->slot};
+    }
     if (!inner && rtx) {
         // TensorRT-RTX missing or failing (its error is logged above):
         // keep playing on TensorRT
