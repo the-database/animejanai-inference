@@ -365,7 +365,8 @@ animejan.ai-site `plans/qnn-backend/plan.md`.
 
 The native kernels on Vulkan, for GPUs without the CUDA native path (AMD, Intel, RTX 20, later
 Linux and Android). Plan, phases and measurements: animejan.ai-site
-`plans/vulkan-backend/plan.md`. Built with `AJI_VULKAN=ON`; not shipped yet.
+`plans/vulkan-backend/plan.md`. Built with `AJI_VULKAN=ON`. `aji_vk.dll` is in the release zips (x64 and ARM64) and is still
+in development.
 
 - **`src/vk/vk.h`:** the Vulkan entry points, loaded at run time from `vulkan-1.dll` /
   `libvulkan.so.1` / Android's `libvulkan.so` (nothing links a Vulkan SDK), on one process-wide
@@ -601,7 +602,8 @@ Android NDK's shaderc (2022) predates `GL_KHR_cooperative_matrix`. It also build
 `aji_vk_model_test` and, on Windows, `aji_vk`. Those need the Vulkan headers: from the Vulkan
 SDK, or `AJI_VK_INCLUDE` (a directory holding `vulkan/vulkan_core.h`). Don't point it at all of
 MSYS2's `include`, which would shadow MSVC's C headers; copy `vulkan/` and `vk_video/` out. CI
-doesn't build `AJI_VULKAN` yet. A build without CUDA and with the shaders:
+builds it in the `vulkan` (Linux, android-arm64) and `windows-arm64` jobs, not in x64 Windows. A
+build without CUDA and with the shaders:
 
 ```
 cmake -S . -B build-nocuda -G Ninja -DAJI_CUDA=OFF -DAJI_VULKAN=ON -DAJI_GLSLC=<glslc> \

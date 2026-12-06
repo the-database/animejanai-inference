@@ -8,6 +8,8 @@
 param([string]$VulkanSdk = $env:VULKAN_SDK, [string]$BuildDir = 'build-win-arm64')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# .NET resolves relative paths against the process directory, not PowerShell's location
+$BuildDir = Join-Path $PWD.Path $BuildDir
 if (-not $VulkanSdk) { throw 'Vulkan SDK not found: pass -VulkanSdk or set VULKAN_SDK' }
 $glslc = @('Bin/glslc.exe', 'bin/glslc.exe') | ForEach-Object { Join-Path $VulkanSdk $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $glslc) { throw "no glslc.exe under $VulkanSdk" }
@@ -15,7 +17,7 @@ $vkInclude = @('Include', 'include') | ForEach-Object { Join-Path $VulkanSdk $_ 
 if (-not $vkInclude) { throw "no vulkan/vulkan_core.h under $VulkanSdk" }
 
 $pins = Get-Content (Join-Path $PSScriptRoot '../ci/windows/dependencies.json') -Raw | ConvertFrom-Json
-$deps = [IO.Path]::GetFullPath('build-deps')
+$deps = Join-Path $PWD.Path 'build-deps'
 [IO.Directory]::CreateDirectory($deps) | Out-Null
 foreach ($package in @(@('Microsoft.ML.OnnxRuntime.DirectML',$pins.onnxRuntime,'ort',$pins.onnxRuntimeSha256), @('Microsoft.AI.DirectML',$pins.directML,'dml',$pins.directMLSha256))) {
     if (Test-Path -LiteralPath "$deps/$($package[2])") { continue }
