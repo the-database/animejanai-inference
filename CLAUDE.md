@@ -365,7 +365,8 @@ animejan.ai-site `plans/qnn-backend/plan.md`.
 
 The native kernels on Vulkan, for GPUs without the CUDA native path (AMD, Intel, RTX 20, later
 Linux and Android). Plan, phases and measurements: animejan.ai-site
-`plans/vulkan-backend/plan.md`. Built with `AJI_VULKAN=ON`; not shipped yet.
+`plans/vulkan-backend/plan.md`. Built with `AJI_VULKAN=ON`. `aji_vk.dll` is in the release zips (x64 and ARM64) and is still
+in development.
 
 - **`src/vk/vk.h`:** the Vulkan entry points, loaded at run time from `vulkan-1.dll` /
   `libvulkan.so.1` / Android's `libvulkan.so` (nothing links a Vulkan SDK), on one process-wide
@@ -601,7 +602,8 @@ Android NDK's shaderc (2022) predates `GL_KHR_cooperative_matrix`. It also build
 `aji_vk_model_test` and, on Windows, `aji_vk`. Those need the Vulkan headers: from the Vulkan
 SDK, or `AJI_VK_INCLUDE` (a directory holding `vulkan/vulkan_core.h`). Don't point it at all of
 MSYS2's `include`, which would shadow MSVC's C headers; copy `vulkan/` and `vk_video/` out. CI
-doesn't build `AJI_VULKAN` yet. A build without CUDA and with the shaders:
+builds it in the `vulkan` (Linux, android-arm64) and `windows-arm64` jobs, not in x64 Windows. A
+build without CUDA and with the shaders:
 
 ```
 cmake -S . -B build-nocuda -G Ninja -DAJI_CUDA=OFF -DAJI_VULKAN=ON -DAJI_GLSLC=<glslc> \
@@ -724,6 +726,7 @@ test binaries.
 | Job | Runner | Builds | Runs |
 |---|---|---|---|
 | `windows` | `windows-2022` + MSVC | `tools/build-windows-test.ps1`: every arch, `AJI_BUILD_ANALYSIS=ON`; no `aji_encode` or `aji_trtrtx` (no FFmpeg / TensorRT-RTX SDK there) | `ctest -L cpu`, `sanity/half_isa_check.py`, `tools/test-stream-policy-dispatch.py`, `tools/test-release-configuration.py`, `tools/test-release-packaging.ps1`; uploads `aji-windows-test` (7 days) |
+| `windows-arm64` | `windows-11-arm` + MSVC arm64 | `tools/build-windows-arm64.ps1`: `AJI_CUDA=OFF AJI_VULKAN=ON` (the dispatcher, `aji_dml`, `aji_vk`), glslc from LunarG's ARM64 SDK | `ctest -L cpu`, `package-aji-release-arm64.ps1`; uploads `aji-windows-arm64` (7 days) |
 | `linux` | `ubuntu-latest`, in the build image | `.github/actions/linux-build`: exactly the release build, `aji_encode` included | `ctest -L cpu` |
 
 Hosted runners have no GPU, so the GPU tests (`ctest -L gpu`, `aji_kernel_test`, the harnesses
@@ -740,6 +743,7 @@ publishes, so a Linux release can't ship a build that fails them.
 | Platform | Built by | Asset |
 |---|---|---|
 | Linux | `.github/workflows/build-linux.yml`, dispatched with `release_tag` (no default; refuses a release that already has Linux assets unless `replace_assets=true`) | `aji-linux-x64.tar.zst`, `aji-encode-linux-x64.tar.zst` (aji_encode + libav, for VideoJaNai) |
+| Windows ARM64 | **locally, by hand** on an ARM64 PC (`docs/BUILD-WINDOWS.md`, "Windows on ARM64") | `aji-windows-arm64.zip` (`aji.dll`, `aji_dml.dll`, `aji_vk.dll`, `aji_harness_dml.exe`; no CUDA) |
 | Windows | **locally, by hand** (`docs/BUILD-WINDOWS.md`) | `aji-windows-x64.zip`, `aji-trtrtx-windows-x64.zip` (opt-in: `aji_trtrtx.dll` + TensorRT-RTX runtime, ~91 MB), `aji-trtrtx-backend-windows-x64.zip` (`aji_trtrtx.dll` alone, for apps that take the runtime from a shared pack) |
 
 All are attached to the **same release tag**, because the consumer derives every URL from one
@@ -753,6 +757,8 @@ TensorRT-RTX); VideoJaNai, MangaJaNaiConverterGui and yosh are the intended take
 Once all four assets are on the tag, `gh workflow run notify-downstream.yml -f tag=<tag>` asks
 MangaJaNaiCLI, VideoJaNai, MangaJaNaiGUI and mpv-AnimeJaNai to open PRs that pin it (their
 `bump-pins.yml`; needs the `JANAI_BUMP_TOKEN` secret). It refuses while an asset is missing.
+`aji-windows-arm64.zip` is not one of the four: no app pinned by it takes it yet (ScreenJaNai ARM64
+will), so a release may go out without it.
 
 **Shared runtime packs** ship from this repo too, under their own tag (`runtime-<n>`, `TAG` in
 `scripts/runtime_packs.py`), published by `.github/workflows/runtime-packs.yml` (manual dispatch):

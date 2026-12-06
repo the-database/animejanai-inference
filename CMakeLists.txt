@@ -670,7 +670,8 @@ if(AJI_VULKAN)
         # DirectML DLLs; Vulkan is loaded at run time. Its image ABI is
         # aji_img_vk.cpp (AJI_IMG_VULKAN), all Vulkan.
         add_library(aji_vk SHARED src/aji_dml.cpp src/aji_conf.cpp src/onnx_shape.cpp src/vk/video.cpp
-            src/core/ort_dml.cpp src/aji_img_vk.cpp src/core/tiling.cpp ${AJI_HALF_SOURCES}
+            src/core/ort_dml.cpp src/aji_img_vk.cpp src/core/tiling.cpp src/core/frame_diff_host.cpp
+            ${AJI_HALF_SOURCES}
             $<TARGET_OBJECTS:aji_vk_core> $<TARGET_OBJECTS:aji_vk_shaders>
             $<TARGET_OBJECTS:aji_native_host>)
         target_include_directories(aji_vk

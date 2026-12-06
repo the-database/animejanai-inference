@@ -73,6 +73,63 @@ jobs:
           name: aji-windows-build-logs
           path: build/CMakeFiles/*.yaml
 
+  # Windows on ARM64 (Snapdragon X): the dispatcher, aji_dml and aji_vk with AJI_CUDA=OFF, built
+  # natively by tools/build-windows-arm64.ps1 and zipped by package-aji-release-arm64.ps1 into the
+  # aji-windows-arm64 artifact (the release asset is uploaded by hand, like x64's). No GPU here:
+  # the Vulkan and DirectML tests are built, not run.
+  windows-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    env:
+      VULKAN_SDK_VERSION: 1.4.363.0
+      VULKAN_SDK_SHA256: 4af4e6a08eebd55695e7c4bb54a69ed65f21a727b5cb54af4fd78c3489b4b9a0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: arm64
+      - uses: actions/cache@v6
+        with:
+          path: build-deps
+          key: aji-windows-arm64-deps-${{ hashFiles('ci/windows/dependencies.json') }}-v1
+      # glslc and the Vulkan headers only, from LunarG's ARM64 installer
+      - uses: actions/cache@v6
+        id: vksdk
+        with:
+          path: vulkansdk
+          key: vulkansdk-windows-arm64-${{ env.VULKAN_SDK_VERSION }}
+      - name: Vulkan SDK
+        if: steps.vksdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP/vulkansdk.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/warm/vulkansdk-windows-ARM64-$env:VULKAN_SDK_VERSION.exe" -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:VULKAN_SDK_SHA256) { throw 'Vulkan SDK checksum mismatch' }
+          $root = "$env:RUNNER_TEMP/VulkanSDK"
+          & $exe --root $root --accept-licenses --default-answer --confirm-command install | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK install failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force vulkansdk/Bin, vulkansdk/Include | Out-Null
+          Copy-Item "$root/Bin/glslc.exe" vulkansdk/Bin/
+          Copy-Item -Recurse "$root/Include/vulkan", "$root/Include/vk_video" vulkansdk/Include/
+      - name: Build dispatcher, DirectML and Vulkan backends and tests (ARM64)
+        shell: pwsh
+        run: ./tools/build-windows-arm64.ps1 -VulkanSdk "$PWD/vulkansdk"
+      - name: CPU-only tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build-win-arm64 -L cpu --output-on-failure
+          ./ci/windows/package-aji-release-arm64.ps1 -Tag ci -BuildDir build-win-arm64/Release -OutDir "$env:RUNNER_TEMP/dist"
+          'ARM64: GPU tests (`aji_vk_conv_test`, the harnesses) were built but not run: no GPU on hosted runners.' >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aji-windows-arm64
+          path: ${{ runner.temp }}/dist/ci/aji-windows-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30

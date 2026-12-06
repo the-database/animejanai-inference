@@ -447,6 +447,30 @@ gh workflow run notify-downstream.yml -R the-database/animejanai-inference -f ta
 To test the zip in a package build before releasing it, point the assembler at it with
 `AJI_LOCAL_ZIP` instead of uploading.
 
+## Windows on ARM64 (Snapdragon X)
+
+`aji-windows-arm64.zip`: `aji.dll`, `aji_dml.dll`, `aji_vk.dll` and `aji_harness_dml.exe`, built
+with `AJI_CUDA=OFF` (no CUDA or TensorRT on ARM64). Like the x64 zip it bundles no ONNX Runtime
+or DirectML. CI builds it on `windows-11-arm` (the `windows-arm64` job, artifact
+`aji-windows-arm64`); the release asset is built by hand on an ARM64 PC:
+
+```powershell
+# an ARM64 developer shell: vcvarsarm64.bat (Hostarm64\arm64), CMake and Ninja on PATH
+.\tools\build-windows-arm64.ps1 -VulkanSdk C:\VulkanSDK\1.4.363.0
+.\ci\windows\package-aji-release-arm64.ps1 -Tag v0.xx.y
+```
+
+The first fetches the pinned ONNX Runtime / DirectML nupkgs into `build-deps\`, builds into
+`build-win-arm64\` and checks that the DLLs are ARM64; the second writes
+`%AJI_WIN%\dist\<tag>\aji-windows-arm64.zip`. Upload it to the same tag as the other assets.
+To run it, put the ARM64 `onnxruntime.dll` (`build-deps\ort\runtimes\win-arm64\native\`) and
+`DirectML.dll` (`build-deps\dml\bin\arm64-win\`) beside the DLLs.
+
+On Adreno drivers (X2-85, 2026-12) Vulkan can't import D3D12 memory, so `aji_vk` runs every model
+on DirectML; it ships because the dispatcher's QNN fallback loads it. 2x V3.1 Performance on the
+X2-85: DirectML 24 ms at 640x360, 95 ms at 1280x720; the Vulkan kernels alone (`plain` family)
+85 / 287 ms.
+
 ## Testing
 
 CI covers the build and CPU checks, not playback on a physical GPU; `ctest --test-dir <build> -L gpu`

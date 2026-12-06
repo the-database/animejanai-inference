@@ -7,4 +7,5 @@ fixtures/*.mkv
 sanity/saxpy
 *.engine
 build-win-release/
+build-win-arm64/
 build-win-trt11*/
