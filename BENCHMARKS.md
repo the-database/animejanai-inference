@@ -317,3 +317,34 @@ tensor-core peak on every card measured (A5000 ~67 of 111 TFLOPS, 4090 ~187 of ~
 Blackwell gain on 64 channels is mostly TensorRT's weaker sm_120 kernels, and on Ampere both are
 compute-bound, so native ties. The 48-channel Performance model is bound by memory traffic, which
 the fusion removes, and gains ~1.7x on all three generations. Nothing is slower than TensorRT.
+
+## Release benchmark baseline, v0.35.1 (`bench/release_bench.py`, 2026-12-07)
+
+RTX 5090 at a 402 W power limit (default 575 W), driver 621.14. Video path (`aji_trt`, native kernels,
+no TensorRT fallback), NV12 in. ms = median wall time per output frame (RIFE: per interpolated
+frame) with frames in flight, 3 fresh processes per case; MB = device memory the backend holds.
+Run-to-run spread 0.1-0.6%, except ESRGAN 2x at 480p (2.8%) and RIFE (1-2.5%). The same numbers are in
+`bench/baseline-rtx5090.json`, which the next release is checked against.
+
+| case | 640x480 ms | fps | MB | 1920x1080 ms | fps | MB | 1080p / 480p time |
+|---|---|---|---|---|---|---|---|
+| span-hd-balanced | 0.66 | 1519.2 | 62 | 4.75 | 210.6 | 384 | 7.2x |
+| span-hd-performance | 0.32 | 3155.2 | 52 | 2.20 | 454.7 | 302 | 6.9x |
+| compact-sd | 1.54 | 649.9 | 88 | 12.12 | 82.5 | 570 | 7.9x |
+| span-s-2x | 1.49 | 673.2 | 162 | 11.74 | 85.2 | 1012 | 7.9x |
+| esrgan-2x | 15.59 | 64.1 | 236 | 109.9 | 9.1 | 752 | 7.0x |
+| esrgan-4x | 60.95 | 16.4 | 786 | 442.6 | 2.3 | 2826 | 7.3x |
+| fdat-m-2x | 11.56 | 86.5 | 212 | 81.49 | 12.3 | 1224 | 7.1x |
+| fdat-m-4x | 47.78 | 20.9 | 736 | 324.7 | 3.1 | 4748 | 6.8x |
+| fdat-xl-4x | 227.8 | 4.4 | 1112 | 1545.9 | 0.6 | 7008 | 6.8x |
+| hat-l-4x | 305.9 | 3.3 | 1232 | 2145.7 | 0.5 | 8022 | 7.0x |
+| dat2-4x | 144.7 | 6.9 | 1178 | 977.2 | 1.0 | 7772 | 6.8x |
+| tfdat-2x | 18.03 | 55.5 | 434 | 120.6 | 8.3 | 2684 | 6.7x |
+| temporalfix-s3 | 0.63 | 1598.2 | 244 | 3.23 | 309.6 | 756 | 5.2x |
+| rife-4.26 | 0.68 | 1479.6 | 90 | 2.02 | 495.7 | 390 | 3.0x |
+| rife-4.26-heavy | 0.81 | 1229.2 | 120 | 2.57 | 389.0 | 584 | 3.2x |
+| rife-4.22-lite | 0.63 | 1595.7 | 88 | 2.01 | 498.4 | 388 | 3.2x |
+
+Time at 1080p is 6.7-7.9x the 480p time for the upscalers (6.75x the pixels), but only 5x for
+TemporalFix and 3x for RIFE, whose 480p time is mostly fixed per-frame cost. So 480p does not
+predict 1080p for every model, and the check runs both sizes.
