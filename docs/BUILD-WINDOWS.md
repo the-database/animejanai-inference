@@ -369,6 +369,13 @@ before `project()` enables CUDA. An explicit `-DCMAKE_CUDA_ARCHITECTURES=...` or
 cached choice; changing the source default does not repair an old single-architecture
 cache. The release script therefore continues to pass the complete list explicitly.
 
+## Performance check
+
+Before packaging, run `bench/release_bench.py` with the last release as `--reference` and the
+release build as `--candidate` (see `bench/README.md`). Every native model, 640x480 and 1080p,
+time per frame and VRAM; it exits 1 on a regression. Then record the new numbers with
+`--write-baseline bench/baseline-rtx5090.json --label <tag>`, and add the table to `BENCHMARKS.md`.
+
 ## Packaging and release
 
 **Choosing the tag.** The tag is whatever value `AjiVersion` will hold in the package assembler
