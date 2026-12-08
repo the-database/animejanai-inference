@@ -89,6 +89,11 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         if (trace) std::fprintf(stderr, "aji_vk: create: %s %.1f ms\n", what, std::chrono::duration<double, std::milli>(now - t_mark).count());
         t_mark = now;
     };
+    // SPANF3's full-resolution tail (a bilinear upsample concatenated with the input, convs at the
+    // input's resolution) has CUDA kernels only
+    for (const PlanStep &p : plan.steps)
+        if (p.in == (int)ajinative::Input::UpConcat || p.res != 1)
+            return fail("the full-resolution tail (bilinear upsample and input concat) has no Vulkan kernels");
     ajinative::Layout L;
     if (!ajinative::layout(plan, in_w, in_h, &L, &reason)) return fail(reason);
     const Family fam = dev.family();

@@ -7,6 +7,9 @@
  * an implicit GEMM over 9 taps x cin, A from shared memory via ldmatrix, B as pre-packed
  * fragments straight from global memory (L1-resident). The epilogue runs on the accumulator
  * registers, stages the tile in the (now free) shared memory and writes it out coalesced.
+ *
+ * k_upcat_tail: SPANF3's full-resolution tail (the UpConcat conv and the depth-to-space 2 conv
+ * after it) in one CTA pass, the intermediate map kept in shared memory.
  */
 #pragma once
 
@@ -33,6 +36,8 @@ struct ConvParams {
     int in_norm;
     float in_mean[3], in_scale[3];
     int out_clamp;  // depth-to-space outputs: clamp to [0, 1] (after the input is added)
+    const half *img;  // UpConcat: the model's NCHW RGB input [3][H][W] (src is the map at H/2 x W/2)
+    int src_c;        // UpConcat: channels per pixel of src
 };
 
 struct SpanConvParams : ConvParams {
@@ -109,6 +114,82 @@ __host__ __device__ constexpr int conv_smem_bytes()
                : WARPS * WR * TW * smem_stride(COUTP) * 2;
 }
 
+// UpConcat inputs stage the half-resolution map under an HR x HC halo (the rows and columns its
+// bilinear taps read, clamped to the edge; CINP - 8 channels) behind the halo tile.
+__host__ __device__ constexpr int upcat_stage_bytes(int cinp, int hr, int hc) { return (hr / 2 + 2) * (hc / 2 + 2) * (cinp - 8) * 2; }
+template <int CINP, int WARPS, int WR>
+__host__ __device__ constexpr int upcat_stage_offset() { return (WARPS * WR + 2) * (TW + 2) * smem_stride(CINP) * 2; }
+
+// Shared memory of a k_conv3x3 instance with input mode IN.
+template <int CINP, int COUTP, int WARPS, int WR, int IN>
+__host__ __device__ constexpr int conv_smem_bytes_in()
+{
+    return IN == 3 && upcat_stage_offset<CINP, WARPS, WR>() + upcat_stage_bytes(CINP, WARPS * WR + 2, TW + 2) > conv_smem_bytes<CINP, COUTP, WARPS, WR>()
+               ? upcat_stage_offset<CINP, WARPS, WR>() + upcat_stage_bytes(CINP, WARPS * WR + 2, TW + 2)
+               : conv_smem_bytes<CINP, COUTP, WARPS, WR>();
+}
+
+#if AJI_NATIVE_ARCH_OK
+// The UpConcat input of an HR x HC halo whose top-left pixel is (oy0, ox0), into sm (pixel stride
+// smem_stride(CINP)): [the map at H/2 x W/2 upsampled 2x bilinearly, RGB, zeros], the map's
+// CINP - 8 channels and then RGB. ONNX Resize linear / half_pixel samples (y + 0.5) / 2 - 0.5:
+// rows k - 1 and k at 1/4 and 3/4 for y = 2k, k and k + 1 at 3/4 and 1/4 for y = 2k + 1, clamped
+// to the edge (as ONNX and PyTorch). In fp32, rounded to fp16 once (the fp16 exports Cast around
+// the Resize). Pixels outside the frame are the conv's zero padding. The map's rows and columns
+// under the halo are staged in st first (upcat_stage_bytes). Ends with the halo in sm unsynced.
+template <int CINP, int HR, int HC, int NTH>
+__device__ __forceinline__ void upcat_halo(half *sm, half *st, const ConvParams &p, int oy0, int ox0, int tid)
+{
+    static_assert(CINP % 16 == 0, "UpConcat: the map's CINP - 8 channels, RGB, zeros");
+    constexpr int CP = smem_stride(CINP), CF = CINP - 8, VPP = CINP / 8, RS = HR / 2 + 2, CS = HC / 2 + 2;
+    const int H = p.H, W = p.W, Hh = H >> 1, Wh = W >> 1, SC = p.src_c;
+    const int r0 = (oy0 - 1) >> 1, c0 = (ox0 - 1) >> 1;  // the map row / column of the halo's first upper / left tap
+    for (int i = tid; i < RS * CS * (CF / 8); i += NTH) {
+        const int q = i / (CF / 8), v = i % (CF / 8);
+        const int yy = min(max(r0 + q / CS, 0), Hh - 1), xx = min(max(c0 + q % CS, 0), Wh - 1);
+        cp_async16(st + q * CF + v * 8, p.src + ((size_t)yy * Wh + xx) * SC + v * 8, 16);
+    }
+    cp_async_wait_all();
+    __syncthreads();
+    for (int i = tid; i < HR * HC * VPP; i += NTH) {
+        const int px = i / VPP, v = i % VPP;
+        const int yy = oy0 + px / HC, xx = ox0 + px % HC;
+        uint4 r = make_uint4(0u, 0u, 0u, 0u);
+        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
+            if (v < CF / 8) {
+                // staged rows / columns of (yy - 1) >> 1 and the next: 2k -> k - 1, 2k + 1 -> k
+                const int ya = ((yy - 1) >> 1) - r0, xa = ((xx - 1) >> 1) - c0;
+                const float by = (yy & 1) ? 0.25f : 0.75f, bx = (xx & 1) ? 0.25f : 0.75f;  // weights of row / column a + 1
+                const float w00 = (1.f - by) * (1.f - bx), w01 = (1.f - by) * bx, w10 = by * (1.f - bx), w11 = by * bx;
+                const half *f = st + (ya * CS + xa) * CF + v * 8;
+                const uint4 q0 = *reinterpret_cast<const uint4 *>(f), q1 = *reinterpret_cast<const uint4 *>(f + CF);
+                const uint4 q2 = *reinterpret_cast<const uint4 *>(f + CS * CF), q3 = *reinterpret_cast<const uint4 *>(f + (CS + 1) * CF);
+                const uint32_t *a = &q0.x, *b = &q1.x, *c = &q2.x, *d = &q3.x;
+                uint32_t *o = &r.x;
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const float2 fa = __half22float2(u2h(a[k])), fb = __half22float2(u2h(b[k]));
+                    const float2 fc = __half22float2(u2h(c[k])), fd = __half22float2(u2h(d[k]));
+                    o[k] = h2u(__floats2half2_rn(w00 * fa.x + w01 * fb.x + w10 * fc.x + w11 * fd.x,
+                                                 w00 * fa.y + w01 * fb.y + w10 * fc.y + w11 * fd.y));
+                }
+            } else {
+                __align__(16) half h[8];
+#pragma unroll
+                for (int c = 0; c < 8; c++) h[c] = __float2half(0.f);
+#pragma unroll
+                for (int c = 0; c < 3; c++) {
+                    h[c] = p.img[((size_t)c * H + yy) * W + xx];
+                    if (p.in_norm) h[c] = __float2half((__half2float(h[c]) - p.in_mean[c]) * p.in_scale[c]);
+                }
+                r = *reinterpret_cast<const uint4 *>(h);
+            }
+        }
+        *reinterpret_cast<uint4 *>(sm + px * CP + v * 8) = r;
+    }
+}
+#endif
+
 #include "native/span_fp8_kernels.inl"
 #include "native/span_project.inl"
 
@@ -123,10 +204,11 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
     // 24-channel shapes: an 8-row K tail (m16n8k8) after the 16-row chunks, an odd last n8 tile
     constexpr int K8 = (CINP % 16) / 8, NO = NT % 2, WK = NJ * 4 + NO * 2;
     [[maybe_unused]] constexpr int WT = KC * WK + K8 * (NJ * 2 + NO);
-    constexpr int HP = (TH + 2) * (TW + 2);
+    [[maybe_unused]] constexpr int HP = (TH + 2) * (TW + 2);
     static_assert(CINP % 8 == 0 && COUTP % 8 == 0 && NJ > 0, "channel counts are multiples of 8, at least 16");
     static_assert(GATE != 2 || COUTP % 16 == 0, "the tanh gate's 1x1 conv takes 16-channel K chunks");
-    static_assert(IN == 0 || CINP == 16, "NCHW inputs are padded to 16 channels");
+    static_assert(IN == 0 || IN == 3 || CINP == 16, "NCHW inputs are padded to 16 channels");
+    static_assert(IN != 3 || (CINP % 16 == 0 && !FP8), "UpConcat: the map's CINP - 8 channels, RGB, zeros");
     extern __shared__ __align__(16) unsigned char smraw[];
     [[maybe_unused]] half *sm = reinterpret_cast<half *>(smraw);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -168,6 +250,10 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
             reinterpret_cast<uint4 *>(sm + px * CP)[0] = reinterpret_cast<uint4 *>(v)[0];
             reinterpret_cast<uint4 *>(sm + px * CP)[1] = reinterpret_cast<uint4 *>(v)[1];
         }
+    } else if constexpr (IN == 3) {
+        static_assert(TH % 2 == 0, "UpConcat tiles start on even rows");
+        upcat_halo<CINP, TH + 2, TW + 2, WARPS * 32>(sm, reinterpret_cast<half *>(smraw + upcat_stage_offset<CINP, WARPS, WR>()), p,
+                                                     ty0 - 1, tx0 - 1, tid);
     } else {
         // NCHW RGB [3][2H][2W], pixel-unshuffle by 2: channel c*4 + ry*2 + rx (PyTorch order)
         for (int i = tid; i < HP * 6; i += WARPS * 32) {
@@ -395,6 +481,161 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
                 for (int e = 0; e < 8; e++)
                     if (col0 + e < OW && col0 + e < tile_end) d[e] = o[e];
             }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+// SPANF3's full-resolution tail in one kernel: conv A (3x3, UpConcat input of 32 channels: the
+// 24-channel map upsampled and RGB, 24 outputs, ReLU) and conv B (3x3, 24 -> 12, depth-to-space
+// by 2 into the NCHW output). A CTA computes conv A over its TH x TW output tile plus a one-pixel
+// ring (B's halo; zero outside the frame, B's padding) into shared memory and B from there, so
+// A's output never leaves the SM. A runs on flat 16-pixel m-tiles of that (TH + 2) x (TW + 2)
+// region (ldmatrix takes a row address per lane); B on TH rows of 16 pixels as k_conv3x3.
+struct UpTailParams : ConvParams {
+    const uint4 *w2;     // conv B, pack_fragments8's layout for 24 -> 16
+    const half2 *bias2;  // conv B, 16
+};
+
+template <int TH, int TWF>
+__host__ __device__ constexpr int uptail_t1_offset() { return (TH + 4) * (TWF + 4) * smem_stride(32) * 2; }
+template <int TH, int TWF>
+__host__ __device__ constexpr int uptail_smem_bytes()
+{
+    // [halo of A (later B's output staging)][A's output, or the map staged before it]
+    return uptail_t1_offset<TH, TWF>() + ((TH + 2) * (TWF + 2) + 15) / 16 * 16 * 24 * 2 > uptail_t1_offset<TH, TWF>() + upcat_stage_bytes(32, TH + 4, TWF + 4)
+               ? uptail_t1_offset<TH, TWF>() + ((TH + 2) * (TWF + 2) + 15) / 16 * 16 * 24 * 2
+               : uptail_t1_offset<TH, TWF>() + upcat_stage_bytes(32, TH + 4, TWF + 4);
+}
+
+// TH x TWF output pixels per CTA
+template <int TH, int TWF, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) k_upcat_tail(UpTailParams p)
+{
+#if AJI_NATIVE_ARCH_OK
+    constexpr int SEG = TWF / 16, MB = TH * SEG;  // B's m-tiles: SEG per row
+    static_assert(TH % 2 == 0 && TWF % 16 == 0 && MB % WARPS == 0, "even tile rows, whole m-tiles per warp");
+    constexpr int HC = TWF + 4, HR = TH + 4, CP = smem_stride(32);   // A's input halo
+    constexpr int AW = TWF + 2, NPA = (TH + 2) * AW, MTA = (NPA + 15) / 16, MPW = (MTA + WARPS - 1) / WARPS;
+    constexpr int AP = 24, SP = smem_stride(16), WR = MB / WARPS;   // A's output stride, B's staging
+    extern __shared__ __align__(16) unsigned char smraw[];
+    half *sm = reinterpret_cast<half *>(smraw);
+    half *ta = reinterpret_cast<half *>(smraw + uptail_t1_offset<TH, TWF>());
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const int tx0 = blockIdx.x * TWF, ty0 = blockIdx.y * TH, H = p.H, W = p.W;
+    const half2 z2 = __float2half2_rn(0.f);
+
+    upcat_halo<32, HR, HC, WARPS * 32>(sm, ta, p, ty0 - 2, tx0 - 2, tid);
+    __syncthreads();
+
+    // ---- conv A over the (TH + 2) x AW ring region, m-tiles warp, warp + WARPS, ...
+    {
+        uint32_t acc[MPW][3][2];
+        int base[MPW];
+#pragma unroll
+        for (int i = 0; i < MPW; i++) {
+            acc[i][0][0] = acc[i][0][1] = acc[i][1][0] = acc[i][1][1] = acc[i][2][0] = acc[i][2][1] = 0u;
+            const int q = min((warp + i * WARPS) * 16 + (lane & 15), NPA - 1);
+            base[i] = ((q / AW) * HC + q % AW) * CP + (lane >> 4) * 8;
+        }
+        const uint32_t *wv = reinterpret_cast<const uint32_t *>(p.w);  // 32 -> 24: WK 6, WT 12
+#pragma unroll 1
+        for (int t = 0; t < 9; t++) {
+            const int off = ((t / 3) * HC + t % 3) * CP;
+#pragma unroll
+            for (int kc = 0; kc < 2; kc++) {
+                const uint32_t *seg = wv + (t * 12 + kc * 6) * 32;
+                const uint4 b = __ldg(reinterpret_cast<const uint4 *>(seg) + lane);
+                const uint2 bo = __ldg(reinterpret_cast<const uint2 *>(seg + 4 * 32) + lane);
+#pragma unroll
+                for (int i = 0; i < MPW; i++) {
+                    if (warp + i * WARPS >= MTA) continue;
+                    uint32_t a[4];
+                    ldsm_x4(a, sm + base[i] + off + kc * 16);
+                    mma16816(acc[i][0], a, b.x, b.y);
+                    mma16816(acc[i][1], a, b.z, b.w);
+                    mma16816(acc[i][2], a, bo.x, bo.y);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MPW; i++) {
+            if (warp + i * WARPS >= MTA) continue;
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int q = (warp + i * WARPS) * 16 + g + h * 8;
+                const int yy = ty0 - 1 + q / AW, xx = tx0 - 1 + q % AW;
+                const bool in = q < NPA && yy >= 0 && yy < H && xx >= 0 && xx < W;
+#pragma unroll
+                for (int n = 0; n < 3; n++) {
+                    const half2 v = in ? __hmax2(__hadd2(u2h(acc[i][n][h]), __ldg(p.bias + n * 4 + tq)), z2) : z2;
+                    *reinterpret_cast<half2 *>(ta + q * AP + n * 8 + tq * 2) = v;
+                }
+            }
+        }
+    }
+    __syncthreads();  // A's halo is free: B's output staging [TH * TWF][SP]
+
+    // ---- conv B: rows warp * WR .. + WR - 1, K = 16 + an 8-row tail, N = 16
+    {
+        uint32_t acc[WR][2][2];
+#pragma unroll
+        for (int i = 0; i < WR; i++) acc[i][0][0] = acc[i][0][1] = acc[i][1][0] = acc[i][1][1] = 0u;
+        const uint32_t *wv = reinterpret_cast<const uint32_t *>(p.w2);  // 24 -> 16: WK 4, WT 6
+#pragma unroll 1
+        for (int t = 0; t < 9; t++) {
+            const int dy = t / 3, dx = t % 3;
+            const uint4 b = __ldg(reinterpret_cast<const uint4 *>(wv + t * 6 * 32) + lane);
+            const uint2 bk = __ldg(reinterpret_cast<const uint2 *>(wv + (t * 6 + 4) * 32) + lane);
+#pragma unroll
+            for (int i = 0; i < WR; i++) {
+                const int mb = warp * WR + i;
+                const half *r = ta + ((mb / SEG + dy) * AW + (mb % SEG) * 16 + (lane & 15) + dx) * AP;
+                uint32_t a[4], a8[2];
+                ldsm_x4(a, r + (lane >> 4) * 8);
+                mma16816(acc[i][0], a, b.x, b.y);
+                mma16816(acc[i][1], a, b.z, b.w);
+                ldsm_x2(a8, r + 16);
+                mma1688(acc[i][0], a8, bk.x);
+                mma1688(acc[i][1], a8, bk.y);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < WR; i++)
+#pragma unroll
+            for (int n = 0; n < 2; n++) {
+                const half2 bb = __ldg(p.bias2 + n * 4 + tq);
+#pragma unroll
+                for (int h = 0; h < 2; h++)
+                    *reinterpret_cast<half2 *>(sm + ((warp * WR + i) * 16 + g + h * 8) * SP + n * 8 + tq * 2) = __hadd2(u2h(acc[i][n][h]), bb);
+            }
+    }
+    __syncthreads();
+
+    // depth-to-space by 2 (CRD): channel c*4 + ry*2 + rx -> dst[c][2y + ry][2x + rx]
+    constexpr int R = 2, CPO = TWF * R / 8;
+    const int OH = R * H, OW = R * W;
+    for (int q = tid; q < 3 * TH * R * CPO; q += WARPS * 32) {
+        const int k = q % CPO, ry = (q / CPO) % R, r = (q / (CPO * R)) % TH, c = q / (CPO * R * TH);
+        const int oy = ty0 + r;
+        if (oy >= H) continue;
+        const int col0 = R * tx0 + 8 * k;
+        __align__(16) half o[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            half v = sm[(r * TWF + (8 * k + e) / R) * SP + c * R * R + ry * R + (e % R)];
+            if (p.out_clamp) v = __hmin(__hmax(v, __float2half(0.f)), __float2half(1.f));
+            o[e] = v;
+        }
+        half *d = p.dst + ((size_t)c * OH + R * oy + ry) * OW + col0;
+        if (col0 + 8 <= OW && (OW % 8) == 0) {
+            *reinterpret_cast<uint4 *>(d) = *reinterpret_cast<uint4 *>(o);
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; e++)
+                if (col0 + e < OW) d[e] = o[e];
         }
     }
 #else

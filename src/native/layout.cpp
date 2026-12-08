@@ -8,6 +8,14 @@
 
 namespace ajinative {
 
+std::vector<int> feature_res(const Plan &plan)
+{
+    std::vector<int> r(plan.channels.size(), 1);
+    for (const PlanStep &s : plan.steps)
+        if (s.dst >= 0 && s.dst < (int)r.size()) r[s.dst] = s.res;
+    return r;
+}
+
 bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
 {
     auto fail = [&](const char *m) {
@@ -36,7 +44,8 @@ bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
             L.cin_pad[i] = ps.w.cin;
             L.cout_pad[i] = ps.w.cout;
         } else {
-            L.cin_pad[i] = ps.in == (int)Input::NHWC ? ps.cin : 16;
+            // an UpConcat input (the map's channels and RGB) pads to the kernel's K chunks of 16
+            L.cin_pad[i] = ps.in == (int)Input::NHWC ? ps.cin : ps.in == (int)Input::UpConcat ? (ps.cin + 15) / 16 * 16 : 16;
             // depth-to-space outputs pad to the kernel's channel tile: 3 / 12 -> 16, 27 -> 32
             L.cout_pad[i] = ps.out == (int)Output::NHWC ? ps.cout : (ps.cout + 15) / 16 * 16;
         }
@@ -44,6 +53,7 @@ bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
 
     // feature buffers: reuse a buffer of the same size once its tensor's last reader has run
     const int nt = (int)plan.channels.size();
+    const std::vector<int> fr = feature_res(plan);
     std::vector<int> last(nt, -1), born(nt, -1);
     for (int i = 0; i < ns; i++) {
         const PlanStep &st = plan.steps[i];
@@ -59,7 +69,7 @@ bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
     for (int i = 0; i < ns; i++) {
         const int d = plan.steps[i].dst;
         if (d >= 0 && L.buffer[d] < 0) {
-            const size_t need = px * plan.channels[d] * 2;
+            const size_t need = px * fr[d] * fr[d] * plan.channels[d] * 2;
             int b = -1;
             for (size_t k = 0; k < free_list.size(); k++)
                 if (free_list[k].first == need) { b = free_list[k].second; free_list.erase(free_list.begin() + k); break; }
@@ -71,7 +81,7 @@ bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
         }
         for (int t = 0; t < nt; t++)
             if (L.buffer[t] >= 0 && (last[t] == i || (last[t] < 0 && born[t] == i)))
-                free_list.push_back({px * plan.channels[t] * 2, L.buffer[t]});
+                free_list.push_back({px * fr[t] * fr[t] * plan.channels[t] * 2, L.buffer[t]});
     }
     *out = std::move(L);
     return true;
@@ -131,10 +141,11 @@ void reuse_cuda_gate_buffers(const Plan &plan, Layout &layout, const std::vector
         // A slot can change precision between lifetimes. Size it for its largest occupant.
         std::fill(sizes.begin(), sizes.end(), 0);
         const size_t pixels = size_t(layout.W) * layout.H;
+        const std::vector<int> fr = feature_res(plan);
         for (size_t t = 0; t < layout.buffer.size(); ++t) {
             const int slot = layout.buffer[t];
             if (slot < 0) continue;
-            const size_t bytes = pixels * plan.channels[t] * (packed[t] ? 1 : 2);
+            const size_t bytes = pixels * fr[t] * fr[t] * plan.channels[t] * (packed[t] ? 1 : 2);
             sizes[slot] = std::max(sizes[slot], bytes);
         }
     }

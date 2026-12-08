@@ -21,7 +21,7 @@ const char *const kVariantNames[kVariants] = {"8 warps x 2 rows", "4 warps x 4 r
 template <int CINP, int COUTP, int WARPS, int WR, int IN, int ACT, int GATE, int OUT>
 cudaError_t run_conv(const dev::ConvParams &p, const Conv3x3 &op, cudaStream_t s)
 {
-    constexpr int TH = WARPS * WR, smem = dev::conv_smem_bytes<CINP, COUTP, WARPS, WR>();
+    constexpr int TH = WARPS * WR, smem = dev::conv_smem_bytes_in<CINP, COUTP, WARPS, WR, IN>();
     static_assert(smem <= 48 * 1024, "keep tiles within the default shared-memory limit");
     const dim3 grid((p.W + dev::TW - 1) / dev::TW, (p.H + TH - 1) / TH);
     if constexpr (IN == 0 && OUT == 0 && CINP == 64 && COUTP == 64 && GATE == 2) {
@@ -74,8 +74,16 @@ struct Entry {
     AJI_CONV(24, 24, 0, 0, 0, 0), AJI_CONV(24, 24, 0, 1, 0, 0), AJI_CONV(24, 24, 0, 2, 0, 0), \
     AJI_CONV(24, 24, 0, 3, 0, 0), AJI_CONV(24, 24, 0, 0, 1, 0), AJI_CONV(24, 24, 0, 0, 3, 0)
 
+// SPANF3's full-resolution tail: the body's width to the tail's at half resolution (to_feat), and
+// the conv over [that map upsampled 2x, RGB] at the input's (UpConcat, 24 + 3 channels padded to 32)
+// (UpConcat, 24 + 3 channels padded to 32); the conv after it runs as AJI_TAIL(24)'s depth-to-space 2
+// or, usually, fused with this one (launch_upcat_tail)
+#define AJI_FULLRES_TAIL(C) AJI_CONV(C, 24, 0, 0, 0, 0)
+#define AJI_UPCAT AJI_CONV(32, 24, 3, 1, 0, 0)
+
 const Entry kConv[] = {AJI_BODY(32), AJI_BODY(48), AJI_BODY(64), AJI_HEAD(32), AJI_HEAD(48), AJI_HEAD(64),
-                       AJI_TAIL(32), AJI_TAIL(48), AJI_TAIL(64), AJI_BODY24, AJI_HEAD(24), AJI_TAIL(24)};
+                       AJI_TAIL(32), AJI_TAIL(48), AJI_TAIL(64), AJI_BODY24, AJI_HEAD(24), AJI_TAIL(24),
+                       AJI_FULLRES_TAIL(32), AJI_FULLRES_TAIL(48), AJI_FULLRES_TAIL(64), AJI_UPCAT};
 
 template <int C, int NSRC, int WARPS>
 cudaError_t run_concat(const dev::ConcatParams &p, cudaStream_t s)
@@ -123,6 +131,12 @@ bool key_of(const Conv3x3 &op, Key &k, std::string *why)
     case Input::NCHW3Unshuffle2:
         if (op.cin != 12) return fail(why, "unshuffled NCHW3 input has 12 channels");
         k.cinp = 16;
+        break;
+    case Input::UpConcat:
+        if (op.cin != op.up_c + 3) return fail(why, "UpConcat input has the map's channels and RGB");
+        k.cinp = (op.cin + 15) / 16 * 16;
+        if (op.up_c != k.cinp - 8) return fail(why, "UpConcat kernels take a map of 8 channels fewer than their padded input");
+        if (op.src_c < op.up_c || op.src_c % 8) return fail(why, "UpConcat map buffer is narrower than the map or not a multiple of 8");
         break;
     }
     switch (op.out) {
@@ -250,6 +264,7 @@ cudaError_t launch(const Conv3x3 &op, const Tensors &t, int H, int W, int varian
     const Entry *e = find(op, nullptr);
     if (!e || variant < 0 || variant >= kVariants || H <= 0 || W <= 0 || !t.src || !t.dst) return cudaErrorInvalidValue;
     if (op.gate != Gate::None && !t.resid) return cudaErrorInvalidValue;
+    if (op.in == Input::UpConcat && (!t.image || H % 2 || W % 2)) return cudaErrorInvalidValue;
     dev::ConvParams p{};
     p.src = static_cast<const half *>(t.src);
     p.resid = static_cast<const half *>(t.resid);
@@ -259,6 +274,8 @@ cudaError_t launch(const Conv3x3 &op, const Tensors &t, int H, int W, int varian
     p.slope = static_cast<const half2 *>(op.w->slope);
     p.watt = op.att ? static_cast<const uint4 *>(op.att->frag) : nullptr;
     p.batt = op.att ? static_cast<const half2 *>(op.att->bias) : nullptr;
+    p.img = static_cast<const half *>(t.image);
+    p.src_c = op.src_c;
     p.H = H;
     p.W = W;
     p.in_norm = op.in_norm && op.in != Input::NHWC;
@@ -268,6 +285,43 @@ cudaError_t launch(const Conv3x3 &op, const Tensors &t, int H, int W, int varian
         p.in_scale[c] = op.in_scale[c];
     }
     return e->fn[variant](p, op, s);
+}
+
+bool upcat_tail_supported(const Conv3x3 &a, const Conv3x3 &b, std::string *why)
+{
+    if (!supported(a, why) || !supported(b, why)) return false;
+    if (a.in != Input::UpConcat || a.cin != 27 || a.cout != 24 || a.act != Act::Relu || a.gate != Gate::None || a.out != Output::NHWC)
+        return fail(why, "the fused tail's first conv is UpConcat 24 + 3 -> 24 with ReLU");
+    if (b.in != Input::NHWC || b.cin != 24 || b.cout != 12 || b.act != Act::None || b.gate != Gate::None || b.out != Output::DepthToSpace2)
+        return fail(why, "the fused tail's second conv is 24 -> 12 into depth-to-space 2");
+    return true;
+}
+
+cudaError_t launch_upcat_tail(const Conv3x3 &a, const Conv3x3 &b, const Tensors &t, int H, int W, cudaStream_t s)
+{
+    if (!upcat_tail_supported(a, b) || H <= 0 || W <= 0 || H % 2 || W % 2 || !t.src || !t.image || !t.dst) return cudaErrorInvalidValue;
+    // 16 x 16 tiles of 8 warps: the fastest on an RTX 5090 (vs 16 x 32, 32 x 16 and 8-row tiles)
+    constexpr int TH = 16, TWF = 16, WARPS = 8, smem = dev::uptail_smem_bytes<TH, TWF>();
+    static_assert(smem <= 48 * 1024, "keep tiles within the default shared-memory limit");
+    dev::UpTailParams p{};
+    p.src = static_cast<const half *>(t.src);
+    p.img = static_cast<const half *>(t.image);
+    p.dst = static_cast<half *>(t.dst);
+    p.src_c = a.src_c;
+    p.w = static_cast<const uint4 *>(a.w->frag);
+    p.bias = static_cast<const half2 *>(a.w->bias);
+    p.w2 = static_cast<const uint4 *>(b.w->frag);
+    p.bias2 = static_cast<const half2 *>(b.w->bias);
+    p.H = H;
+    p.W = W;
+    p.in_norm = a.in_norm;
+    p.out_clamp = b.out_clamp;
+    for (int c = 0; c < 3; c++) {
+        p.in_mean[c] = a.in_mean[c];
+        p.in_scale[c] = a.in_scale[c];
+    }
+    dev::k_upcat_tail<TH, TWF, WARPS><<<dim3((W + TWF - 1) / TWF, (H + TH - 1) / TH), WARPS * 32, smem, s>>>(p);
+    return cudaGetLastError();
 }
 
 cudaError_t launch(const ConcatConv1x1 &op, const void *const *srcs, void *dst, int npx, int variant, cudaStream_t s)
@@ -312,6 +366,7 @@ constexpr CPick kCPick[] = {
     {64, 64, 0, 0, 2, 0, {3, 3, 3}},
     {64, 64, 0, 1, 0, 0, {0, 3, 1}},
     {64, 64, 0, 2, 0, 0, {0, 3, 1}},
+    {27, 24, 3, 1, 0, 0, {-1, -1, 0}},  // UpConcat, when not fused with the conv after it (RTX 5090 only)
 };
 
 int tile_rule(const Conv3x3 &op)

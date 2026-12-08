@@ -293,6 +293,25 @@ casts, and pads/slices that align to the unshuffle factor are ignored; any other
 model with its reason. `aji_native_lower_test` (cpu) checks the plans for SPANF3-, Compact- and
 span_s-shaped graphs written in memory, and the refusals.
 
+**SPANF3's full-resolution tail** (`to_feat`, a 3x3 conv to 24 channels at the unshuffled
+resolution; a bilinear 2x `Resize`, linear with `half_pixel` or `pytorch_half_pixel`, the fp16
+exports Cast around it; `Concat` with the padded model input in either order; then 3x3 27→24 +
+ReLU and 3x3 24→12 + `DepthToSpace` 2 at the input resolution) lowers to a conv step with an
+`UpConcat` input: it and the steps after it have `PlanStep::res` 2, and `Plan::depth_to_space` is
+the overall 4. Any other Resize there (nearest or cubic, `align_corners`, another factor, a concat
+with anything but the input) refuses. The bilinear sample is taken where the conv loads its halo
+(fp32, rounded to fp16 once, edge-clamped as ONNX and PyTorch do), so the upsampled map and the
+concat are never stored. On CUDA the executor runs the UpConcat conv and the depth-to-space conv
+after it as one kernel (`launch_upcat_tail`, `k_upcat_tail`): the 24-channel full-resolution map
+stays in shared memory and its buffer (100 MB at 1080p) is never allocated; the result is
+bit-identical to the two kernels. Vulkan has no kernels for it (`vk/executor` refuses, DirectML
+runs it). RTX 5090, device chain time 1080p→4K / 720p: 3.55 / 1.70 ms native, TensorRT 11.4 6.59 /
+2.46, the shipped Balanced (same body, half-resolution tail) 3.31 / 1.59 native; FP8 body 2.41 /
+1.14. 72.7 dB vs ORT fp16, at most one 8-bit level. Measured alternatives (the tail's kernels
+alone, 1080p): a separate upsample-and-concat kernel into a padded NHWC map plus a plain conv 0.29
+ms vs 0.16 fused into the halo load; the 24-channel map padded to 32 made the tail 0.38 ms instead
+of 0.33; fusing the depth-to-space conv saves 0.03 ms a 1080p frame end to end (even at 720p).
+
 **The image builders find their models by structure**, not by module names: ESRGAN
 (`native/esrgan_graph.h`), HAT (`native/hat_graph.h`) and DAT (`native/dat.cpp`, `vk/dat.cpp`)
 walk the data path's ops in order, so exports from chaiNNer / spandrel (fp32 opset 14, fp16 opset
@@ -324,7 +343,9 @@ order (`native/pack.cpp`; the layout is in `pack.h` and checked by `aji_native_p
 the PTX ISA's table). The model's elementwise work is folded into the conv: activations (ReLU,
 PReLU, SiLU; LeakyReLU = PReLU with a constant slope), SPAN gates with the residual (tanh of a 1x1
 conv fed straight from the accumulators, sigmoid−0.5, plain residual), NCHW / pixel-unshuffled
-model input, and depth-to-space output with SRVGG's upsampled-input add. `k_concat1x1` is
+model input, SPANF3's full-resolution tail input (`UpConcat`: a half-resolution map upsampled
+bilinearly and the RGB input, built in the halo load), and depth-to-space output with SRVGG's
+upsampled-input add. `k_concat1x1` is
 `conv_cat` without the concat buffer. `native/conv.h` is the API; `conv.cu`'s `kConv` table is the
 set of instantiated shapes (32/48/64 channels, and 24 for SuperUltraCompact: an `m16n8k8` K tail
 and an odd n8 tile, weights in `pack_fragments8`'s layout, no tanh gate or concat), each with four
@@ -338,7 +359,9 @@ is the model's. SuperUltraCompact, RTX 5090, device chain time: 24 channels 1.50
 16-channel groups). Needs sm_80+ (the kernels trap below it; `device_supported` says so).
 
 `aji_native_conv_test` (gpu) checks every table entry and variant at a ragged and an aligned size
-against a CPU reference, with guard bands. `aji_native_bench` (built on request) assembles whole
+against a CPU reference, with guard bands; for the full-resolution tail also odd half-resolution
+sizes, the fused kernel bit for bit against the two it replaces, and a plan through the executor
+against `sanity/native_ref.h`. `aji_native_bench` (built on request) assembles whole
 SPANF3 / Compact models from `conv.h` calls on data from `experimental/native-span/v2/prep_*.py`;
 on an RTX 5090 it runs SPANF3 Performance 1080p→4K in ~2.0 ms vs ~3.6 ms on TensorRT 11.4, at
 58.6 dB vs ORT fp16 (`experimental/native-span/README.md` has the numbers and the NeoRTX
@@ -397,7 +420,8 @@ in development.
   CPU reference on the device's family, both tile variants.
 - **`vk/executor`:** the `Plan` on the device, from the shared `native/layout`. Each kernel's tile
   variant is timed once per size (identical steps share the timing) and stored. `bind_io` points
-  the model input and output at caller-owned buffers.
+  the model input and output at caller-owned buffers. It refuses a plan with SPANF3's
+  full-resolution tail (an `UpConcat` step, `res` 2: no shaders), so such a model runs on DirectML.
 - **`aji_vk` (Windows) is `aji_dml.cpp` built with `AJI_VULKAN`,** as `aji_trtrtx` is `aji_trt`'s
   sources with a define. The D3D12 frame pipeline is DirectML's: plane copies, pre/post, resizes,
   the ticket API. Each model step that lowers runs on the Vulkan executor, and an ESRGAN step on

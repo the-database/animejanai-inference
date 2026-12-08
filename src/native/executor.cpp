@@ -57,6 +57,8 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
     e->out_h_ = L.out_h;
 
     const bool fp8 = use_fp8 && span_fp8_available();
+    for (size_t i = 0; i < plan.steps.size(); i++)
+        if (plan.steps[i].kind == PlanStep::CONCAT) e->join_ = (int)i;
     // weights and ops
     auto upload_w = [&](const PlanWeights &pw, int cin_pad, int cout_pad, const Weights **out) -> bool {
         e->weights_.push_back(std::make_unique<Weights>());
@@ -76,6 +78,7 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
         st.src = ps.src;
         st.resid = ps.resid;
         st.dst = ps.dst;
+        st.res = ps.res;
         if (ps.kind == PlanStep::CONCAT) {
             st.concat = true;
             const Weights *w;
@@ -93,6 +96,10 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
             st.op.cout = ps.cout;
             st.op.in_norm = ps.in_norm;
             st.op.out_clamp = ps.out_clamp;
+            if (ps.in == (int)Input::UpConcat) {
+                st.op.up_c = ps.c;
+                st.op.src_c = plan.channels[ps.src];
+            }
             for (int c = 0; c < 3; c++) {
                 st.op.in_mean[c] = ps.in_mean[c];
                 st.op.in_scale[c] = ps.in_scale[c];
@@ -100,7 +107,7 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
             if (!upload_w(ps.w, L.cin_pad[i], L.cout_pad[i], &st.op.w)) return fail(reason);
             if (ps.gate == 2 && !upload_w(ps.att, ps.att.cin, ps.att.cout, &st.op.att)) return fail(reason);
             // full_spanf3 validated each body convolution. The stem, attention, join and tail retain FP16 weights.
-            if (fp8 && i > 0 && i + 2 < plan.steps.size()) {
+            if (fp8 && i > 0 && (int)i < e->join_) {
                 const auto err = span_fp8_pack(ps.w, &st.fp8_weights);
                 if (st.fp8_weights) e->fp8_owned_.push_back(st.fp8_weights);
                 if (err != cudaSuccess) return fail(cudaGetErrorString(err));
@@ -140,14 +147,45 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
         }
     }
 
+    // SPANF3's full-resolution tail: the UpConcat conv and the depth-to-space conv reading only its
+    // output run as one kernel, and that output (24 channels at the input resolution) is never stored
+    std::vector<bool> elided(plan.channels.size());
+    {
+        std::vector<int> readers(plan.channels.size());
+        auto count = [&](int tensor) { if (tensor >= 0) ++readers[tensor]; };
+        for (const Step &st : e->steps_) {
+            if (st.concat) {
+                for (int i = 0; i < st.cop.nsrc; ++i) count(st.srcs[i]);
+            } else {
+                count(st.src);
+                count(st.resid);
+            }
+        }
+        for (size_t i = 0; i + 1 < e->steps_.size(); ++i) {
+            Step &a = e->steps_[i];
+            const Step &b = e->steps_[i + 1];
+            if (!a.concat && !b.concat && a.op.in == Input::UpConcat && a.dst >= 0 && b.src == a.dst && readers[a.dst] == 1 &&
+                b.resid < 0 && !b.fp8_weights && b.res == a.res && upcat_tail_supported(a.op, b.op)) {
+                a.fuse_next = true;
+                elided[a.dst] = true;
+                ++e->fused_tails_;
+            }
+        }
+    }
+
     if (gates == GateBuffers::Reuse) reuse_cuda_gate_buffers(plan, L, packed);
-    // feature buffers, as the layout assigned them
-    for (size_t need : L.buffer_bytes) {
+    // feature buffers, as the layout assigned them (none for a buffer only elided tensors use)
+    std::vector<bool> used(L.buffer_bytes.size());
+    for (size_t t = 0; t < L.buffer.size(); t++)
+        if (L.buffer[t] >= 0 && !elided[t]) used[L.buffer[t]] = true;
+    for (size_t k = 0; k < L.buffer_bytes.size(); k++) {
         void *b = nullptr;
-        const cudaError_t ce = cudaMalloc(&b, need);
-        if (ce != cudaSuccess) return fail(std::string("feature buffer allocation failed: ") + cudaGetErrorString(ce));
+        if (used[k]) {
+            const cudaError_t ce = cudaMalloc(&b, L.buffer_bytes[k]);
+            if (ce != cudaSuccess) return fail(std::string("feature buffer allocation failed: ") + cudaGetErrorString(ce));
+            e->bytes_ += L.buffer_bytes[k];
+        }
         e->buffers_.push_back(b);
-        e->bytes_ += need;
     }
     e->tensor_.assign(plan.channels.size(), nullptr);
     for (size_t t = 0; t < L.buffer.size(); t++)
@@ -176,23 +214,30 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
 
 bool Executor::enable_fp16_cache_order()
 {
-    if (uses_fp8() || !use_hd_span_tuning()) return false;
-    for (size_t i = 1; i + 2 < steps_.size(); i += 2) steps_[i].op.reverse_tile_rows = true;
+    if (uses_fp8() || !use_hd_span_tuning() || join_ < 0) return false;
+    for (int i = 1; i < join_; i += 2) steps_[i].op.reverse_tile_rows = true;
     return true;
 }
 
 bool Executor::enable_gate_projection()
 {
-    const size_t count = steps_.size();
-    if ((count != 18 && count != 27) || u_ != 2 || out_w_ != 4 * W_ || !use_hd_gate_projection()) return false;
-    const int channels = count == 18 ? 48 : 64;
-    const Step &gate = steps_[count - 3], &proj = steps_[count - 2];
-    Step &tail = steps_.back();
+    // the body (18 or 27 steps to the join), then the tail: the shipped conv to depth-to-space 4, or the
+    // full-resolution one (to_feat, the UpConcat conv, the conv to depth-to-space 2)
+    const int body = join_ + 1, tail_steps = (int)steps_.size() - body;
+    if ((body != 17 && body != 26) || (tail_steps != 1 && tail_steps != 3) || u_ != 2 || out_w_ != 4 * W_ || !use_hd_gate_projection())
+        return false;
+    const int channels = body == 17 ? 48 : 64;
+    const Step &gate = steps_[join_ - 1], &proj = steps_[join_];
+    Step &tail = steps_[join_ + 1];
+    const Step &last = steps_.back();
     if (gate.concat || gate.op.in != Input::NHWC || gate.op.out != Output::NHWC || gate.op.gate != Gate::Tanh1x1 ||
         gate.op.cin != channels || gate.op.cout != channels || gate.resid < 0 || gate.dst < 0 || (gate.fp8_weights && !gate.packed_input) ||
         !proj.concat || proj.cop.c != channels || proj.cop.nsrc != 4 || proj.srcs[1] != gate.dst ||
-        tail.concat || tail.src != proj.dst || tail.op.out != Output::DepthToSpace4 || tail.resid != -1 || tail.dst != kModelOutput)
+        tail.concat || tail.src != proj.dst || tail.resid != -1 || last.dst != kModelOutput || last.resid != -1 ||
+        (tail_steps == 1 ? tail.op.out != Output::DepthToSpace4 : tail.op.out != Output::NHWC || tail.dst < 0))
         return false;
+    for (int i = join_ + 2; i < (int)steps_.size(); ++i)
+        if (steps_[i].src == proj.dst || steps_[i].resid == proj.dst) return false;  // the projection's only reader is the tail
     // A neighbor CTA may still need the convolution source halo when this CTA stores.
     if (gate.src < 0 || tensor_[gate.src] == tensor_[gate.dst]) return false;
     for (int i = 0; i < 4; ++i)
@@ -215,21 +260,26 @@ cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t 
         if (st.concat) {
             const void *srcs[4];
             for (int k = 0; k < 4; k++) srcs[k] = ptr(st.srcs[k], in, out);
-            ce = launch(st.cop, srcs, const_cast<void *>(ptr(st.dst, in, out)), W * H, 0, s);
+            ce = launch(st.cop, srcs, const_cast<void *>(ptr(st.dst, in, out)), W * H * st.res * st.res, 0, s);
         } else {
             Tensors t;
             t.src = ptr(st.src, in, out);
             t.resid = ptr(st.resid, in, out);
             t.dst = const_cast<void *>(ptr(st.dst, in, out));
-            if (fused_projection_ && i + 3 == steps_.size()) {
+            if (st.op.in == Input::UpConcat) t.image = in;
+            if (fused_projection_ && (int)i + 1 == join_) {
                 const Step &project = steps_[++i];
                 const void *maps[4];
                 for (int j = 0; j < 4; ++j) maps[j] = ptr(project.srcs[j], in, out);
                 ce = span_gate_project(st.op, t, project.cop, maps, st.fp8_weights, H, W, s);
+            } else if (st.fuse_next) {
+                const Step &next = steps_[++i];
+                t.dst = const_cast<void *>(ptr(next.dst, in, out));
+                ce = launch_upcat_tail(st.op, next.op, t, H * st.res, W * st.res, s);
             } else if (st.fp8_weights) {
                 ce = span_fp8_run(st.op, t, st.fp8_weights, H, W, st.variant, st.packed_input, st.packed_output, s);
             } else {
-                ce = launch(st.op, t, H, W, st.variant, s);
+                ce = launch(st.op, t, H * st.res, W * st.res, st.variant, s);
             }
         }
         if (ce != cudaSuccess) return ce;

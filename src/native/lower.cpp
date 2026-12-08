@@ -42,6 +42,12 @@ struct Lowerer {
     std::string X, Y;                          // canonical model input / output
     std::map<std::string, int> feat;           // canonical tensor -> feature id
     std::map<std::string, int> unshuffled;     // canonical tensor -> 0 CRD, 1 DCR (factor 2)
+    std::vector<int> fres;                     // feature id -> its resolution (PlanStep::res)
+    struct UpCat {
+        int feat;        // the half-resolution feature map upsampled
+        bool img_first;  // Concat(x, Resize(f)) rather than Concat(Resize(f), x)
+    };
+    std::map<std::string, UpCat> upcat;        // canonical Concat output -> what it concatenates
     float norm_mean[3] = {0.f, 0.f, 0.f}, norm_scale[3] = {1.f, 1.f, 1.f};  // input_norm()
 
     Lowerer(const OnnxGraph &g_, Plan &p) : g(g_), plan(p), used(g_.nodes.size(), false) {}
@@ -137,10 +143,11 @@ struct Lowerer {
         return true;
     }
 
-    int new_feat(const std::string &t, int c)
+    int new_feat(const std::string &t, int c, int res)
     {
         const int id = (int)plan.channels.size();
         plan.channels.push_back(c);
+        fres.push_back(res);
         feat[canon(t)] = id;
         return id;
     }
@@ -466,6 +473,17 @@ struct Lowerer {
         } else if (feat.count(s)) {
             st.in = (int)Input::NHWC;
             st.src = feat[s];
+            st.res = fres[st.src];
+        } else if (upcat.count(s)) {
+            // the full-resolution tail: [the upsampled map's c channels, RGB] in the kernels' order
+            const UpCat &uc = upcat[s];
+            st.in = (int)Input::UpConcat;
+            st.src = uc.feat;
+            st.c = plan.channels[uc.feat];
+            st.res = 2;
+            set_norm(&st);
+            for (int k = 0; k < st.c + 3; k++) cin_from.push_back(!uc.img_first ? k : k < st.c ? 3 + k : k - st.c);
+            cin_map = &cin_from;
         } else {
             return fail("Conv input is not the model input or a supported tensor");
         }
@@ -489,6 +507,7 @@ struct Lowerer {
             }
             if (r == 0) r = co == 3 ? 1 : co == 12 ? 2 : co == 27 ? 3 : co == 48 ? 4 : 0;
             if (r < 1 || r > 4 || co != 3 * r * r) return fail("depth-to-space other than 1x-4x to RGB");
+            if (st.in == (int)Input::UpConcat && wt->dims[1] != st.c + 3) return fail("Conv input channels do not match the concat");
             std::vector<int> cout_from;
             for (int u = 0; u < co; u++) {
                 const int c = u / (r * r), ry = (u / r) % r, rx = u % r;
@@ -527,11 +546,12 @@ struct Lowerer {
                     used[pz->second] = true;
                 }
                 if (plan.in_norm) return fail("the output adds the input, which the model normalizes");
+                if (st.res != 1) return fail("the output adds the input after a full-resolution tail");
                 used[a] = true;
                 st.resid = kModelInput;
             }
             plan.out_clamp = st.out_clamp;
-            plan.depth_to_space = r;
+            plan.depth_to_space = r * st.res;
             st.cin = st.w.cin;
             st.cout = st.w.cout;
             plan.steps.push_back(st);
@@ -541,7 +561,8 @@ struct Lowerer {
         if (!weights(n, 3, &st.w, cin_map, nullptr)) return false;
         st.cin = st.w.cin;
         st.cout = st.w.cout;
-        if (st.src >= 0 && plan.channels[st.src] != st.cin) return fail("Conv input channels do not match");
+        if (st.in == (int)Input::NHWC && plan.channels[st.src] != st.cin) return fail("Conv input channels do not match");
+        if (st.in == (int)Input::UpConcat && st.cin != st.c + 3) return fail("Conv input channels do not match the concat");
 
         // SPAN gates: the conv output o and the block input x
         int a = one_of_two(o, "Add");
@@ -550,7 +571,7 @@ struct Lowerer {
             const std::string ao = canon(node(a).out[0]);
             const int m = sole(ao, "Mul");
             const int k1 = one_of_two(o, "Conv"), sg = one_of_two(o, "Sigmoid");
-            if (m >= 0 && feat.count(x) && plan.channels[feat[x]] == st.cout) {
+            if (m >= 0 && feat.count(x) && plan.channels[feat[x]] == st.cout && fres[feat[x]] == st.res) {
                 // tanh(1x1 conv(o))
                 if (k1 >= 0 && kernel_of(node(k1)) == 1 && conv_attrs_ok(node(k1), 1)) {
                     const int th = sole(node(k1).out[0], "Tanh");
@@ -560,7 +581,7 @@ struct Lowerer {
                         used[a] = used[k1] = used[th] = used[m] = true;
                         st.gate = (int)Gate::Tanh1x1;
                         st.resid = feat[x];
-                        st.dst = new_feat(node(m).out[0], st.cout);
+                        st.dst = new_feat(node(m).out[0], st.cout, st.res);
                         plan.steps.push_back(st);
                         return true;
                     }
@@ -574,7 +595,7 @@ struct Lowerer {
                         used[a] = used[sg] = used[sub] = used[m] = true;
                         st.gate = (int)Gate::SigmoidHalf;
                         st.resid = feat[x];
-                        st.dst = new_feat(node(m).out[0], st.cout);
+                        st.dst = new_feat(node(m).out[0], st.cout, st.res);
                         plan.steps.push_back(st);
                         return true;
                     }
@@ -584,11 +605,11 @@ struct Lowerer {
         a = sole(o, "Add");
         if (a >= 0) {
             const std::string x = other(a, o);
-            if (feat.count(x) && plan.channels[feat[x]] == st.cout) {
+            if (feat.count(x) && plan.channels[feat[x]] == st.cout && fres[feat[x]] == st.res) {
                 used[a] = true;
                 st.gate = (int)Gate::Residual;
                 st.resid = feat[x];
-                st.dst = new_feat(node(a).out[0], st.cout);
+                st.dst = new_feat(node(a).out[0], st.cout, st.res);
                 plan.steps.push_back(st);
                 return true;
             }
@@ -630,17 +651,17 @@ struct Lowerer {
                 PlanStep pre = st;
                 pre.act = (int)Act::None;
                 pre.w.slope.clear();
-                pre.dst = new_feat(o, st.cout);
+                pre.dst = new_feat(o, st.cout, st.res);
                 plan.steps.push_back(pre);
             }
             used[act_node] = true;
             if (mul >= 0) used[mul] = true;
-            st.dst = new_feat(aout, st.cout);
+            st.dst = new_feat(aout, st.cout, st.res);
             plan.steps.push_back(st);
             return true;
         }
 
-        st.dst = new_feat(o, st.cout);
+        st.dst = new_feat(o, st.cout, st.res);
         plan.steps.push_back(st);
         return true;
     }
@@ -660,6 +681,7 @@ struct Lowerer {
             if (!feat.count(s)) return fail("Concat input is not a supported tensor");
             st.srcs[k] = feat[s];
             if (k && plan.channels[st.srcs[k]] != plan.channels[st.srcs[0]]) return fail("Concat of different channel counts");
+            if (k && fres[st.srcs[k]] != fres[st.srcs[0]]) return fail("Concat of different resolutions");
         }
         st.c = plan.channels[st.srcs[0]];
         const int k1 = sole(n.out[0], "Conv");
@@ -669,8 +691,43 @@ struct Lowerer {
         st.cin = st.w.cin;
         st.cout = st.w.cout;
         used[i] = used[k1] = true;
-        st.dst = new_feat(node(k1).out[0], st.c);
+        st.res = fres[st.srcs[0]];
+        st.dst = new_feat(node(k1).out[0], st.c, st.res);
         plan.steps.push_back(st);
+        return true;
+    }
+
+    // SPANF3's full-resolution tail: Concat(Resize(f), x) (either order) into a 3x3 Conv, f a
+    // feature map at the pixel-unshuffled resolution, the Resize bilinear 2x (back to the input's
+    // resolution) and x the model input. Marks the Resize and Concat used; the Conv reads the
+    // concat as an UpConcat input (conv()).
+    bool up_resize(int i)
+    {
+        const OnnxNode &rz = node(i);
+        const std::string f = canon(rz.in[0]);
+        if (rz.attr_s("mode", "nearest") != "linear") return fail("Resize other than bilinear on the data path");
+        const std::string ct = rz.attr_s("coordinate_transformation_mode", "half_pixel");
+        // pytorch_half_pixel differs from half_pixel only for an output of one pixel
+        if (ct != "half_pixel" && ct != "pytorch_half_pixel") return fail("bilinear Resize with coordinate_transformation_mode " + ct);
+        if (rz.attr_i("antialias", 0) != 0 || rz.attr_i("exclude_outside", 0) != 0) return fail("bilinear Resize with antialias or exclude_outside");
+        if (!feat.count(f)) return fail("Resize of a tensor that is not a feature map");
+        const int fid = feat[f];
+        if (plan.unshuffle != 2 || fres[fid] != 1) return fail("bilinear Resize other than from the pixel-unshuffled resolution");
+        if (!rd) rd.reset(new onnxread::Reader(g));
+        if (!static_eval::resize_by(*rd, rz, 2, plan.channels[fid], [&](const std::string &t) { return canon(t) == f; }))
+            return fail("bilinear Resize by other than 2x");
+        const int cc = sole(rz.out[0], "Concat");
+        if (cc < 0) return fail("the bilinear upsample is not concatenated with the input");
+        const OnnxNode &cn = node(cc);
+        const int64_t axis = cn.attr_i("axis", 0);
+        if ((axis != 1 && axis != -3) || cn.in.size() != 2) return fail("the bilinear upsample is not concatenated with the input");
+        const std::string up = canon(rz.out[0]), a = canon(cn.in[0]), b = canon(cn.in[1]);
+        const bool img_first = b == up && a == X;
+        if (!img_first && !(a == up && b == X)) return fail("the bilinear upsample is concatenated with something other than the input");
+        const int k = sole(cn.out[0], "Conv");
+        if (k < 0 || kernel_of(node(k)) != 3) return fail("the upsample concat is not followed by a 3x3 Conv");
+        used[i] = used[cc] = true;
+        upcat[canon(cn.out[0])] = UpCat{fid, img_first};
         return true;
     }
 
@@ -685,6 +742,7 @@ struct Lowerer {
             else if (op == "Concat") ok = concat(i);
             else if (op == "Reshape") ok = unshuffle_reshape(i);
             else if (op == "SpaceToDepth") ok = space_to_depth(i);
+            else if (op == "Resize") ok = up_resize(i);
             else ok = fail("unsupported op " + op + " on the data path");
             if (!ok) return fail("unsupported pattern at " + op + " " + node(i).name);
         }
@@ -735,16 +793,23 @@ std::vector<int> iota_map(int n, int groups = 1, int stride = 0)
 // the next conv's weights add nothing from them. The model's own widths stay in model_channels.
 void widen(Plan &p, std::vector<int> widths)
 {
-    // the widths that are not multiples of 16 (CUDA's 24) have no concat or tanh-gate kernels
+    // the widths that are not multiples of 16 (CUDA's 24) have no concat or tanh-gate kernels: a
+    // model with either takes the others, but for SPANF3's full-resolution tail (the map its
+    // UpConcat conv reads and the maps at the input's resolution), which has its own
     bool k16 = false;
-    for (const PlanStep &s : p.steps) k16 = k16 || s.kind == PlanStep::CONCAT || s.gate == (int)Gate::Tanh1x1;
-    if (k16)
-        widths.erase(std::remove_if(widths.begin(), widths.end(), [](int w) { return w % 16 != 0; }), widths.end());
+    std::vector<bool> tail(p.channels.size(), false);
+    for (const PlanStep &s : p.steps) {
+        k16 = k16 || s.kind == PlanStep::CONCAT || s.gate == (int)Gate::Tanh1x1;
+        if (s.in == (int)Input::UpConcat && s.src >= 0) tail[s.src] = true;
+        if (s.res != 1 && s.dst >= 0) tail[s.dst] = true;
+    }
     std::sort(widths.begin(), widths.end());
+    std::vector<int> widths16 = widths;
+    widths16.erase(std::remove_if(widths16.begin(), widths16.end(), [](int w) { return w % 16 != 0; }), widths16.end());
     std::vector<int> wide(p.channels.size());
     bool any = false;
     for (size_t i = 0; i < p.channels.size(); i++) {
-        wide[i] = kernel_width(p.channels[i], widths);
+        wide[i] = kernel_width(p.channels[i], k16 && !tail[i] ? widths16 : widths);
         any = any || wide[i] != p.channels[i];
     }
     if (!any) return;
@@ -757,7 +822,8 @@ void widen(Plan &p, std::vector<int> widths)
             s.cout = s.w.cout;
             continue;
         }
-        const int cin2 = s.src >= 0 ? wide[s.src] : s.cin, cout2 = s.dst >= 0 ? wide[s.dst] : s.cout;
+        // an UpConcat input keeps its channels: the kernel reads the map's own c of its wider buffer
+        const int cin2 = s.src >= 0 && s.in == (int)Input::NHWC ? wide[s.src] : s.cin, cout2 = s.dst >= 0 ? wide[s.dst] : s.cout;
         if (cin2 == s.cin && cout2 == s.cout) continue;
         remap(s.w, iota_map(s.cin), cin2, cout2);
         if (s.gate == (int)Gate::Tanh1x1) remap(s.att, iota_map(s.att.cin), cout2, cout2);
@@ -798,10 +864,12 @@ std::string describe(const Plan &p, size_t kernel_count)
     };
     std::string ch = list(p.model_channels.empty() ? p.channels : p.model_channels);
     if (!p.model_channels.empty()) ch += " ch padded to " + list(p.channels);
-    char buf[200];
-    std::snprintf(buf, sizeof(buf), "%zu kernels, %s ch%s%s, depth-to-space %d%s", kernel_count, ch.c_str(),
+    bool tail = false;
+    for (const PlanStep &s : p.steps) tail = tail || s.in == (int)Input::UpConcat;
+    char buf[240];
+    std::snprintf(buf, sizeof(buf), "%zu kernels, %s ch%s%s, depth-to-space %d%s%s", kernel_count, ch.c_str(),
                   p.in_norm ? ", input normalized" : "", p.unshuffle > 1 ? ", pixel-unshuffle 2" : "", p.depth_to_space,
-                  p.fp32_weights ? ", fp32 model computed in fp16" : "");
+                  tail ? ", bilinear full-resolution tail" : "", p.fp32_weights ? ", fp32 model computed in fp16" : "");
     return buf;
 }
 

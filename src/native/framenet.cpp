@@ -29,18 +29,35 @@ std::string mb(size_t bytes)
     return std::to_string((bytes + (1 << 20) - 1) >> 20) + " MB";
 }
 
-// Match the two V3.1 HD topologies. Other networks using the same channel width keep their precision.
+// Match the two V3.1 HD bodies (b5f48, b8f64), with the shipped tail (a conv to depth-to-space 4)
+// or the full-resolution one (to_feat, the UpConcat conv with ReLU, a conv to depth-to-space 2).
+// Other networks using the same channel width keep their precision.
 bool full_spanf3(const Plan &plan)
 {
-    if (plan.unshuffle != 2 || plan.depth_to_space != 4 || !plan.model_channels.empty() ||
-        (plan.steps.size() != 18 && plan.steps.size() != 27)) return false;
+    if (plan.unshuffle != 2 || plan.depth_to_space != 4) return false;
     const auto &steps = plan.steps;
-    const int c = steps.size() == 18 ? 48 : 64;
-    const PlanStep &head = steps.front(), &join = steps[steps.size() - 2], &tail = steps.back();
+    int j = -1;
+    for (size_t i = 0; i < steps.size(); ++i)
+        if (steps[i].kind == PlanStep::CONCAT) j = (int)i;
+    const size_t tail_steps = steps.size() - (size_t)(j + 1);
+    if ((j != 16 && j != 25) || (tail_steps != 1 && tail_steps != 3)) return false;
+    const int c = j == 16 ? 48 : 64;
+    const PlanStep &head = steps.front(), &join = steps[j], &tail = steps[j + 1];
     if (head.kind != PlanStep::CONV || head.in != int(Input::NCHW3Unshuffle2) || head.cout != c ||
         join.kind != PlanStep::CONCAT || join.c != c || join.nsrc != 4 ||
-        tail.kind != PlanStep::CONV || tail.src != join.dst || tail.out != int(Output::DepthToSpace4)) return false;
-    for (size_t i = 1; i + 2 < steps.size(); ++i) {
+        tail.kind != PlanStep::CONV || tail.src != join.dst) return false;
+    // the body's maps at their own width (a narrower tail may be widened)
+    for (int i = 0; i <= j; ++i)
+        if (!plan.model_channels.empty() && plan.model_channels[steps[i].dst] != plan.channels[steps[i].dst]) return false;
+    if (tail_steps == 1) {
+        if (tail.out != int(Output::DepthToSpace4)) return false;
+    } else {
+        const PlanStep &up = steps[j + 2], &last = steps[j + 3];
+        if (tail.in != int(Input::NHWC) || tail.out != int(Output::NHWC) || tail.act != int(Act::None) || tail.gate != int(Gate::None) ||
+            up.kind != PlanStep::CONV || up.in != int(Input::UpConcat) || up.src != tail.dst || up.out != int(Output::NHWC) ||
+            last.kind != PlanStep::CONV || last.src != up.dst || last.out != int(Output::DepthToSpace2) || last.res != 2) return false;
+    }
+    for (int i = 1; i < j; ++i) {
         const PlanStep &st = steps[i];
         const bool gated = i % 3 == 0;
         if (st.kind != PlanStep::CONV || st.cin != c || st.cout != c || st.src != steps[i - 1].dst ||
@@ -179,7 +196,7 @@ std::unique_ptr<ImgNet> build_lowered(const OnnxGraph &g, int max_w, int max_h, 
     n->u = plan.unshuffle;
     n->maxw = max_w;
     n->maxh = max_h;
-    n->what = describe(plan);
+    n->what = describe(plan, plan.steps.size() - n->ex->fused_tails());
     return n;
 }
 
@@ -194,7 +211,7 @@ std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cuda
     if (!ex) return nullptr;
     const bool fused = hd && ex->enable_gate_projection();
     const bool reordered = hd && ex->enable_fp16_cache_order();
-    std::string description = ajinative::describe(plan, plan.steps.size() - (fused ? 1 : 0));
+    std::string description = ajinative::describe(plan, plan.steps.size() - (fused ? 1 : 0) - ex->fused_tails());
     if (ex->uses_fp8()) description += ", FP8 SPANF3 body";
     else if (reordered || (hd && precision != SpanPrecision::Default)) description += ", FP16 SPANF3 body";
     if (ex->packed_links()) description += ", " + std::to_string(ex->packed_links()) + " packed feature maps";

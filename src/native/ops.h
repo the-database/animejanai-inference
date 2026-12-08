@@ -12,8 +12,11 @@ namespace ajinative {
 // The slot selects the full SPANF3 video path. Default preserves the normal native executor.
 enum class SpanPrecision { Default, FP16, FP8 };
 
-// NHWC feature map, the model's NCHW RGB input, or that input pixel-unshuffled by 2.
-enum class Input { NHWC = 0, NCHW3 = 1, NCHW3Unshuffle2 = 2 };
+// NHWC feature map, the model's NCHW RGB input, or that input pixel-unshuffled by 2. UpConcat:
+// a conv at the model input's resolution over the concat of an NHWC feature map at half that
+// resolution, upsampled 2x bilinearly (ONNX Resize linear, half_pixel: edge-clamped), and the
+// model's NCHW RGB input (SPANF3's full-resolution tail); the concat is never stored.
+enum class Input { NHWC = 0, NCHW3 = 1, NCHW3Unshuffle2 = 2, UpConcat = 3 };
 // After bias; LeakyReLU is a PReLU with a constant slope.
 enum class Act { None = 0, Relu = 1, PRelu = 2, SiLU = 3 };
 // SPAN gates with the block input x on the conv output o: x + o, (x + o) * tanh(W1x1 o + b),

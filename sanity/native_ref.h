@@ -6,6 +6,7 @@
 #ifndef AJI_SANITY_NATIVE_REF_H
 #define AJI_SANITY_NATIVE_REF_H
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <thread>
@@ -41,10 +42,11 @@ inline std::vector<float> run_plan(const Plan &plan, const std::vector<float> &i
             std::vector<float> wf(s.w.w.size());
             for (size_t i = 0; i < wf.size(); i++) wf[i] = half_bits_to_float(s.w.w[i]);
             std::vector<float> &dst = feat[s.dst];
-            dst.assign((size_t)W * H * s.c, 0.f);
-            par_rows(H, [&](int y) {
-                for (int x = 0; x < W; x++) {
-                    const size_t p = (size_t)y * W + x;
+            const int CW = W * s.res, CH = H * s.res;
+            dst.assign((size_t)CW * CH * s.c, 0.f);
+            par_rows(CH, [&](int y) {
+                for (int x = 0; x < CW; x++) {
+                    const size_t p = (size_t)y * CW + x;
                     for (int j = 0; j < s.c; j++) {
                         double acc = s.w.bias[j];
                         for (int q = 0; q < s.nsrc; q++) {
@@ -58,23 +60,46 @@ inline std::vector<float> run_plan(const Plan &plan, const std::vector<float> &i
             continue;
         }
         const int cin = s.cin, cout = s.cout;
+        // this step's resolution (an UpConcat input's map is at W x H, the RGB input at CW x CH)
+        const int CW = W * s.res, CH = H * s.res;
         std::vector<float> wf(s.w.w.size()), af(s.att.w.size());
         for (size_t i = 0; i < wf.size(); i++) wf[i] = half_bits_to_float(s.w.w[i]);
         for (size_t i = 0; i < af.size(); i++) af[i] = half_bits_to_float(s.att.w[i]);
         auto input = [&](int y, int x, int c) -> float {
-            if (y < 0 || y >= H || x < 0 || x >= W) return 0.f;
-            if (s.in == (int)Input::NHWC) return feat[s.src][((size_t)y * W + x) * cin + c];
-            if (s.in == (int)Input::NCHW3) return in[((size_t)c * h + y) * w + x];
+            if (y < 0 || y >= CH || x < 0 || x >= CW) return 0.f;
+            if (s.in == (int)Input::NHWC) return feat[s.src][((size_t)y * CW + x) * cin + c];
+            // NCHW inputs normalized as the kernels load them: (x - in_mean[c]) * in_scale[c] in fp16
+            auto norm = [&](float v, int c) { return s.in_norm ? f16r((v - s.in_mean[c]) * s.in_scale[c]) : v; };
+            if (s.in == (int)Input::NCHW3) return norm(in[((size_t)c * h + y) * w + x], c);
+            if (s.in == (int)Input::UpConcat) {
+                if (c >= s.c + 3) return 0.f;
+                if (c >= s.c) return norm(in[((size_t)(c - s.c) * h + y) * w + x], c - s.c);
+                // ONNX Resize linear, half_pixel, 2x: source (y + 0.5) / 2 - 0.5, clamped to the edge
+                auto lerp1 = [](int o, int n, int *i0, int *i1, float *f) {
+                    const float sy = std::fmax((o + 0.5f) / 2.f - 0.5f, 0.f);
+                    *i0 = std::min((int)sy, n - 1);
+                    *i1 = std::min(*i0 + 1, n - 1);
+                    *f = sy - (float)*i0;
+                };
+                int y0, y1, x0, x1;
+                float fy, fx;
+                lerp1(y, H, &y0, &y1, &fy);
+                lerp1(x, W, &x0, &x1, &fx);
+                const int sc = plan.channels[s.src];
+                const std::vector<float> &m = feat[s.src];
+                auto at = [&](int yy, int xx) { return m[((size_t)yy * W + xx) * sc + c]; };
+                return f16r((1.f - fy) * ((1.f - fx) * at(y0, x0) + fx * at(y0, x1)) + fy * ((1.f - fx) * at(y1, x0) + fx * at(y1, x1)));
+            }
             const int cc = c / 4, ry = (c / 2) % 2, rx = c % 2;  // unshuffle: c*4 + ry*2 + rx
-            return in[((size_t)cc * h + 2 * y + ry) * w + 2 * x + rx];
+            return norm(in[((size_t)cc * h + 2 * y + ry) * w + 2 * x + rx], cc);
         };
         std::vector<float> nhwc;
-        if (s.out == (int)Output::NHWC) nhwc.assign((size_t)W * H * cout, 0.f);
-        const int r = s.out == (int)Output::DepthToSpace2 ? 2 : 4;
-        par_rows(H, [&](int y) {
+        if (s.out == (int)Output::NHWC) nhwc.assign((size_t)CW * CH * cout, 0.f);
+        const int r = depth_to_space_factor((Output)s.out);
+        par_rows(CH, [&](int y) {
             std::vector<double> acc(cout);
             std::vector<float> o(cout), ga(cout);
-            for (int x = 0; x < W; x++) {
+            for (int x = 0; x < CW; x++) {
                 for (int j = 0; j < cout; j++) acc[j] = s.w.bias[j];
                 for (int t = 0; t < 9; t++)
                     for (int c = 0; c < cin; c++) {
@@ -96,7 +121,7 @@ inline std::vector<float> run_plan(const Plan &plan, const std::vector<float> &i
                         for (int k = 0; k < cout; k++) a += (double)f16r(o[k]) * af[(size_t)k * cout + j];
                         ga[j] = (float)a;
                     }
-                const size_t p = (size_t)y * W + x;
+                const size_t p = (size_t)y * CW + x;
                 for (int j = 0; j < cout; j++) {
                     float v = o[j];
                     if (s.gate != (int)Gate::None) {

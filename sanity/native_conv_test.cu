@@ -1,15 +1,20 @@
 // native/conv: every op in the kernel table, every tile variant, at sizes that are and are not
-// multiples of the tile, against a float reference on the CPU computed from the same fp16 data.
+// multiples of the tile, against a float reference on the CPU computed from the same fp16 data;
+// SPANF3's full-resolution tail (UpConcat, fused) also through the executor (sanity/native_ref.h).
 // The outputs are written into buffers with guard bands that must stay untouched. Needs a GPU of
 // compute capability 8.0+ (skips otherwise).
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "native/conv.h"
+#include "native/executor.h"
+#include "native_ref.h"
 
 using namespace ajinative;
 
@@ -242,6 +247,195 @@ int run_concat(int C, int nsrc, int npx, int *checked)
     return 0;
 }
 
+// SPANF3's full-resolution tail at H x W (even): a = UpConcat [24-channel map at H/2 x W/2
+// upsampled 2x, RGB] -> 24 with ReLU, b = 24 -> 12 into depth-to-space 2. Checks a alone (every
+// variant) and the fused kernel against the reference, and the fused kernel bit for bit against a
+// then b (the same fp16 arithmetic).
+int run_upcat(int H, int W, int src_c, bool norm, int *checked)
+{
+    const int Hh = H / 2, Wh = W / 2;
+    HostConv ha = make_conv(9, 27, 24, false), hb = make_conv(9, 24, 12, false);
+    Weights wa, wb;
+    CUDA(upload(wa, ha.w.data(), ha.b.data(), nullptr, 9, 27, 32, 24, 24));
+    CUDA(upload(wb, hb.w.data(), hb.b.data(), nullptr, 9, 24, 24, 12, 16));
+    Conv3x3 a, b;
+    a.in = Input::UpConcat; a.act = Act::Relu; a.cin = 27; a.cout = 24; a.w = &wa; a.up_c = 24; a.src_c = src_c;
+    a.in_norm = norm;
+    const float mean[3] = {0.25f, -0.125f, 0.5f}, scale[3] = {2.f, 0.5f, 1.5f};
+    for (int c = 0; c < 3 && norm; c++) { a.in_mean[c] = mean[c]; a.in_scale[c] = scale[c]; }
+    b.out = Output::DepthToSpace2; b.cin = 24; b.cout = 12; b.w = &wb;
+    std::string why;
+    if (!upcat_tail_supported(a, b, &why)) { std::fprintf(stderr, "unsupported: %s\n", why.c_str()); return 1; }
+
+    std::vector<float> mf, xf;
+    const std::vector<uint16_t> mh = random_tensor((size_t)Hh * Wh * src_c, mf), xh = random_tensor((size_t)3 * H * W, xf);
+    // ONNX Resize linear / half_pixel by 2: source (y + 0.5) / 2 - 0.5, clamped to the edge
+    auto src_pos = [](int o, int n, int *i0, int *i1, float *f) {
+        const float s = (o + 0.5f) / 2.f - 0.5f;
+        const int fl = (int)std::floor(s);
+        *f = s - (float)fl;
+        *i0 = std::min(std::max(fl, 0), n - 1);
+        *i1 = std::min(std::max(fl + 1, 0), n - 1);
+    };
+    auto X = [&](int y, int x, int c) -> float {
+        if (y < 0 || y >= H || x < 0 || x >= W) return 0.f;
+        if (c >= 24) {
+            const float v = xf[((size_t)(c - 24) * H + y) * W + x];
+            return norm ? rh((v - mean[c - 24]) * scale[c - 24]) : v;
+        }
+        int y0, y1, x0, x1;
+        float fy, fx;
+        src_pos(y, Hh, &y0, &y1, &fy);
+        src_pos(x, Wh, &x0, &x1, &fx);
+        auto m = [&](int yy, int xx) { return mf[((size_t)yy * Wh + xx) * src_c + c]; };
+        return rh((1 - fy) * ((1 - fx) * m(y0, x0) + fx * m(y0, x1)) + fy * ((1 - fx) * m(y1, x0) + fx * m(y1, x1)));
+    };
+    std::vector<float> ra((size_t)H * W * 24), rb((size_t)3 * 2 * H * 2 * W);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int co = 0; co < 24; co++) {
+                double s = ha.b[co];
+                for (int t = 0; t < 9; t++)
+                    for (int ci = 0; ci < 27; ci++) {
+                        const float v = X(y + t / 3 - 1, x + t % 3 - 1, ci);
+                        if (v != 0.f) s += (double)v * ha.wf[((size_t)t * 27 + ci) * 24 + co];
+                    }
+                ra[((size_t)y * W + x) * 24 + co] = rh(std::fmax((float)s, 0.f));
+            }
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int co = 0; co < 12; co++) {
+                double s = hb.b[co];
+                for (int t = 0; t < 9; t++) {
+                    const int yy = y + t / 3 - 1, xx = x + t % 3 - 1;
+                    if (yy < 0 || yy >= H || xx < 0 || xx >= W) continue;
+                    for (int ci = 0; ci < 24; ci++) s += (double)ra[((size_t)yy * W + xx) * 24 + ci] * hb.wf[((size_t)t * 24 + ci) * 12 + co];
+                }
+                const int c = co / 4, ry = (co / 2) % 2, rx = co % 2;
+                rb[((size_t)c * 2 * H + 2 * y + ry) * (2 * W) + 2 * x + rx] = (float)s;
+            }
+
+    DevBuf dm, dx, da, dout, dfused;
+    CHECK(dm.alloc(mh.size()) == 0 && dm.put(mh) == 0 && dx.alloc(xh.size()) == 0 && dx.put(xh) == 0);
+    CHECK(da.alloc(ra.size()) == 0 && dout.alloc(rb.size()) == 0 && dfused.alloc(rb.size()) == 0);
+    auto compare = [&](const DevBuf &d, const std::vector<float> &ref, const char *what, int v, std::vector<float> *got) -> int {
+        CUDA(cudaDeviceSynchronize());
+        if (d.get(*got)) { std::fprintf(stderr, "%s: guard band overwritten\n", what); return 1; }
+        double se = 0, mx = 0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            const double e = std::fabs((double)(*got)[i] - ref[i]);
+            if (!(e == e)) mx = 1e9;
+            se += e * e;
+            if (e > mx) mx = e;
+        }
+        const double rms = std::sqrt(se / ref.size());
+        if (mx > 0.02 || rms > 0.003) {
+            std::fprintf(stderr, "%s %dx%d src_c %d norm %d variant %d: max %.4f rms %.5f\n", what, W, H, src_c, (int)norm, v, mx, rms);
+            return 1;
+        }
+        worst_max = std::fmax(worst_max, mx);
+        worst_rms = std::fmax(worst_rms, rms);
+        (*checked)++;
+        return 0;
+    };
+    Tensors t;
+    t.src = dm.data();
+    t.image = dx.data();
+    t.dst = da.data();
+    std::vector<float> got, sep, fused;
+    for (int v = 0; v < variant_count(a); v++) {
+        CUDA(launch(a, t, H, W, v, 0));
+        CHECK(compare(da, ra, "UpConcat", v, &got) == 0);
+    }
+    Tensors tb;
+    tb.src = da.data();
+    tb.dst = dout.data();
+    CUDA(launch(b, tb, H, W, tile_variant(b), 0));
+    CHECK(compare(dout, rb, "UpConcat then depth-to-space 2", 0, &sep) == 0);
+    t.dst = dfused.data();
+    CUDA(launch_upcat_tail(a, b, t, H, W, 0));
+    CHECK(compare(dfused, rb, "fused tail", 0, &fused) == 0);
+    for (size_t i = 0; i < sep.size(); i++)
+        if (std::memcmp(&sep[i], &fused[i], sizeof(float))) {
+            std::fprintf(stderr, "fused tail %dx%d: output %zu is %g, the separate kernels' %g\n", W, H, i, fused[i], sep[i]);
+            return 1;
+        }
+    CHECK(launch_upcat_tail(a, b, t, H, W + 1, 0) == cudaErrorInvalidValue);  // odd sizes are refused
+    release(wa);
+    release(wb);
+    return 0;
+}
+
+// A lowered plan with the full-resolution tail (unshuffle 2, head, to_feat, UpConcat, depth-to-space
+// 2 at the input resolution) through the executor, against the CPU reference, at a size it was
+// created for and a smaller one, with odd half-resolution sizes.
+PlanWeights plan_weights(int taps, int cin, int cout)
+{
+    HostConv h = make_conv(taps, cin, cout, false);
+    PlanWeights w;
+    w.taps = taps; w.cin = cin; w.cout = cout; w.w = h.w; w.bias = h.b;
+    return w;
+}
+PlanStep plan_conv(Input in, Act act, Output out, int cin, int cout, int src, int dst, int res)
+{
+    PlanStep s;
+    s.in = (int)in; s.act = (int)act; s.out = (int)out; s.cin = cin; s.cout = cout;
+    s.src = src; s.dst = dst; s.res = res;
+    s.w = plan_weights(9, cin, cout);
+    return s;
+}
+int run_tail_plan(int *checked)
+{
+    Plan p;
+    p.unshuffle = 2;
+    p.depth_to_space = 4;
+    p.in_norm = true;
+    p.channels = {32, 24, 24};
+    p.steps.push_back(plan_conv(Input::NCHW3Unshuffle2, Act::Relu, Output::NHWC, 12, 32, kModelInput, 0, 1));
+    p.steps.push_back(plan_conv(Input::NHWC, Act::None, Output::NHWC, 32, 24, 0, 1, 1));
+    p.steps.push_back(plan_conv(Input::UpConcat, Act::Relu, Output::NHWC, 27, 24, 1, 2, 2));
+    p.steps.push_back(plan_conv(Input::NHWC, Act::None, Output::DepthToSpace2, 24, 12, 2, kModelOutput, 2));
+    p.steps[2].c = 24;
+    for (int i : {0, 2}) {
+        p.steps[i].in_norm = true;
+        for (int c = 0; c < 3; c++) { p.steps[i].in_mean[c] = 0.1f * c; p.steps[i].in_scale[c] = 1.f + 0.5f * c; }
+    }
+    std::string why;
+    auto ex = Executor::create(p, 2 * 41, 2 * 23, 0, &why);
+    if (!ex) { std::fprintf(stderr, "executor: %s\n", why.c_str()); return 1; }
+    for (const auto &sz : {std::pair<int, int>{2 * 41, 2 * 23}, std::pair<int, int>{2 * 37, 2 * 19}}) {
+        const int w = sz.first, h = sz.second;
+        std::vector<float> in;
+        random_tensor((size_t)3 * w * h, in);
+        for (float &v : in) v = v * 0.5f + 0.5f;  // [0, 1]
+        std::vector<uint16_t> hin2(in.size());
+        for (size_t i = 0; i < in.size(); i++) { hin2[i] = float_to_half_bits(in[i]); in[i] = half_bits_to_float(hin2[i]); }
+        const std::vector<float> ref = ajiref::run_plan(p, in, w, h);
+        DevBuf din, dout;
+        CHECK(din.alloc(hin2.size()) == 0 && din.put(hin2) == 0 && dout.alloc(ref.size()) == 0);
+        CUDA(ex->run(din.data(), dout.data(), w, h, 0));
+        CUDA(cudaDeviceSynchronize());
+        std::vector<float> got;
+        if (dout.get(got)) { std::fprintf(stderr, "tail plan: guard band overwritten\n"); return 1; }
+        double se = 0, mx = 0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            const double e = std::fabs((double)got[i] - ref[i]);
+            if (!(e == e)) mx = 1e9;
+            se += e * e;
+            if (e > mx) mx = e;
+        }
+        const double rms = std::sqrt(se / ref.size());
+        if (mx > 0.02 || rms > 0.003) {
+            std::fprintf(stderr, "tail plan %dx%d: max %.4f rms %.5f\n", w, h, mx, rms);
+            return 1;
+        }
+        worst_max = std::fmax(worst_max, mx);
+        worst_rms = std::fmax(worst_rms, rms);
+        (*checked)++;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main()
@@ -279,6 +473,14 @@ int main()
         for (Output o : {Output::DepthToSpace2, Output::DepthToSpace4})
             CHECK(run_case(Input::NHWC, Act::None, Gate::None, o, 24, sz[0], sz[1], &checked) == 0);
     }
+
+    // SPANF3's full-resolution tail: odd half-resolution sizes (edge clamps on every side), a
+    // widened map buffer, the normalized input
+    CHECK(run_upcat(38, 74, 24, false, &checked) == 0);
+    CHECK(run_upcat(32, 48, 32, true, &checked) == 0);
+    CHECK(run_upcat(2, 2, 24, false, &checked) == 0);
+    CHECK(run_upcat(6, 70, 24, true, &checked) == 0);
+    CHECK(run_tail_plan(&checked) == 0);
 
     // refusals
     Weights w;

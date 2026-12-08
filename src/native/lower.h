@@ -17,7 +17,11 @@
  *   - DepthToSpace (CRD or DCR, by 1 to 4, or a last conv of 3 channels as the output itself)
  *     after the last conv, optionally plus the nearest-upsampled model input (SRVGG's skip: a
  *     Resize that is pixel replication, nearest_replicates in onnx_graph.h) and a final
- *     Clip(0, 1), into the output.
+ *     Clip(0, 1), into the output;
+ *   - SPANF3's full-resolution tail, Conv3x3(Concat(Resize(f), x)) with f a feature map at the
+ *     pixel-unshuffled resolution, the Resize bilinear 2x (linear, half_pixel or
+ *     pytorch_half_pixel) and x the model input (either order) -> a conv with an UpConcat input
+ *     at the input resolution (res 2), and the convs after it there too.
  * Casts between float types, Identity / Dropout, and Pad / Slice used to align the input to the unshuffle factor
  * and crop the output back, pass through (the executor then requires aligned sizes). Any other
  * op on the data path refuses the model. Host only.
@@ -42,8 +46,8 @@ struct PlanWeights {
     std::vector<float> slope;  // cout (PReLU / LeakyReLU), else empty
 };
 
-// Tensor ids: >= 0 feature maps (NHWC fp16 at the conv resolution, Plan::channels[id] channels),
-// or the model input / output (NCHW fp16 RGB).
+// Tensor ids: >= 0 feature maps (NHWC fp16 at the resolution of the step writing them,
+// Plan::channels[id] channels), or the model input / output (NCHW fp16 RGB).
 constexpr int kModelInput = -2, kModelOutput = -3;
 
 struct PlanStep {
@@ -51,6 +55,10 @@ struct PlanStep {
     // CONV: values of Input / Act / Gate / Output (native/ops.h)
     int in = 0, act = 0, gate = 0, out = 0;
     int cin = 0, cout = 0;
+    // The step runs at res times the plan's conv resolution: 1, or 2 for the steps after an
+    // UpConcat input (SPANF3's full-resolution tail: the model input's resolution). Its NHWC
+    // output is a feature map at that resolution.
+    int res = 1;
     PlanWeights w, att;
     int src = -1, resid = -1, dst = -1;
     // CONV reading the model input: it is (x - in_mean[c]) * in_scale[c] (Plan's normalization)
@@ -58,7 +66,9 @@ struct PlanStep {
     float in_mean[3] = {0.f, 0.f, 0.f}, in_scale[3] = {1.f, 1.f, 1.f};
     // CONV writing the model output: clamp it to [0, 1] (a final Clip(0, 1))
     bool out_clamp = false;
-    // CONCAT: 1x1 over the concat of nsrc feature maps of c channels each
+    // CONCAT: 1x1 over the concat of nsrc feature maps of c channels each. CONV with an UpConcat
+    // input: src is the half-resolution feature map, c its model channels (the first c of the
+    // conv's inputs; the RGB input follows them, cin = c + 3)
     int c = 0, nsrc = 0;
     int srcs[4] = {-1, -1, -1, -1};
 };
@@ -68,7 +78,7 @@ struct Plan {
     std::vector<int> channels;   // per feature id
     std::vector<int> model_channels;  // the model's own, when narrower ones were widened to a kernel width (else empty)
     int unshuffle = 1;           // the input is pixel-unshuffled by this before the first conv
-    int depth_to_space = 1;      // the output is depth-to-space'd by this after the last conv
+    int depth_to_space = 1;      // output / conv resolution: the last conv's depth-to-space times its res
     bool aligned_only = false;   // the graph pads/crops to the unshuffle factor: sizes must be multiples
     bool fp32_weights = false;   // the model was exported in fp32 (the kernels compute in fp16)
     bool in_norm = false;        // the input is normalized per channel (the steps reading it carry it)

@@ -192,6 +192,61 @@ std::string span_s(int c, int blocks, bool norm = false)
     return g.bytes("input", "output");
 }
 
+// SPANF3 with the full-resolution tail: to_feat (c -> 24) at the unshuffled resolution, bilinear
+// 2x Resize (Cast to fp32 and back around it, as the fp16 exports), Concat with the padded input,
+// conv 27 -> 24 + ReLU and conv 24 -> 12 at the input resolution, DepthToSpace 2. The tail conv's
+// weights are distinct fp16 bit patterns (0x3c00 + flat index). Variations for the refusals.
+struct FullRes {
+    bool img_first = false, cast = true;
+    const char *mode = "linear", *ct = "half_pixel";
+    float scale = 2.f;
+    bool cat_other = false;  // concat the upsample with itself instead of the input
+};
+std::string spanf3_fullres(int c, int blocks, const FullRes &o = FullRes())
+{
+    G g;
+    g.node("Shape", {"input"}, {"shp"});
+    g.init(tensor("idx", {1}, 7));
+    g.node("Gather", {"shp", "idx"}, {"hdim"});
+    g.node("Pad", {"input", "hdim"}, {"padded"}, {attr_s("mode", "reflect")});
+    const std::string feat = g.conv(g.op1("SpaceToDepth", "padded", {attr_i("blocksize", 2)}), 12, c, 3);
+    std::string x = feat, out_b1, mid;
+    for (int i = 0; i < blocks; i++) {
+        const std::string a1 = g.op1("Relu", g.conv(x, c, c, 3));
+        const std::string a2 = g.op1("Relu", g.conv(a1, c, c, 3));
+        const std::string o3 = g.conv(a2, c, c, 3);
+        x = g.op2("Mul", g.op2("Add", x, o3), g.op1("Tanh", g.conv(o3, c, c, 1)));
+        if (i == 0) out_b1 = x;
+        mid = a1;
+    }
+    const std::string cat = g.fresh("cat");
+    g.node("Concat", {feat, x, out_b1, mid}, {cat}, {attr_i("axis", 1)});
+    const std::string tf = g.conv(g.conv(cat, 4 * c, c, 1), c, 24, 3);
+    const std::string rin = o.cast ? g.op1("Cast", tf, {attr_i("to", 1)}) : tf;
+    g.init(tensor_v("up_scales", {4}, {1.f, 1.f, o.scale, o.scale}));
+    g.node("Resize", {rin, "", "up_scales"}, {"up"}, {attr_s("mode", o.mode), attr_s("coordinate_transformation_mode", o.ct)});
+    const std::string up = o.cast ? g.op1("Cast", "up", {attr_i("to", 10)}) : "up";
+    const std::string other = o.cat_other ? up : "padded";
+    g.node("Concat", {o.img_first ? other : up, o.img_first ? up : other}, {"upcat"}, {attr_i("axis", 1)});
+    const int cin = o.cat_other ? 48 : 27;
+    Pb w;
+    for (int64_t d : {24, cin, 3, 3}) w.i(1, d);
+    w.i(2, 10).bytes(8, "tail_w");
+    std::string raw((size_t)24 * cin * 9 * 2, '\0');
+    for (size_t k = 0; k < (size_t)24 * cin * 9; k++) {
+        const uint16_t h = (uint16_t)(0x3c00 + k);
+        std::memcpy(&raw[k * 2], &h, 2);
+    }
+    g.init(w.bytes(9, raw));
+    g.init(tensor("tail_b", {24}));
+    g.node("Conv", {"upcat", "tail_w", "tail_b"}, {"tail1"}, {attr_ints("kernel_shape", {3, 3}), attr_ints("pads", {1, 1, 1, 1})});
+    const std::string t2 = g.conv(g.op1("Relu", "tail1"), 24, 12, 3);
+    const std::string d = g.op1("DepthToSpace", t2, {attr_i("blocksize", 2), attr_s("mode", "CRD")});
+    g.node("Slice", {d, "zero", "hdim"}, {"output"});
+    g.init(tensor("zero", {1}, 7));
+    return g.bytes("input", "output");
+}
+
 int count(const Plan &p, int gate, int act)
 {
     int n = 0;
@@ -342,6 +397,65 @@ int main()
         const std::string m = compact(24, 8, false);
         CHECK(parse_onnx(m.data(), m.size(), &g, &why) && lower(g, &p, &why, kernel_widths_cuda()));
         CHECK(p.model_channels.empty() && p.channels[0] == 24 && p.steps[1].cin == 24 && p.steps[1].w.w.size() == (size_t)9 * 24 * 24);
+    }
+
+    // SPANF3's full-resolution tail: a conv with an UpConcat input and the convs after it at res 2
+    {
+        Plan q;
+        auto lower_cuda = [&](const std::string &m, Plan *out) {
+            OnnxGraph g;
+            return parse_onnx(m.data(), m.size(), &g, &why) && lower(g, out, &why, kernel_widths_cuda());
+        };
+        CHECK(lower_cuda(spanf3_fullres(64, 8), &p));
+        CHECK(p.steps.size() == 29 && p.unshuffle == 2 && p.depth_to_space == 4 && p.aligned_only);
+        const PlanStep &tf = p.steps[26], &uc = p.steps[27], &last = p.steps[28];
+        CHECK(p.steps[25].kind == PlanStep::CONCAT && tf.src == p.steps[25].dst && tf.res == 1);
+        CHECK(tf.in == 0 && tf.cin == 64 && tf.cout == 24 && tf.out == 0 && tf.act == 0 && p.channels[tf.dst] == 24);
+        CHECK(uc.in == (int)Input::UpConcat && uc.src == tf.dst && uc.c == 24 && uc.cin == 27 && uc.cout == 24);
+        CHECK(uc.act == 1 && uc.res == 2 && uc.out == 0 && p.channels[uc.dst] == 24 && uc.w.cin == 27);
+        CHECK(last.src == uc.dst && last.res == 2 && last.out == (int)Output::DepthToSpace2 && last.cin == 24 && last.cout == 12);
+        CHECK(last.dst == kModelOutput && last.resid == -1);
+        for (size_t i = 0; i < 27; i++) CHECK(p.steps[i].res == 1);
+        CHECK(describe(p).find("bilinear full-resolution tail") != std::string::npos);
+        // the input concatenated first: the same conv over [upsample, RGB] (weights remapped)
+        FullRes o;
+        o.img_first = true;
+        CHECK(lower_cuda(spanf3_fullres(64, 8, o), &q) && q.steps.size() == 29);
+        const PlanWeights &a = p.steps[27].w, &b = q.steps[27].w;  // [tap][cin][cout]
+        // ONNX weight [o][k][t] is 0x3c00 + (o * 27 + k) * 9 + t; plan input j is concat input k
+        auto onnx = [](int o, int k, int t) { return (uint16_t)(0x3c00 + (o * 27 + k) * 9 + t); };
+        bool mapped = true;
+        for (int t = 0; t < 9; t++)
+            for (int j = 0; j < 27; j++)
+                for (int oc = 0; oc < 24; oc++) {
+                    mapped = mapped && a.w[((size_t)t * 27 + j) * 24 + oc] == onnx(oc, j, t);
+                    mapped = mapped && b.w[((size_t)t * 27 + j) * 24 + oc] == onnx(oc, j < 24 ? j + 3 : j - 24, t);
+                }
+        CHECK(mapped);
+        // without the Casts, and pytorch_half_pixel
+        o = FullRes();
+        o.cast = false;
+        o.ct = "pytorch_half_pixel";
+        CHECK(lower_cuda(spanf3_fullres(64, 8, o), &q) && q.steps.size() == 29 && q.steps[27].in == (int)Input::UpConcat);
+        // Vulkan's widths: the map is widened to 32, the UpConcat conv still takes its 24 and RGB
+        CHECK(lower_bytes(spanf3_fullres(64, 8), &q, &why));
+        CHECK(q.channels[q.steps[26].dst] == 32 && q.steps[27].c == 24 && q.steps[27].cin == 27 && q.steps[28].cin == 32);
+        // refusals: other Resize modes, coordinate transforms or factors, a concat with something else
+        const char *modes[] = {"nearest", "cubic"};
+        for (const char *m : modes) {
+            o = FullRes();
+            o.mode = m;
+            CHECK(!lower_cuda(spanf3_fullres(64, 8, o), &q) && !why.empty());
+        }
+        o = FullRes();
+        o.ct = "align_corners";
+        CHECK(!lower_cuda(spanf3_fullres(64, 8, o), &q) && why.find("align_corners") != std::string::npos);
+        o = FullRes();
+        o.scale = 4.f;
+        CHECK(!lower_cuda(spanf3_fullres(64, 8, o), &q) && !why.empty());
+        o = FullRes();
+        o.cat_other = true;
+        CHECK(!lower_cuda(spanf3_fullres(64, 8, o), &q) && !why.empty());
     }
 
     // refusals, with a reason

@@ -17,17 +17,21 @@ namespace ajinative {
 
 struct Layout {
     int u = 1;                      // the plan's pixel-unshuffle factor
-    int W = 0, H = 0;               // the conv resolution (input / u)
+    int W = 0, H = 0;               // the conv resolution (input / u); a step of res r runs at r W x r H
     int out_w = 0, out_h = 0;       // the model output (W, H times depth-to-space)
     // Per plan step, the padded channel counts its weights are packed to. A conv reading the
-    // NCHW model input pads cin to 16, a depth-to-space 2 output (12 channels) pads cout to 16;
-    // concats and attention weights are not padded.
+    // NCHW model input pads cin to 16, an UpConcat input (the map's channels and RGB) to the next
+    // multiple of 16, a depth-to-space 2 output (12 channels) pads cout to 16; concats and
+    // attention weights are not padded.
     std::vector<int> cin_pad, cout_pad;
     // Per feature id (Plan::channels), the buffer that holds it, or -1 if no step writes it.
     std::vector<int> buffer;
-    // Physical bytes per buffer, in the order buffers are first needed.
+    // Physical bytes per buffer, in the order buffers are first needed (a feature map at its res).
     std::vector<size_t> buffer_bytes;
 };
+
+// Per feature id, the resolution of the step writing it (PlanStep::res; 1 if none does).
+std::vector<int> feature_res(const Plan &plan);
 
 // Fails (false, *why says why) for an empty plan or a size the plan can't take.
 bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why);

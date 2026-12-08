@@ -125,6 +125,34 @@ int test_sizes_and_unread()
     return 0;
 }
 
+// SPANF3's full-resolution tail: the UpConcat conv (24 + 3 inputs, padded to 32) and the conv
+// after it run at the input resolution, so their maps are 4x the body's pixels.
+int test_full_res_tail()
+{
+    Plan p;
+    p.unshuffle = 2;
+    p.depth_to_space = 4;
+    p.channels = {64, 24, 24};
+    p.steps.push_back(conv(kModelInput, 0, 12, 64, Input::NCHW3Unshuffle2));
+    p.steps.push_back(conv(0, 1, 64, 24));
+    PlanStep up = conv(1, 2, 27, 24, Input::UpConcat);
+    up.c = 24;
+    up.res = 2;
+    p.steps.push_back(up);
+    PlanStep last = conv(2, kModelOutput, 24, 12, Input::NHWC, Output::DepthToSpace2);
+    last.res = 2;
+    p.steps.push_back(last);
+    Layout L;
+    std::string why;
+    CHECK(layout(p, 1920, 1080, &L, &why));
+    CHECK(L.W == 960 && L.H == 540 && L.out_w == 3840 && L.out_h == 2160);
+    CHECK(L.cin_pad[2] == 32 && L.cout_pad[2] == 24 && L.cin_pad[3] == 24 && L.cout_pad[3] == 16);
+    CHECK(feature_res(p) == std::vector<int>({1, 1, 2}));
+    CHECK(L.buffer_bytes[L.buffer[1]] == (size_t)960 * 540 * 24 * 2);
+    CHECK(L.buffer_bytes[L.buffer[2]] == (size_t)1920 * 1080 * 24 * 2);
+    return 0;
+}
+
 // Walk backwards from consumers. A write must spare every feature that survives the step.
 // Of the inputs that die here, only the named gate outputs may take their residual's slot.
 int check_live_slots(const Plan &p, const Layout &L, const std::set<int> &in_place_outputs)
@@ -279,6 +307,7 @@ int main()
     if (test_refusals()) return 1;
     if (test_span_chain()) return 1;
     if (test_sizes_and_unread()) return 1;
+    if (test_full_res_tail()) return 1;
     if (check_hd_fp16_slots(hd_span_plan(5, 48, Gate::Tanh1x1), performance_slots)) return 1;
     if (check_hd_fp16_slots(hd_span_plan(8, 64, Gate::Tanh1x1),
             {0, 1, 2, 1, 2, 3, 2, 3, 4, 2, 3, 4, 2, 3, 4, 2, 3, 4, 2, 3, 4, 2, 3, 4, 2, 4})) return 1;

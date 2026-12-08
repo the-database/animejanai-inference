@@ -28,6 +28,8 @@ public:
                                             GateBuffers gates = GateBuffers::Reuse, bool use_fp8 = false);
     bool uses_fp8() const { return !fp8_owned_.empty(); }
     int packed_links() const { return packed_links_; }
+    // UpConcat convs run together with the conv after them (one launch for two plan steps)
+    int fused_tails() const { return fused_tails_; }
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
     ~Executor();
@@ -56,6 +58,8 @@ private:
         Conv3x3 op;
         ConcatConv1x1 cop;
         int src = -1, resid = -1, dst = -1, variant = 0;
+        int res = 1;  // PlanStep::res: runs at res W x res H
+        bool fuse_next = false;  // an UpConcat conv run with the next step as one kernel (launch_upcat_tail)
         int srcs[4] = {-1, -1, -1, -1};
     };
     const void *ptr(int t, const void *in, void *out) const;
@@ -67,6 +71,8 @@ private:
     size_t bytes_ = 0, weight_bytes_ = 0;
     std::vector<void *> fp8_owned_;
     int packed_links_ = 0;
+    int fused_tails_ = 0;
+    int join_ = -1;  // the last concat step (SPANF3's conv_cat): the body is the steps before it
     bool fused_projection_ = false;
 };
 
