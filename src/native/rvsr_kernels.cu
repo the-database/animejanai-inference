@@ -86,7 +86,27 @@ __global__ void k_frame_occ(const float2 *F1, const half *xt, const half *xa, in
     for (int c = 0; c < 3; c++) o[c] = __float2half(0.25f * acc[c]);
 }
 
-// One thread per (pixel, 8 channels).
+// Trunk stride 1: one thread per full-resolution pixel (the flow 2 up(F1)).
+__global__ void k_frame_occ1(const float2 *F1, const half *xt, const half *xa, int H, int W, half *B, int bs, int off)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= H * W) return;
+    const int y = q / W, x = q % W;
+    const size_t plane = (size_t)H * W;
+    const Taps t = warp_taps(y, x, upflow(F1, H / 2, W / 2, y, x), H, W);
+    half *o = B + (size_t)q * bs + off;
+#pragma unroll
+    for (int c = 0; c < 3; c++) {
+        const half *p = xa + c * plane;
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; k++) v += t.w[k] * __half2float(p[t.i[k]]);
+        o[c] = __float2half(fabsf(__half2float(xt[c * plane + q]) - v));
+    }
+}
+
+// One thread per (pixel, 8 channels). full: the state is at the frame size (trunk stride 1), F1 at half.
+template <bool full>
 __global__ void k_warp_h(const float2 *F1, const half *hp, int hs, int C, int hh, int ww, int vh, int vw, half *B, int bs, int off)
 {
     const int G = C / 8;
@@ -95,7 +115,7 @@ __global__ void k_warp_h(const float2 *F1, const half *hp, int hs, int C, int hh
     const int g = i % G, p = i / G, y = p / ww, x = p % ww, c = g * 8;
     uint4 o = make_uint4(0, 0, 0, 0);
     if (y < vh && x < vw) {
-        const float2 u = F1[p];
+        const float2 u = full ? upflow(F1, hh / 2, ww / 2, y, x) : F1[p];
         const Taps t = warp_taps(y, x, u, hh, ww);
         float a[8] = {};
 #pragma unroll
@@ -167,17 +187,28 @@ int blocks(long long n) { return (int)((n + 255) / 256); }
 
 }  // namespace
 
-cudaError_t rv_frame_occ(const float *F1, const void *xt, const void *xa, int H, int W, void *B, int bs, int off, cudaStream_t s)
+cudaError_t rv_frame_occ(const float *F1, const void *xt, const void *xa, int H, int W, void *B, int bs, int off, cudaStream_t s,
+                         int stride)
 {
+    if (stride == 1) {
+        k_frame_occ1<<<blocks((long long)H * W), 256, 0, s>>>((const float2 *)F1, (const half *)xt, (const half *)xa, H, W, (half *)B,
+                                                              bs, off);
+        return cudaGetLastError();
+    }
     k_frame_occ<<<blocks((long long)(H / 2) * (W / 2)), 256, 0, s>>>((const float2 *)F1, (const half *)xt, (const half *)xa, H, W,
                                                                      (half *)B, bs, off);
     return cudaGetLastError();
 }
 
 cudaError_t rv_warp_h(const float *F1, const void *h, int hs, int C, int hh, int ww, int vh, int vw, void *B, int bs, int off,
-                      cudaStream_t s)
+                      cudaStream_t s, int stride)
 {
-    k_warp_h<<<blocks((long long)hh * ww * (C / 8)), 256, 0, s>>>((const float2 *)F1, (const half *)h, hs, C, hh, ww, vh, vw,
+    if (stride == 1) {
+        k_warp_h<true><<<blocks((long long)hh * ww * (C / 8)), 256, 0, s>>>((const float2 *)F1, (const half *)h, hs, C, hh, ww, vh, vw,
+                                                                           (half *)B, bs, off);
+        return cudaGetLastError();
+    }
+    k_warp_h<false><<<blocks((long long)hh * ww * (C / 8)), 256, 0, s>>>((const float2 *)F1, (const half *)h, hs, C, hh, ww, vh, vw,
                                                                  (half *)B, bs, off);
     return cudaGetLastError();
 }

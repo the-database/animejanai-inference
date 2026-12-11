@@ -1,9 +1,11 @@
 // sanity/native_rvsr_bench.cu — the native recurrent model (native/rvsr) against a reference, and its
 // step time against the same backbone's SISR model on the native kernels (built on request).
 //
-// usage: aji_native_rvsr_bench <recurrent.onnx> <sisr.onnx> <W> <H> <VW> <VH> [<frames.f16> <ref.f32> <N>]
+// usage: aji_native_rvsr_bench <recurrent.onnx> <sisr.onnx | -> <W> <H> <VW> <VH> [<frames.f16> <ref.f32> <N>]
+//   sisr.onnx "-": the recurrent model's own backbone (its step without the wrapper).
 //   W x H: the padded frame (multiples of 32); VW x VH: the picture in it (the SISR model runs at that).
 //   frames.f16: N frames fp16 [3][H][W]; ref.f32: the reference outputs fp32 [3][2H][2W] (frame 0 a reset).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 
 #include "native/imgnet.h"
 #include "native/onnx_graph.h"
+#include "native/recbackbone.h"
 #include "native/rvsr.h"
 
 using namespace ajinative;
@@ -41,7 +44,7 @@ static float time_ms(cudaStream_t s, int iters, F &&fn)
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
-    for (int i = 0; i < 20; i++) fn(i);
+    for (int i = 0; i < std::min(20, iters); i++) fn(i);
     cudaEventRecord(a, s);
     for (int i = 0; i < iters; i++) fn(i);
     cudaEventRecord(b, s);
@@ -59,10 +62,18 @@ int main(int argc, char **argv)
     }
     const int W = atoi(argv[3]), H = atoi(argv[4]), VW = atoi(argv[5]), VH = atoi(argv[6]);
     OnnxGraph gr, gs;
-    if (!load(argv[1], &gr) || !load(argv[2], &gs)) return 1;
+    std::string why;
+    if (!load(argv[1], &gr)) return 1;
+    if (std::string(argv[2]) == "-") {
+        if (!recurrent_backbone_graph(gr, &gs, &why)) {
+            fprintf(stderr, "backbone graph: %s\n", why.c_str());
+            return 1;
+        }
+    } else if (!load(argv[2], &gs)) {
+        return 1;
+    }
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
-    std::string why;
     auto rec = RecNet::create(gr, W, H, VW, VH, s, &why);
     if (!rec) {
         fprintf(stderr, "recurrent: %s\n", why.c_str());
@@ -127,10 +138,21 @@ int main(int argc, char **argv)
     }
     for (auto &p : din) CK(cudaMemcpy(p, noise.data(), inN * 2, cudaMemcpyHostToDevice));
     CK(rec->step(din[0], nullptr, dout, true, s));
-    const int iters = 300;
+    // ~2 s per timing (heavy backbones run a few hundred ms a frame)
+    CK(rec->step(din[1], nullptr, dout, false, s));
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    cudaEventRecord(e0, s);
+    CK(rec->step(din[0], nullptr, dout, false, s));
+    cudaEventRecord(e1, s);
+    cudaEventSynchronize(e1);
+    float one = 1;
+    cudaEventElapsedTime(&one, e0, e1);
+    const int iters = std::max(10, std::min(300, (int)(2000 / std::max(one, 0.01f))));
     const float t_step = time_ms(s, iters, [&](int i) { rec->step(din[i & 1], nullptr, dout, false, s); });
     const float t_look = time_ms(s, iters, [&](int i) { rec->step(din[i & 1], din[(i + 1) & 1], dout, false, s); });
-    const float t_reset = time_ms(s, 100, [&](int i) { rec->step(din[i & 1], nullptr, dout, true, s); });
+    const float t_reset = time_ms(s, std::max(10, iters / 3), [&](int i) { rec->step(din[i & 1], nullptr, dout, true, s); });
     CK(cudaGetLastError());
 
     // SISR baseline on the same kernels, at the picture size and at the padded size, graph-replayed
@@ -155,12 +177,33 @@ int main(int argc, char **argv)
         cudaGraphDestroy(g);
         return t;
     };
+    // the backbone alone (its three phases back to back, as built for the recurrent step) at the padded size
+    float t_bb = -1;
+    {
+        std::string w2;
+        auto bb = RecBackbone::create(gs, W, H, s, &w2);
+        if (bb) {
+            auto run = [&] { bb->rec_shallow(din[0], s); bb->rec_body(s); bb->rec_tail(dout, s); };
+            cudaGraph_t g;
+            cudaGraphExec_t ge;
+            cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+            run();
+            cudaStreamEndCapture(s, &g);
+            cudaGraphInstantiate(&ge, g, 0);
+            t_bb = time_ms(s, iters, [&](int) { cudaGraphLaunch(ge, s); });
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+        } else {
+            fprintf(stderr, "backbone: %s\n", w2.c_str());
+        }
+    }
     float d1 = 0, d2 = 0;
     const float t_sisr = sisr_time(VW, VH, &d1), t_sisr_pad = sisr_time(W, H, &d2);
     CK(cudaGetLastError());
     printf("\n%dx%d -> 2x (recurrent padded to %dx%d), ms per frame:\n", VW, VH, W, H);
     printf("  SISR            %7.3f (graph)  %7.3f (direct)\n", t_sisr, d1);
     printf("  SISR padded     %7.3f (graph)  %7.3f (direct)\n", t_sisr_pad, d2);
+    printf("  backbone alone  %7.3f (graph, padded, as the recurrent step builds it)\n", t_bb);
     printf("  recurrent step  %7.3f   = %.2fx SISR (serial)\n", t_step, t_step / t_sisr);
     printf("  recurrent step  %7.3f   = %.2fx SISR (lookahead: next frame's encoder + flow beside the backbone)\n", t_look, t_look / t_sisr);
     printf("  recurrent reset %7.3f   (shot start: no flow)\n", t_reset);

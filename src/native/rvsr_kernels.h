@@ -11,13 +11,14 @@
 
 namespace ajinative {
 
-// Per trunk pixel: the 2x2 average of |x_t - warp(x_anchor, 2 up(F1))| per channel (x_t, x_anchor:
-// 3 fp16 planes of an H x W frame) into B[t][off .. off + 2] (stride bs).
-cudaError_t rv_frame_occ(const float *F1, const void *xt, const void *xa, int H, int W, void *B, int bs, int off, cudaStream_t s);
-// B[t][off + c] = warp(h, F1)[c] (h: NHWC fp16 stride hs, C channels, C % 8 == 0) at h x w, zero
-// outside the valid vh x vw corner.
+// Per trunk pixel: |x_t - warp(x_anchor, 2 up(F1))| per channel (x_t, x_anchor: 3 fp16 planes of an
+// H x W frame), averaged over the pixel's 2x2 block at trunk stride 2, into B[t][off .. off + 2] (stride bs).
+cudaError_t rv_frame_occ(const float *F1, const void *xt, const void *xa, int H, int W, void *B, int bs, int off, cudaStream_t s,
+                         int stride = 2);
+// B[t][off + c] = warp(h, flow)[c] (h: NHWC fp16 stride hs, C channels, C % 8 == 0) at hh x ww, zero
+// outside the valid vh x vw corner; the flow is F1 at trunk stride 2, 2 up(F1) at stride 1.
 cudaError_t rv_warp_h(const float *F1, const void *h, int hs, int C, int hh, int ww, int vh, int vw, void *B, int bs, int off,
-                      cudaStream_t s);
+                      cudaStream_t s, int stride = 2);
 // B[t][off + c] *= sigmoid(R[t][c]) (R stride rs), C channels, M tokens.
 cudaError_t rv_reset(const void *R, int rs, void *B, int bs, int off, int C, int M, cudaStream_t s);
 // h_next[t][c] = ((1 - z) hr + z tanh(g)) * valid, z = sigmoid(GZ[t][C + c]), g = GZ[t][c], hr = B[t][off + c];

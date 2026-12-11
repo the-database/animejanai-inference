@@ -1,5 +1,5 @@
-// native/rvsr.cpp â€” see rvsr.h. Reuses TFDAT's encoder, flow decoder and feature warp
-// (tfdat_kernels), the FDAT body (fdat_body.h) and FDAT's transpose+conv upsampler.
+// native/rvsr.cpp — see rvsr.h. The flow front end reuses TFDAT's encoder, flow decoder and warps
+// (tfdat_kernels); the backbone is any native SISR family split for the wrapper (recbackbone.h).
 #include "native/rvsr.h"
 
 #include <algorithm>
@@ -9,8 +9,12 @@
 #include <memory>
 #include <vector>
 
-#include "native/fdat_body.h"
+#include "native/gconv.h"
 #include "native/img_kernels.h"
+#include "native/netres.h"
+#include "native/onnx_read.h"
+#include "native/tfm.h"
+#include "native/recbackbone.h"
 #include "native/rvsr_kernels.h"
 #include "native/tfdat_kernels.h"
 
@@ -30,8 +34,8 @@ public:
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
     }
-    // A step is ~70 launches: captured once per (parity, in, next, out, lookahead state) as a CUDA
-    // graph and replayed (reset steps and AJI_NATIVE_PROFILE run directly).
+    // A step is ~70 launches plus the backbone's: captured once per (parity, in, next, out, lookahead
+    // state) as a CUDA graph and replayed (reset steps and AJI_NATIVE_PROFILE run directly).
     cudaError_t step(const void *in, const void *next, void *out, bool reset, cudaStream_t s) override
     {
         static const bool prof = std::getenv("AJI_NATIVE_PROFILE") != nullptr;
@@ -68,21 +72,25 @@ public:
         }
         return cudaGraphLaunch(gr, s);
     }
-    int scale() const override { return 2; }
+    int scale() const override { return bb->scale(); }
     std::string describe() const override { return what; }
-    size_t device_bytes() const override { return res.bytes + body.device_bytes(); }
+    size_t device_bytes() const override { return res.bytes + bb->rec_device_bytes(); }
 
 private:
     DevRes res;
-    FdatBody body;
-    int W = 0, H = 0, VW = 0, VH = 0, C = 0, CH = 0;
-    GOp enc[6], dec3[3], dec2[3], dec1[3], first, after, up0[2], up2[2], up3;
-    TMat *rgate = nullptr, *fuse = nullptr, *gru = nullptr;
-    static constexpr int CS1 = 80, CS2 = 144, CS3 = 192, BS = 144, UPP = 128;
+    std::unique_ptr<RecBackbone> bb;
+    // W x H the frame; the trunk (the backbone's features, the hidden state) at W / ST x H / ST
+    int W = 0, H = 0, VW = 0, VH = 0, C = 0, FS = 0, CH = 0, ST = 1, HOS = 0;
+    GOp enc[6], dec3[3], dec2[3], dec1[3];
+    // the 1x1 gates over [features | hidden, occlusion], split by their two sources: the feature rows
+    // (f) and the HO rows (h, with the bias)
+    TMat *rf = nullptr, *rh = nullptr, *ff = nullptr, *fh = nullptr, *gd = nullptr, *gh = nullptr;
+    static constexpr int CS1 = 80, CS2 = 144, CS3 = 192;
     void *X[2], *C1[2], *C2[2], *C3[2], *HS[2];
     void *E1a, *E2a, *E3a, *D3a, *D3b, *D3, *D2a, *D2b, *D2, *D1a, *D1b, *D1;
     float *F3, *U2, *F2, *U1, *F1, *wsp = nullptr, *wsp2 = nullptr;
-    void *IN16, *B, *R, *X0, *GZ, *UP1, *UP2, *O16;
+    // HO: NHWC stride HOS, [0, CH) the warped (then reset) hidden state, [CH, CH + 3) the occlusion
+    void *HO, *R0, *R, *T, *X0, *GT, *GZ;
     size_t ws_floats = 0;
     int parity = 0, started = 0;
     bool ready = false;
@@ -114,19 +122,36 @@ bool cv(const Reader &rd, const std::string &name, Conv *c, float slope, int cin
     return true;
 }
 
+// A 1x1 gate over [features (C) | the rest] as two matrices: the feature rows at [0, FS) and the
+// others mapped by hmap into an HOS-row matrix carrying the bias; N columns (zero past cout).
+bool split_gate(const Reader &rd, const std::string &name, int C, int FS, const std::vector<int> &hmap, int HOS, int N, DevRes &r,
+                TMat **f, TMat **hm, int *cout, std::string *why)
+{
+    std::vector<int> map(C + hmap.size());
+    for (int i = 0; i < C; i++) map[i] = i;
+    for (size_t i = 0; i < hmap.size(); i++) map[C + i] = FS + hmap[i];
+    std::vector<float> w, b;
+    if (!conv1x1_matrix(rd, name, FS + HOS, &map, &w, &b, cout, why)) return false;
+    if (*cout > N || b.size() != (size_t)*cout) return refuse(why, name + ": shape");
+    std::vector<float> wf((size_t)FS * N, 0.f), wh((size_t)HOS * N, 0.f), bh(N, 0.f);
+    for (int k = 0; k < FS + HOS; k++)
+        for (int o = 0; o < *cout; o++) (k < FS ? wf[(size_t)k * N + o] : wh[(size_t)(k - FS) * N + o]) = w[(size_t)k * *cout + o];
+    for (int o = 0; o < *cout; o++) bh[o] = b[o];
+    *f = r.mat(wf, nullptr, FS, N);
+    *hm = r.mat(wh, &bh, HOS, N);
+    return true;
+}
+
 std::unique_ptr<RecNet> Rvsr::build(const OnnxGraph &g, int w, int h, int vw, int vh, cudaStream_t s, std::string *why)
 {
     Reader rd(g);
     rd.any_slope = true;
-    if (!rd.node("/flow_net/dec3/dec3.0/Conv") || !rd.node("/reset_gate/Conv") || !rd.node("/update_gate/Conv") ||
-        !FdatBody::present(rd, "/"))
-        return refuse(why, "not a recurrent FDAT graph"), nullptr;
+    if (!rd.node("/flow_net/dec3/dec3.0/Conv") || !rd.node("/reset_gate/Conv") || !rd.node("/update_gate/Conv"))
+        return refuse(why, "not a recurrent graph"), nullptr;
     if (w % 32 || h % 32 || w < 64 || h < 64) return refuse(why, "the recurrent model needs a frame size that is a multiple of 32"), nullptr;
     std::unique_ptr<Rvsr> f(new Rvsr);
     f->W = w;
     f->H = h;
-    f->VW = (std::min(vw, w) + 1) / 2;
-    f->VH = (std::min(vh, h) + 1) / 2;
     Conv c;
     auto G = [&](GOp &op, const Conv &cc, int cin_pad, int cout_pad) {
         op.w = f->res.gup(conv_taps(cc, nullptr), cc.b, cc.cin, cin_pad, cc.cout, cout_pad);
@@ -149,69 +174,61 @@ std::unique_ptr<RecNet> Rvsr::build(const OnnxGraph &g, int w, int h, int vw, in
         if (!cv(rd, n + ".4/Conv", &c, 0, d.ch, 2, why)) return nullptr;
         G(d.ops[2], c, d.ch, 16);
     }
-    // backbone: FDAT 2x with the pixel-unshuffle trunk (96 channels: the trunk concat layout)
-    if (!rd.node("/conv_first/conv_first.1/Conv")) return refuse(why, "recurrent backbone without the pixel-unshuffle trunk"), nullptr;
-    if (!cv(rd, "/conv_first/conv_first.1/Conv", &c, 0, 12, 0, why)) return nullptr;
-    const int C = f->C = c.cout;
-    if (C != 96) return refuse(why, "recurrent backbone channels (96 supported)"), nullptr;
-    G(f->first, c, 16, C);
-    Conv cafter, cu0, cu2, cu3;
-    if (!rd.conv("/conv_after/Conv", &cafter, why) || !rd.conv("/upsampler/upsampler.0/ConvTranspose", &cu0, why) ||
-        !rd.conv("/upsampler/upsampler.2/ConvTranspose", &cu2, why) || !rd.conv("/upsampler/upsampler.3/Conv", &cu3, why))
-        return nullptr;
-    if (cu0.cin != C || cu0.cout != C || cu2.cin != C || cu2.cout != 3 || cu3.cin != 3 || cu3.cout != 3)
-        return refuse(why, "recurrent backbone upsampler (expected transpose+conv)"), nullptr;
-    if (!f->body.parse(rd, "/", C, why)) return nullptr;
-    f->after.w = f->res.gup(conv_taps(cafter, nullptr), cafter.b, C, C, C, C);
-    for (int py = 0; py < 2; py++) {
-        std::vector<uint16_t> wt;
-        std::vector<float> bt;
-        // each output phase padded to 128 channels: the phase scatter's tiles don't split 96
-        phase_weights(cu0, 2, py, UPP, &wt, &bt);
-        f->up0[py].w = f->res.gup(wt, bt, C, C, 2 * UPP, 2 * UPP);
-        phase_weights(cu2, 2, py, 16, &wt, &bt);
-        f->up2[py].w = f->res.gup(wt, bt, C, C, 32, 32);
-    }
-    f->up3.w = f->res.gup(conv_taps(cu3, nullptr), cu3.b, 3, 16, 3, 16);
-    // the 1x1 gates over the trunk concat B: [0, 96) features, [96, 128) hidden, [128, 131) occlusion
-    std::vector<float> wm, bm, wz, bz;
-    int co = 0;
+    // the backbone: the step's x_t -> y_t without the fusion, as its own SISR graph
     {
-        // reset_gate's input order: features, occlusion, warped hidden
+        OnnxGraph sisr;
+        if (!recurrent_backbone_graph(g, &sisr, why)) return nullptr;
+        std::string bwhy;
+        f->bb = RecBackbone::create(sisr, w, h, s, &bwhy);
+        if (!f->bb) return refuse(why, "recurrent backbone: " + bwhy), nullptr;
+    }
+    RecBackbone &bb = *f->bb;
+    const int C = f->C = bb.channels(), FS = f->FS = bb.feat_stride(), ST = f->ST = bb.trunk_stride();
+    if (ST != 1 && ST != 2) return refuse(why, "recurrent backbone trunk stride"), nullptr;
+    if (FS % 16) return refuse(why, "recurrent backbone feature stride"), nullptr;
+    f->VW = ST == 2 ? (std::min(vw, w) + 1) / 2 : std::min(vw, w);
+    f->VH = ST == 2 ? (std::min(vh, h) + 1) / 2 : std::min(vh, h);
+    {
         const OnnxNode *n = rd.node("/reset_gate/Conv");
         std::vector<float> v;
         std::vector<int64_t> d;
         if (!tensor_floats(rd, n, 1, &v, &d) || d.size() != 4) return refuse(why, "reset_gate"), nullptr;
         f->CH = (int)d[0];
-        if (f->CH != 32 || d[1] != C + 3 + f->CH) return refuse(why, "reset_gate shape (32 hidden channels supported)"), nullptr;
+        if (f->CH % 8 || f->CH > 64 || d[1] != C + 3 + f->CH) return refuse(why, "reset_gate shape"), nullptr;
     }
-    const int CH = f->CH;
-    std::vector<int> map(C + 3 + CH);
-    for (int i = 0; i < C + 3 + CH; i++) map[i] = i < C ? i : i < C + 3 ? C + CH + (i - C) : C + (i - C - 3);
-    if (!conv1x1_matrix(rd, "/reset_gate/Conv", BS, &map, &wm, &bm, &co, why) || co != CH || bm.size() != (size_t)CH)
-        return refuse(why, "reset_gate (1x1 gates supported)"), nullptr;
-    f->rgate = f->res.mat(wm, &bm, BS, CH);
-    if (!conv1x1_matrix(rd, "/fuse_in/Conv", C + CH, nullptr, &wm, &bm, &co, why) || co != C || bm.size() != (size_t)C)
-        return refuse(why, "fuse_in"), nullptr;
-    f->fuse = f->res.mat(wm, &bm, C + CH, C);
-    // state_cand and update_gate as one [C + CH][2 CH] matrix: candidate, then update
-    if (!conv1x1_matrix(rd, "/state_cand/Conv", C + CH, nullptr, &wm, &bm, &co, why) || co != CH || bm.size() != (size_t)CH ||
-        !conv1x1_matrix(rd, "/update_gate/Conv", C + CH, nullptr, &wz, &bz, &co, why) || co != CH || bz.size() != (size_t)CH)
-        return refuse(why, "state_cand / update_gate"), nullptr;
+    const int CH = f->CH, HOS = f->HOS = pad16(CH + 3);
+    // reset_gate reads [features, occlusion, warped hidden]; fuse_in, state_cand and update_gate
+    // [features, reset hidden] (the deep features for the last two)
+    std::vector<int> occ_h(3 + CH), hid(CH);
+    for (int i = 0; i < 3; i++) occ_h[i] = CH + i;
+    for (int i = 0; i < CH; i++) occ_h[3 + i] = hid[i] = i;
+    int co = 0;
+    if (!split_gate(rd, "/reset_gate/Conv", C, FS, occ_h, HOS, CH, f->res, &f->rf, &f->rh, &co, why) || co != CH) return nullptr;
+    if (!split_gate(rd, "/fuse_in/Conv", C, FS, hid, HOS, FS, f->res, &f->ff, &f->fh, &co, why) || co != C) return nullptr;
     {
-        std::vector<float> wg((size_t)(C + CH) * 2 * CH), bg(2 * CH);
-        for (int k = 0; k < C + CH; k++)
+        // state_cand and update_gate as one 2 CH matrix: candidate, then update
+        std::vector<float> wm, bm, wz, bz;
+        std::vector<int> map(C + CH);
+        for (int i = 0; i < C; i++) map[i] = i;
+        for (int i = 0; i < CH; i++) map[C + i] = FS + i;
+        if (!conv1x1_matrix(rd, "/state_cand/Conv", FS + HOS, &map, &wm, &bm, &co, why) || co != CH || bm.size() != (size_t)CH ||
+            !conv1x1_matrix(rd, "/update_gate/Conv", FS + HOS, &map, &wz, &bz, &co, why) || co != CH || bz.size() != (size_t)CH)
+            return refuse(why, "state_cand / update_gate"), nullptr;
+        std::vector<float> wd((size_t)FS * 2 * CH), wh((size_t)HOS * 2 * CH), bg(2 * CH);
+        for (int k = 0; k < FS + HOS; k++)
             for (int o = 0; o < CH; o++) {
-                wg[(size_t)k * 2 * CH + o] = wm[(size_t)k * CH + o];
-                wg[(size_t)k * 2 * CH + CH + o] = wz[(size_t)k * CH + o];
+                float *row = k < FS ? &wd[(size_t)k * 2 * CH] : &wh[(size_t)(k - FS) * 2 * CH];
+                row[o] = wm[(size_t)k * CH + o];
+                row[CH + o] = wz[(size_t)k * CH + o];
             }
         for (int o = 0; o < CH; o++) bg[o] = bm[o], bg[CH + o] = bz[o];
-        f->gru = f->res.mat(wg, &bg, C + CH, 2 * CH);
+        f->gd = f->res.mat(wd, nullptr, FS, 2 * CH);
+        f->gh = f->res.mat(wh, &bg, HOS, 2 * CH);
     }
     if (f->res.failed) return refuse(why, "weight upload failed"), nullptr;
 
-    // buffers (all persistent: the model is small)
-    const size_t M1 = (size_t)(w / 2) * (h / 2), M2 = M1 / 4, M3 = M2 / 4, MT = M1;
+    // buffers (all persistent)
+    const size_t M1 = (size_t)(w / 2) * (h / 2), M2 = M1 / 4, M3 = M2 / 4, MT = (size_t)(w / ST) * (h / ST);
     DevRes &r = f->res;
     auto B = [&](size_t n, int ch) { return r.alloc(n * ch * 2); };
     auto Fl = [&](size_t n) { return (float *)r.alloc(n * 8); };
@@ -227,15 +244,14 @@ std::unique_ptr<RecNet> Rvsr::build(const OnnxGraph &g, int w, int h, int vw, in
     f->D2a = B(M2, 64); f->D2b = B(M2, 64); f->D2 = B(M2, 16);
     f->D1a = B(M1, 32); f->D1b = B(M1, 32); f->D1 = B(M1, 16);
     f->F3 = Fl(M3); f->U2 = Fl(M2); f->F2 = Fl(M2); f->U1 = Fl(M1); f->F1 = Fl(M1);
-    f->IN16 = B(MT, 16); f->B = B(MT, BS); f->R = B(MT, CH); f->X0 = B(MT, C); f->GZ = B(MT, 2 * CH);
-    f->UP1 = B(4 * MT, UPP); f->UP2 = B(16 * MT, 16); f->O16 = B(16 * MT, 16);
+    f->HO = B(MT, HOS); f->R0 = B(MT, CH); f->R = B(MT, CH); f->T = B(MT, FS); f->X0 = B(MT, FS);
+    f->GT = B(MT, 2 * CH); f->GZ = B(MT, 2 * CH);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
-    if (!f->body.setup(w / 2, h / 2, s, why)) return nullptr;
-    // kernel picks and the split-K workspace, from the steady-state step's gconvs
     if (cudaStreamCreateWithFlags(&f->side, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&f->ev_fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&f->ev_join, cudaEventDisableTiming) != cudaSuccess)
         return refuse(why, "CUDA stream setup failed"), nullptr;
+    // kernel picks and the split-K workspace, from the front end's gconvs
     std::vector<std::pair<GOp *, GConvArgs>> ops;
     f->exec(nullptr, nullptr, nullptr, 0, false, false, s, &ops);
     f->ws_floats = gworkspace_max(ops);
@@ -245,7 +261,8 @@ std::unique_ptr<RecNet> Rvsr::build(const OnnxGraph &g, int w, int h, int vw, in
     f->exec(nullptr, nullptr, nullptr, 0, false, false, s, &ops);
     if (!gprepare(ops, s, why)) return nullptr;
     if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
-    f->what = "recurrent FDAT 2x, hidden " + std::to_string(CH) + ", " + f->body.describe();
+    f->what = "recurrent " + std::to_string(bb.scale()) + "x, hidden " + std::to_string(CH) + " at trunk stride " + std::to_string(ST) +
+              ", backbone " + bb.rec_describe();
     return std::unique_ptr<RecNet>(f.release());
 }
 
@@ -253,89 +270,66 @@ cudaError_t Rvsr::exec(const void *in, const void *next, void *out, int cur, boo
                        std::vector<std::pair<GOp *, GConvArgs>> *collect)
 {
     const int prev = cur ^ 1;
-    const int wt = W / 2, ht = H / 2, MT = wt * ht;
+    const int wt = W / ST, ht = H / ST, MT = wt * ht;
     StepProf pr(s, !collect);
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) return e_; } while (0)
 #define K(x) do { if (!collect) CK(x); } while (0)
-    auto Gc = [&](GOp &op, GConvArgs a) -> cudaError_t {
-        a.ws = wsp;
-        a.ws_floats = ws_floats;
-        if (collect) {
-            collect->push_back({&op, a});
-            return cudaSuccess;
-        }
-        return glaunch(*op.w, a, op.variant, s);
-    };
-    auto off = [](void *p, int halfs) { return (void *)((uint16_t *)p + halfs); };
-    auto gemm = [&](const TMat &m, const void *a, int sa, void *o, int so, const void *add, int sadd) -> cudaError_t {
-        if (collect) return cudaSuccess;
+    auto gemm = [&](const TMat &m, const void *a, int sa, void *o, int so, const void *add1, int s1, const void *add2 = nullptr,
+                    int s2 = 0) -> cudaError_t {
         TGemm g;
         g.a = a; g.sa = sa; g.M = MT; g.out = o; g.so = so;
-        if (add) { g.add1 = add; g.s1 = sadd; }
+        if (add1) { g.add1 = add1; g.s1 = s1; }
+        if (add2) { g.add2 = add2; g.s2 = s2; }
         return tgemm(m, g, s);
     };
 
     if (!have) CK(front(in, cur, !reset, s, wsp, collect));
+    if (collect) {
+        // the lookahead's front end, for its kernel picks
+        CK(front(next, cur ^ 1, true, side, wsp2, collect));
+        return cudaSuccess;
+    }
     if (!reset) {
-        K(rv_frame_occ(F1, X[cur], X[prev], H, W, B, BS, C + CH, s));
-        K(rv_warp_h(F1, HS[prev], CH, CH, ht, wt, VH, VW, B, BS, C, s));
+        CK(rv_frame_occ(F1, X[cur], X[prev], H, W, HO, HOS, CH, s, ST));
+        CK(rv_warp_h(F1, HS[prev], CH, CH, ht, wt, VH, VW, HO, HOS, 0, s, ST));
         pr.mark(P_WARP);
     } else {
         // a new shot: no hidden state (the reset gate then has nothing to gate)
-        K(cudaMemset2DAsync(off(B, C), BS * 2, 0, (CH + 3) * 2, MT, s));
+        CK(cudaMemsetAsync(HO, 0, (size_t)MT * HOS * 2, s));
     }
     // lookahead: the next frame's encoder and flow (they don't depend on the hidden state) beside the
     // backbone; it reads X[cur] and this frame's pyramid, and overwrites the previous frame's buffers
     // and the flow, which this frame is done with
-    if (next || collect) {
-        K(cudaEventRecord(ev_fork, s));
-        K(cudaStreamWaitEvent(side, ev_fork, 0));
-        CK(front(next, cur ^ 1, true, side, wsp2, collect));
-        K(cudaEventRecord(ev_join, side));
+    if (next) {
+        CK(cudaEventRecord(ev_fork, s));
+        CK(cudaStreamWaitEvent(side, ev_fork, 0));
+        CK(front(next, cur ^ 1, true, side, wsp2, nullptr));
+        CK(cudaEventRecord(ev_join, side));
     }
-    // shallow features, gates, fusion
-    K(img_to_nhwc(X[cur], false, W, H, true, IN16, 16, s));
-    CK(Gc(first, ga(IN16, 16, ht, wt, B, BS, ht, wt)));
-    CK(gemm(*rgate, B, BS, R, CH, nullptr, 0));
-    K(rv_reset(R, CH, B, BS, C, CH, MT, s));
-    CK(gemm(*fuse, B, BS, X0, C, B, BS));
+    // shallow features; the reset gate; the fusion into the features in place (through X0)
+    CK(bb->rec_shallow(X[cur], s));
+    void *feat = bb->feat();
+    CK(gemm(*rh, HO, HOS, R0, CH, nullptr, 0));
+    CK(gemm(*rf, feat, FS, R, CH, R0, CH));
+    CK(rv_reset(R, CH, HO, HOS, 0, CH, MT, s));
+    CK(gemm(*fh, HO, HOS, T, FS, nullptr, 0));
+    CK(cudaMemcpyAsync(X0, feat, (size_t)MT * FS * 2, cudaMemcpyDeviceToDevice, s));
+    CK(gemm(*ff, X0, FS, feat, FS, T, FS, X0, FS));
     pr.mark(P_ALIGN);
-    if (!collect) CK(body.run(X0, wt, ht, s, &pr));
-    // deep features into B[0, C), the state update, the upsampler
-    {
-        GConvArgs a = ga(body.out(), C, ht, wt, B, BS, ht, wt);
-        a.r1 = X0;
-        a.r1_stride = C;
-        CK(Gc(after, a));
-    }
-    CK(gemm(*gru, B, BS, GZ, 2 * CH, nullptr, 0));
-    K(rv_gru(GZ, B, BS, C, HS[cur], CH, ht, wt, VH, VW, s));
+    CK(bb->rec_body(s));
+    // the state update from the deep features, before the tail (whose buffers may reuse theirs)
+    CK(gemm(*gh, HO, HOS, GT, 2 * CH, nullptr, 0));
+    CK(gemm(*gd, bb->deep(), FS, GZ, 2 * CH, GT, 2 * CH));
+    CK(rv_gru(GZ, HO, HOS, 0, HS[cur], CH, ht, wt, VH, VW, s));
     pr.mark(P_FUSE);
-    for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(B, BS, ht, wt, UP1, UPP, ht, wt);
-        u.R = 2;
-        u.sy = py;
-        u.act = GAct::Gelu;
-        CK(Gc(up0[py], u));
-    }
-    for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(UP1, UPP, 2 * ht, 2 * wt, UP2, 16, 2 * ht, 2 * wt);
-        u.R = 2;
-        u.sy = py;
-        CK(Gc(up2[py], u));
-    }
-    CK(Gc(up3, ga(UP2, 16, 4 * ht, 4 * wt, O16, 16, 4 * ht, 4 * wt)));
+    CK(bb->rec_tail(out, s));
     pr.mark(P_UP);
-    K(img_from_nhwc(O16, 16, 4 * wt, 4 * ht, out, false, s));
-    pr.mark(P_IO);
-    if (next) K(cudaStreamWaitEvent(s, ev_join, 0));
+    if (next) CK(cudaStreamWaitEvent(s, ev_join, 0));
 #undef K
 #undef CK
-    if (!collect) {
-        char label[48];
-        snprintf(label, sizeof(label), "rvsr %dx%d", W, H);
-        pr.report(label);
-    }
+    char label[48];
+    snprintf(label, sizeof(label), "rvsr %dx%d", W, H);
+    pr.report(label);
     return cudaSuccess;
 }
 

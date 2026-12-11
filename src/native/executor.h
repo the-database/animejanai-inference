@@ -45,7 +45,16 @@ public:
     cudaError_t run(const void *in, void *out, cudaStream_t s) const { return run(in, out, in_w(), in_h(), s); }
     // An input up to the size created for (w <= in_w(), h <= in_h(), multiples of the model's
     // pixel-unshuffle factor): the buffers and tile variants of the created size serve it.
-    cudaError_t run(const void *in, void *out, int w, int h, cudaStream_t s) const;
+    cudaError_t run(const void *in, void *out, int w, int h, cudaStream_t s) const
+    {
+        return run(in, out, w, h, s, 0, steps_.size());
+    }
+    // Steps [first, last) of the plan only (a fused gate and projection counts as its two steps; a
+    // range never splits them: the pair is the last block and conv_cat, both before the tail).
+    cudaError_t run(const void *in, void *out, int w, int h, cudaStream_t s, size_t first, size_t last) const;
+    size_t step_count() const { return steps_.size(); }
+    // A feature map's buffer (NHWC fp16, Plan::channels[id] per pixel), valid while the plan holds it.
+    void *feature(int id) const { return id >= 0 && id < (int)tensor_.size() ? tensor_[id] : nullptr; }
 
 private:
     Executor() = default;

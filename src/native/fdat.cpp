@@ -10,13 +10,14 @@
 #include "native/fdat_body.h"
 #include "native/img_kernels.h"
 #include "native/imgnet.h"
+#include "native/recbackbone.h"
 
 namespace ajinative {
 namespace {
 
 using namespace onnxread;
 
-class Fdat : public ImgNet, private FdatImageBuffers {
+class Fdat : public ImgNet, public RecBackbone, private FdatImageBuffers {
 public:
     static std::unique_ptr<ImgNet> build(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
     cudaError_t run(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s) override;
@@ -29,6 +30,19 @@ public:
         return w > 0 && h > 0 && w <= maxw && h <= maxh && (!unshuffle || (w % 2 == 0 && h % 2 == 0));
     }
 
+    // RecBackbone: the run's three phases at the built size; the shallow features in XS (also the
+    // body's residual), the deep ones in T
+    int channels() const override { return C; }
+    int feat_stride() const override { return CP; }
+    int trunk_stride() const override { return unshuffle ? 2 : 1; }
+    cudaError_t rec_shallow(const void *in, cudaStream_t s) override { return phase_run(1, in, nullptr, s); }
+    cudaError_t rec_body(cudaStream_t s) override { return phase_run(2, nullptr, nullptr, s); }
+    cudaError_t rec_tail(void *out, cudaStream_t s) override { return phase_run(4, nullptr, out, s); }
+    void *feat() override { return XS; }
+    const void *deep() override { return T; }
+    std::string rec_describe() const override { return describe(); }
+    size_t rec_device_bytes() const override { return device_bytes(); }
+
 private:
     DevRes res;
     FdatBody body;
@@ -39,6 +53,15 @@ private:
     float *wsp = nullptr;
     size_t ws_floats = 0;
     std::string what;
+    int run_phases = 7;  // of run(): 1 shallow features, 2 body, 4 upsampler
+
+    cudaError_t phase_run(int ph, const void *in, void *out, cudaStream_t s)
+    {
+        run_phases = ph;
+        const cudaError_t e = run(in, false, out, false, maxw, maxh, s);
+        run_phases = 7;
+        return e;
+    }
 
     // The gconv ops of a run around the body: [0] conv_first, then conv_after and the upsampler.
     void gplan(int bw, int bh, std::vector<std::pair<GOp *, GConvArgs>> *ops);
@@ -171,19 +194,25 @@ cudaError_t Fdat::run(const void *in, bool in_f32, void *out, bool out_f32, int 
         if (checks && !checks->workspace(step, a.ws, a.ws_floats * sizeof(float))) return cudaErrorInvalidValue;
         return glaunch(*ops[i].first->w, a, ops[i].first->variant, s);
     };
-    STEP(1);
-    CK(img_to_nhwc(in, in_f32, w, h, unshuffle, IN16, 16, s));
-    pr.mark(P_IO);
-    CK(gl(0));  // conv_first -> XS
-    pr.mark(P_CONV);
-    CK(body.run(XS, bw, bh, s, &pr));
-    CK(gl(1));  // conv_after + XS
-    pr.mark(P_CONV);
-    for (size_t i = 2; i < ops.size(); i++) CK(gl(i));
-    pr.mark(P_UP);
-    STEP(16);
-    CK(img_from_nhwc(O16, 16, 4 * bw, 4 * bh, out, out_f32, s));
-    pr.mark(P_IO);
+    if (run_phases & 1) {
+        STEP(1);
+        CK(img_to_nhwc(in, in_f32, w, h, unshuffle, IN16, 16, s));
+        pr.mark(P_IO);
+        CK(gl(0));  // conv_first -> XS
+        pr.mark(P_CONV);
+    }
+    if (run_phases & 2) {
+        CK(body.run(XS, bw, bh, s, &pr));
+        CK(gl(1));  // conv_after + XS
+        pr.mark(P_CONV);
+    }
+    if (run_phases & 4) {
+        for (size_t i = 2; i < ops.size(); i++) CK(gl(i));
+        pr.mark(P_UP);
+        STEP(16);
+        CK(img_from_nhwc(O16, 16, 4 * bw, 4 * bh, out, out_f32, s));
+        pr.mark(P_IO);
+    }
 #undef STEP
 #undef CK
     char label[48];
