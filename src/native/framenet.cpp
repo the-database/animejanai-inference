@@ -183,8 +183,8 @@ std::unique_ptr<ImgNet> build_lowered(const OnnxGraph &g, int max_w, int max_h, 
     return n;
 }
 
-std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cudaStream_t s, std::string *why,
-                                            SpanPrecision precision)
+std::unique_ptr<Executor> video_executor(const Plan &plan, int w, int h, cudaStream_t s, std::string *why, SpanPrecision precision,
+                                         std::string *what)
 {
     const bool hd = full_spanf3(plan);
     // On the RTX 3090 the 64-channel gates recover throughput with one extra feature map for distinct residuals.
@@ -200,6 +200,16 @@ std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cuda
     if (ex->packed_links()) description += ", " + std::to_string(ex->packed_links()) + " packed feature maps";
     if (reordered) description += ", FP16 alternating tile rows";
     if (fused) description += ", fused gate and projection";
+    if (what) *what = std::move(description);
+    return ex;
+}
+
+std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cudaStream_t s, std::string *why,
+                                            SpanPrecision precision)
+{
+    std::string description;
+    auto ex = video_executor(plan, w, h, s, why, precision, &description);
+    if (!ex) return nullptr;
     return std::make_unique<LoweredFrame>(std::move(ex), std::move(description));
 }
 

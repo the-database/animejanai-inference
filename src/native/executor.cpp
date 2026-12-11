@@ -205,11 +205,11 @@ bool Executor::enable_gate_projection()
     return true;
 }
 
-cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s) const
+cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s, size_t first, size_t last) const
 {
-    if (w < 1 || h < 1 || w % u_ || h % u_ || w / u_ > W_ || h / u_ > H_) return cudaErrorInvalidValue;
+    if (w < 1 || h < 1 || w % u_ || h % u_ || w / u_ > W_ || h / u_ > H_ || last > steps_.size()) return cudaErrorInvalidValue;
     const int W = w / u_, H = h / u_;
-    for (size_t i = 0; i < steps_.size(); ++i) {
+    for (size_t i = first; i < last; ++i) {
         const Step &st = steps_[i];
         cudaError_t ce;
         if (st.concat) {
