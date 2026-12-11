@@ -23,15 +23,17 @@ struct FdatPhaseLayout {
 
 struct FdatImageBuffers {
     void *IN16 = nullptr, *XS = nullptr, *T = nullptr, *U1 = nullptr, *U2 = nullptr, *O16 = nullptr;
-    void phases(FdatPhaseLayout &p, size_t m, int cp)
+    // up: the first upsampler stage's channels per output phase (cp, or cp rounded up to 64)
+    void phases(FdatPhaseLayout &p, size_t m, int cp, int up = 0)
     {
         const size_t row = m * cp * 2, rgb_map = m * 16 * 32;
+        const size_t uprow = m * (up ? up : cp) * 2;
         // G is at offset zero. T must survive G at 12 and U1 at 13. U2 must survive U1 at 14 and O16 at 15.
-        const size_t right = std::max(4 * row, rgb_map);
+        const size_t right = std::max(4 * uprow, rgb_map);
         p.cursor = 0;
         p.take(&IN16, m * 32, {{1,2}}, "IN16");
         p.cursor = 0;
-        p.take(&U1, 4 * row, {{13,14}}, "U1");
+        p.take(&U1, 4 * uprow, {{13,14}}, "U1");
         p.cursor = 0;
         p.take(&O16, rgb_map, {{15,16}}, "O16");
         p.cursor = right;

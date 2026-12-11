@@ -32,7 +32,7 @@ public:
 private:
     DevRes res;
     FdatBody body;
-    int C = 0, CP = 0, maxw = 0, maxh = 0;
+    int C = 0, CP = 0, UP = 0, maxw = 0, maxh = 0;  // UP: up0's channels per output phase
     bool unshuffle = false;
     GOp first, after, up0[2], up2[2], up3;
     LifetimeCheck *checks = LifetimeCheck::active;
@@ -53,14 +53,14 @@ void Fdat::gplan(int bw, int bh, std::vector<std::pair<GOp *, GConvArgs>> *ops)
     a.r1_stride = CP;
     ops->push_back({&after, a});
     for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(T, CP, bh, bw, U1, CP, bh, bw);
+        GConvArgs u = ga(T, CP, bh, bw, U1, UP, bh, bw);
         u.R = 2;
         u.sy = py;
         u.act = GAct::Gelu;
         ops->push_back({&up0[py], u});
     }
     for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(U1, CP, 2 * bh, 2 * bw, U2, 16, 2 * bh, 2 * bw);
+        GConvArgs u = ga(U1, UP, 2 * bh, 2 * bw, U2, 16, 2 * bh, 2 * bw);
         u.R = 2;
         u.sy = py;
         ops->push_back({&up2[py], u});
@@ -95,13 +95,15 @@ std::unique_ptr<ImgNet> Fdat::build(const OnnxGraph &g, int max_w, int max_h, cu
         return refuse(why, "FDAT upsampler shape (expected transpose+conv)"), nullptr;
     if (!f->body.parse(rd, "/", C, why)) return nullptr;
     const int CP = f->CP;
+    // the phase scatter splits each phase into 64-channel tiles: pad up0's phases to 64 (FDAT-Tiny's 96 -> 128)
+    const int UP = f->UP = (CP + 63) / 64 * 64;
     f->first.w = f->res.gup(conv_taps(cfirst, nullptr), cfirst.b, cfirst.cin, 16, C, CP);
     f->after.w = f->res.gup(conv_taps(cafter, nullptr), cafter.b, C, CP, C, CP);
     for (int py = 0; py < 2; py++) {
         std::vector<uint16_t> w;
         std::vector<float> b;
-        phase_weights(cu0, 2, py, CP, &w, &b);
-        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * CP, 2 * CP);
+        phase_weights(cu0, 2, py, UP, &w, &b);
+        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * UP, 2 * UP);
         phase_weights(cu2, 2, py, 16, &w, &b);
         f->up2[py].w = f->res.gup(w, b, C, CP, 32, 32);
     }
@@ -119,13 +121,13 @@ std::unique_ptr<ImgNet> Fdat::build(const OnnxGraph &g, int max_w, int max_h, cu
     if (f->res.failed) return refuse(why, "out of GPU memory"), nullptr;
     const bool disjoint = f->checks && f->checks->disjoint_features;
     FdatPhaseLayout count{nullptr, nullptr, disjoint};
-    f->phases(count, M, CP);
+    f->phases(count, M, CP, UP);
     f->body.image_phases(count, M);
     auto *arena = static_cast<char *>(f->res.alloc(count.high));
     if (!arena) return refuse(why, "out of GPU memory"), nullptr;
     LifetimePlan view;
     FdatPhaseLayout bound{arena, f->checks ? &view : nullptr, disjoint};
-    f->phases(bound, M, CP);
+    f->phases(bound, M, CP, UP);
     if (!f->body.setup(bw, bh, s, why, arena, &bound, f->checks)) return nullptr;
     if (f->checks) {
         if (f->checks->edit) f->checks->edit(view);
