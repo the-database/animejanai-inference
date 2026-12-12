@@ -30,6 +30,7 @@ public:
     int packed_links() const { return packed_links_; }
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
+    void hd_frame_buffers(void *(&io)[2]) const;
     ~Executor();
     Executor(const Executor &) = delete;
     Executor &operator=(const Executor &) = delete;

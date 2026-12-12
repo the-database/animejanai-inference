@@ -23,6 +23,8 @@ static_assert(!hd_span_fuses_sm(8, 0) && !hd_span_fuses_sm(9, 0));
 static_assert(hd_span_tuned_sm(8, 9) && hd_span_tuned_sm(12, 0));
 static_assert(!hd_span_tuned_sm(8, 0) && !hd_span_tuned_sm(8, 6) && !hd_span_tuned_sm(9, 0));
 
+static_assert(hd_span_reuses_rgb(120) && !hd_span_reuses_rgb(86) && !hd_span_reuses_rgb(89));
+
 static void check_cuda(cudaError_t err)
 {
     if (err != cudaSuccess) {
@@ -186,6 +188,12 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
                                     mode == "fp16" ? SpanPrecision::FP16 : SpanPrecision::Default;
     auto video = FrameNet::lowered(plan, w, h, nullptr, &why, precision);
     if (!video) { std::fprintf(stderr, "%s: %s\n", path, why.c_str()); return false; }
+    void *const *rgb = video->frame_buffers();
+    const bool expect_rgb = fuse && !fp8 && current_cuda_sm() == 120;
+    if ((rgb != nullptr) != expect_rgb || (rgb && (!rgb[0] || !rgb[1] || rgb[0] == rgb[1]))) {
+        std::fprintf(stderr, "%s [%s]: unexpected frame buffers\n", path, mode.c_str());
+        return false;
+    }
     const size_t operations = hd ? (channels == 64 ? 27 : 18) : plan.steps.size();
     const std::string label = video->describe();
     if (label.find(std::to_string(operations - size_t(fuse)) + " kernels, ") != 0 ||
@@ -293,6 +301,12 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
         if (!bit_exact("reuse")) passed = false;
         read_output(*video, actual, 0x5a);
         if (!bit_exact("video profile")) passed = false;
+        if (rgb) {
+            check_cuda(cudaMemcpy(rgb[0], input.data(), in_bytes, cudaMemcpyHostToDevice));
+            check_cuda(video->run(rgb[0], rgb[1], nullptr));
+            check_cuda(cudaMemcpy(actual.data(), rgb[1], out_bytes, cudaMemcpyDeviceToHost));
+            if (!bit_exact("shared frame buffers")) passed = false;
+        }
         if (unfused) {
             read_output(*unfused, actual, 0xff);
             if (!bit_exact("unfused")) passed = false;

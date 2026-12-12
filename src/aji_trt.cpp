@@ -185,7 +185,8 @@ struct aji_ctx {
     int scale = 0;
     int max_w = 0, max_h = 0;
 
-    void *buf[2] = {nullptr, nullptr};
+    void *owned_buf[2] = {};
+    void *const *buf = owned_buf;  // the active pair can also belong to a single native frame net
     size_t buf_bytes[2] = {};
 
     // Background engine builds (async_build): one trtexec at a time on a
@@ -605,18 +606,24 @@ void reset_chain_graphs(aji_ctx *c)
     c->update_ok = c->staged_ok = true;
 }
 
-bool ensure_buffers(aji_ctx *c, size_t first_bytes, size_t second_bytes)
+void release_owned_buffers(aji_ctx *c)
 {
-    if (first_bytes <= c->buf_bytes[0] && second_bytes <= c->buf_bytes[1] && c->buf[0] && c->buf[1])
-        return true;
-    for (auto &b : c->buf) {
-        cudaFree(b);
+    for (auto &b : c->owned_buf) {
+        if (b) cudaFree(b);
         b = nullptr;
     }
-    if (cudaMalloc(&c->buf[0], first_bytes) != cudaSuccess ||
-        cudaMalloc(&c->buf[1], second_bytes) != cudaSuccess) {
-        cudaFree(c->buf[0]);
-        c->buf[0] = nullptr;
+    c->buf_bytes[0] = c->buf_bytes[1] = 0;
+}
+
+bool ensure_buffers(aji_ctx *c, size_t first_bytes, size_t second_bytes)
+{
+    if (first_bytes <= c->buf_bytes[0] && second_bytes <= c->buf_bytes[1] && c->owned_buf[0] && c->owned_buf[1])
+        return true;
+    release_owned_buffers(c);
+    if (cudaMalloc(&c->owned_buf[0], first_bytes) != cudaSuccess ||
+        cudaMalloc(&c->owned_buf[1], second_bytes) != cudaSuccess) {
+        cudaFree(c->owned_buf[0]);
+        c->owned_buf[0] = nullptr;
         c->buf_bytes[0] = c->buf_bytes[1] = 0;
         c->set_error("cudaMalloc failed for chain buffers (%zu and %zu bytes)", first_bytes, second_bytes);
         return false;
@@ -1469,6 +1476,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
 #endif
 
     c->engines.clear();
+    c->buf = c->owned_buf;
     c->natives.clear();
     for (Step &st : c->steps)
         aji_plan_destroy(st.plan);
@@ -1870,8 +1878,13 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     const bool single_native = c->steps.size() == 1 && c->steps[0].kind == Step::NATIVE &&
                                !c->has_pre_resize && !c->rife.enabled && c->temporal.st.empty();
     const size_t first_bytes = single_native ? (size_t)3 * w * h * 2 : max_bytes;
-    if (!ensure_buffers(c, first_bytes, max_bytes))
+    void *const *shared = single_native ? c->natives[c->steps[0].engine_idx]->frame_buffers() : nullptr;
+    if (shared) {
+        release_owned_buffers(c);
+        c->buf = shared;
+    } else if (!ensure_buffers(c, first_bytes, max_bytes)) {
         return AJI_ERR_CUDA;
+    }
     if (!c->temporal.st.empty() && !setup_temporal(c))
         return AJI_ERR_CUDA;
 
@@ -3805,8 +3818,7 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
             if (ev)
                 cudaEventDestroy(ev);
         }
-        for (auto &b : c->buf)
-            cudaFree(b);
+        release_owned_buffers(c);
         for (Step &st : c->steps)
             aji_plan_destroy(st.plan);
         c->steps.clear();

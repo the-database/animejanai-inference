@@ -205,6 +205,21 @@ bool Executor::enable_gate_projection()
     return true;
 }
 
+// Only for full FP16 HD video plans. The stem is the only reader of the
+// input RGB. Its output is dead once the fused projection has completed.
+void Executor::hd_frame_buffers(void *(&io)[2]) const
+{
+    if (!fused_projection_ || uses_fp8() || !hd_span_reuses_rgb(current_cuda_sm())) return;
+    const int stem = steps_[0].dst, first = steps_[1].dst, projected = steps_.back().src;
+    if (stem < 0 || first < 0 || projected < 0 || tensor_[first] == tensor_[stem] ||
+        tensor_[projected] == tensor_[stem]) return;
+    // Each spatial feature pixel holds 48 or 64 halfs. Unshuffled RGB
+    // needs 3*2*2 on input and depth-to-space RGB needs 3*4*4 on output.
+    if (steps_[0].op.cout < 48 || steps_[1].op.cout < 12) return;
+    io[0] = tensor_[first];
+    io[1] = tensor_[stem];
+}
+
 cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s) const
 {
     if (w < 1 || h < 1 || w % u_ || h % u_ || w / u_ > W_ || h / u_ > H_) return cudaErrorInvalidValue;
