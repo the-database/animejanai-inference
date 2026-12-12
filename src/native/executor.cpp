@@ -1,11 +1,18 @@
 // native/executor.cpp — see executor.h.
 #include "native/executor.h"
 
+#include <cstdlib>
+
 #include "native/device.h"
 #include "native/layout.h"
 #include "native/span_fp8.h"
 
 namespace ajinative {
+#ifdef AJI_EXPERIMENTAL_HD_TMA
+bool span_bulk_available();
+cudaError_t span_bulk(const Conv3x3 &op, const Tensors &t, int h, int w, cudaStream_t stream,
+                      const ConcatConv1x1 *project = nullptr, const void *const *maps = nullptr);
+#endif
 namespace {
 
 bool use_hd_span_tuning()
@@ -177,6 +184,20 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
 bool Executor::enable_fp16_cache_order()
 {
     if (uses_fp8() || !use_hd_span_tuning()) return false;
+#ifdef AJI_EXPERIMENTAL_HD_TMA
+    // Only full HD FP16 video plans reach this selection. Respect forced tile variants.
+    const char *override_tile = std::getenv("AJI_NATIVE_CONV_VARIANT");
+    if (current_cuda_sm() == 120 && !(override_tile && *override_tile) && span_bulk_available()) {
+        for (size_t i = 1; i + 2 < steps_.size(); ++i) {
+            Step &st = steps_[i];
+            const auto &op = st.op;
+            if (st.concat || op.in != Input::NHWC || op.out != Output::NHWC ||
+                op.cin != op.cout || (op.cin != 48 && op.cin != 64)) continue;
+            st.bulk_copy = (op.act == Act::Relu && op.gate == Gate::None) ||
+                           (op.act == Act::None && op.gate == Gate::Tanh1x1);
+        }
+    }
+#endif
     for (size_t i = 1; i + 2 < steps_.size(); i += 2) steps_[i].op.reverse_tile_rows = true;
     return true;
 }
@@ -225,7 +246,15 @@ cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t 
                 const Step &project = steps_[++i];
                 const void *maps[4];
                 for (int j = 0; j < 4; ++j) maps[j] = ptr(project.srcs[j], in, out);
-                ce = span_gate_project(st.op, t, project.cop, maps, st.fp8_weights, H, W, s);
+#ifdef AJI_EXPERIMENTAL_HD_TMA
+                if (st.bulk_copy) ce = span_bulk(st.op, t, H, W, s, &project.cop, maps);
+                else
+#endif
+                    ce = span_gate_project(st.op, t, project.cop, maps, st.fp8_weights, H, W, s);
+#ifdef AJI_EXPERIMENTAL_HD_TMA
+            } else if (st.bulk_copy) {
+                ce = span_bulk(st.op, t, H, W, s);
+#endif
             } else if (st.fp8_weights) {
                 ce = span_fp8_run(st.op, t, st.fp8_weights, H, W, st.variant, st.packed_input, st.packed_output, s);
             } else {

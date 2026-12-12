@@ -50,7 +50,7 @@ public:
 private:
     Executor() = default;
     struct Step {
-        bool concat = false;
+        bool concat = false, bulk_copy = false;
         bool packed_input = false, packed_output = false;
         void *fp8_weights = nullptr;
         Conv3x3 op;

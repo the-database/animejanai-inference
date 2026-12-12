@@ -143,6 +143,14 @@ target_link_libraries(aji_native PRIVATE CUDA::cudart)
 # full copy of every kernel (~1.3 MB).
 set(AJI_NATIVE_CUDA_ARCHITECTURES 80-real 86-real 89-real 120-real 80-virtual
     CACHE STRING "CUDA architectures for the native kernels (src/native)")
+option(AJI_EXPERIMENTAL_HD_TMA "Enable experimental SM120 FP16 HD tensor-map copies" OFF)
+if(AJI_EXPERIMENTAL_HD_TMA)
+    if(NOT "120-real" IN_LIST AJI_NATIVE_CUDA_ARCHITECTURES AND NOT "120" IN_LIST AJI_NATIVE_CUDA_ARCHITECTURES)
+        message(FATAL_ERROR "AJI_EXPERIMENTAL_HD_TMA requires native kernels built for SM120")
+    endif()
+    target_sources(aji_native PRIVATE src/native/span_bulk.cu)
+    target_compile_definitions(aji_native PRIVATE AJI_EXPERIMENTAL_HD_TMA)
+endif()
 set_target_properties(aji_native PROPERTIES
     CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}"
     POSITION_INDEPENDENT_CODE ON
