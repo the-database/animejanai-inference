@@ -54,7 +54,10 @@ bool full_spanf3(const Plan &plan)
 // The executor at the frame size.
 class LoweredFrame : public FrameNet {
 public:
-    LoweredFrame(std::unique_ptr<Executor> e, std::string w) : ex(std::move(e)), what(std::move(w)) {}
+    LoweredFrame(std::unique_ptr<Executor> e, std::string w) : ex(std::move(e)), what(std::move(w))
+    {
+        ex->hd_frame_buffers(rgb_);
+    }
     cudaError_t run(const void *in, void *out, cudaStream_t s) override { return ex->run(in, out, s); }
     int out_w() const override { return ex->out_w(); }
     int out_h() const override { return ex->out_h(); }

@@ -30,6 +30,7 @@ public:
     int packed_links() const { return packed_links_; }
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
+    void hd_frame_buffers(void *(&io)[2]) const;
     ~Executor();
     Executor(const Executor &) = delete;
     Executor &operator=(const Executor &) = delete;
@@ -68,7 +69,7 @@ private:
     size_t bytes_ = 0, weight_bytes_ = 0;
     std::vector<void *> fp8_owned_;
     int packed_links_ = 0;
-    bool fused_projection_ = false;
+    bool fused_projection_ = false, rgb_fits_ = false;
 };
 
 }  // namespace ajinative

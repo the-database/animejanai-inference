@@ -154,6 +154,10 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
     for (size_t t = 0; t < L.buffer.size(); t++)
         if (L.buffer[t] >= 0) e->tensor_[t] = e->buffers_[L.buffer[t]];
 
+    // Check the physical slots after gate reuse, while the allocation sizes are available.
+    if (e->steps_.size() >= 2)
+        e->rgb_fits_ = L.fits_rgb(e->steps_[1].dst, e->steps_[0].dst);
+
     // tile variants from the ops' shapes
     const bool tune_packed_tiles = e->packed_links_ && use_hd_span_tuning();
     int body_index = 0;
@@ -204,6 +208,32 @@ bool Executor::enable_gate_projection()
     tail.src = gate.dst;
     fused_projection_ = true;
     return true;
+}
+
+// Only for full FP16 HD video plans. The stem is the only reader of the
+// input RGB. Its output is dead once the fused projection has completed.
+void Executor::hd_frame_buffers(void *(&io)[2]) const
+{
+    if (!fused_projection_ || uses_fp8() || !rgb_fits_) return;
+    // The first ReLU overwrites the RGB input. Later reads of the new feature in
+    // that same slot are fine, but no later operation may read the original RGB.
+    if (steps_.front().src != kModelInput) return;
+    for (size_t i = 1; i < steps_.size(); ++i) {
+        const Step &st = steps_[i];
+        if (st.src == kModelInput || st.resid == kModelInput) return;
+        if (st.concat)
+            for (int j = 0; j < st.cop.nsrc; ++j)
+                if (st.srcs[j] == kModelInput) return;
+    }
+
+    // Only the tail may follow the fused projection. It writes RGB over the stem,
+    // so neither a skip connection nor an alias of the stem may feed it.
+    const Step &tail = steps_.back();
+    const int stem = steps_[0].dst, first = steps_[1].dst;
+    if (!steps_[steps_.size() - 2].concat || tail.concat || tail.resid != -1 || tail.src < 0 ||
+        tensor_[first] == tensor_[stem] || tensor_[tail.src] == tensor_[stem]) return;
+    io[0] = tensor_[first];
+    io[1] = tensor_[stem];
 }
 
 cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s) const

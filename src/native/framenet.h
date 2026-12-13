@@ -36,6 +36,9 @@ public:
     virtual std::string describe() const = 0;
     virtual size_t device_bytes() const = 0;
 
+    // Optional non-owning input/output pair, valid for this frame net's lifetime.
+    void *const *frame_buffers() const { return rgb_[0] ? rgb_ : nullptr; }
+
     // Null with *why on refusal; the caller then uses TensorRT. s must not be capturing.
     static std::unique_ptr<FrameNet> lowered(const Plan &plan, int w, int h, cudaStream_t s, std::string *why,
                                              SpanPrecision precision = SpanPrecision::Default);
@@ -43,6 +46,8 @@ public:
     // (another size may work) rather than the model.
     static std::unique_ptr<FrameNet> image(const OnnxGraph &g, int w, int h, cudaStream_t s, std::string *why,
                                            bool *size_only = nullptr);
+protected:
+    void *rgb_[2] = {};
 };
 
 }  // namespace ajinative
