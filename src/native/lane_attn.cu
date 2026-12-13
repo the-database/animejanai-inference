@@ -12,11 +12,13 @@ namespace {
 __device__ __forceinline__ uint32_t h2u(half2 h) { return *reinterpret_cast<uint32_t *>(&h); }
 __device__ __forceinline__ half2 u2h(uint32_t u) { return *reinterpret_cast<half2 *>(&u); }
 // sigmoid of two gate logits in fp16 (exp2 and rcp in half2; the gated output is stored as fp16 anyway)
+// sigmoid(g) = (tanh(g / 2) + 1) / 2: one MUFU an element (exp and reciprocal: two)
 __device__ __forceinline__ half2 sigm2(half2 g)
 {
-    uint32_t e;
-    asm("ex2.approx.f16x2 %0, %1;" : "=r"(e) : "r"(h2u(__hmul2(g, __float2half2_rn(-1.4426950408889634f)))));
-    return h2rcp(__hadd2(__float2half2_rn(1.f), u2h(e)));
+    const half2 hf = __float2half2_rn(0.5f);
+    uint32_t t;
+    asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(h2u(__hmul2(g, hf))));
+    return __hfma2(u2h(t), hf, hf);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
