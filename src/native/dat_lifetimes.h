@@ -9,7 +9,7 @@ struct DatBuffers {
     float *S = nullptr, *GIN = nullptr;
 
     // Both attention branches finish reading QKV at 13. Step 14 mixes AT and CX.
-    void declare(LifetimePlan &lt, size_t M, int CP, int QS, int FS)
+    void declare(LifetimePlan &lt, size_t M, int CP, int QS, int FS, int nup = 2)
     {
         lt.add(&IN16, M * 32, {{1, 2}});
         lt.add(&XF, M * CP * 2, {{2, 31}});
@@ -29,7 +29,7 @@ struct DatBuffers {
         lt.add(&TT, M * CP * 2, {{31, 32}});
         lt.add(&U0, M * 64 * 2, {{32, 33}});
         lt.add(&V1, 4 * M * 64 * 2, {{33, 34}});
-        lt.add(&V2, 16 * M * 64 * 2, {{34, 35}});
+        lt.add(&V2, (nup == 2 ? 16 : 1) * M * 64 * 2, {{34, 35}});  // 2x: unused
         lt.add(&O16, 16 * M * 16 * 2, {{35, 36}});
     }
 };

@@ -133,7 +133,7 @@ set_target_properties(aji_trt_common PROPERTIES
 
 # Native tensor-core kernels and their ONNX lowering/executor (src/native), linked into both
 # TensorRT backends (used with [global] native=on) and the native tests.
-add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
+add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/rvsr.cpp src/native/rvsr_kernels.cu src/native/recbackbone.cpp src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
     ${AJI_NATIVE_HOST_SOURCES} src/native/executor.cpp src/native/framenet.cpp)
 target_include_directories(aji_native PRIVATE src)
 target_link_libraries(aji_native PRIVATE CUDA::cudart)
@@ -535,6 +535,14 @@ target_link_libraries(aji_native_gate_reuse_test PRIVATE CUDA::cudart)
 add_executable(aji_native_tfm_test sanity/native_tfm_test.cu $<TARGET_OBJECTS:aji_native>)
 target_include_directories(aji_native_tfm_test PRIVATE src)
 target_link_libraries(aji_native_tfm_test PRIVATE CUDA::cudart)
+# The native recurrent model against a reference, and its step time against the SISR backbone (on request).
+add_executable(aji_native_rvsr_bench EXCLUDE_FROM_ALL sanity/native_rvsr_bench.cu $<TARGET_OBJECTS:aji_native>)
+target_include_directories(aji_native_rvsr_bench PRIVATE src)
+target_link_libraries(aji_native_rvsr_bench PRIVATE CUDA::cudart)
+# What the recurrent wrapper would cost around any native SISR backbone (on request).
+add_executable(aji_native_recurrent_cost_bench EXCLUDE_FROM_ALL sanity/native_recurrent_cost_bench.cu $<TARGET_OBJECTS:aji_native>)
+target_include_directories(aji_native_recurrent_cost_bench PRIVATE src)
+target_link_libraries(aji_native_recurrent_cost_bench PRIVATE CUDA::cudart)
 add_executable(aji_native_gconv_test sanity/native_gconv_test.cu $<TARGET_OBJECTS:aji_native>)
 target_include_directories(aji_native_gconv_test PRIVATE src)
 target_link_libraries(aji_native_gconv_test PRIVATE CUDA::cudart)

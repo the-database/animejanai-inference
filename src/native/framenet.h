@@ -27,6 +27,13 @@ namespace ajinative {
 struct OnnxGraph;
 struct Plan;
 
+class Executor;
+
+// The executor the video path runs a lowered plan on (FrameNet::lowered), tuned as it tunes it;
+// *what (if given) its description.
+std::unique_ptr<Executor> video_executor(const Plan &plan, int w, int h, cudaStream_t s, std::string *why,
+                                         SpanPrecision precision = SpanPrecision::Default, std::string *what = nullptr);
+
 class FrameNet {
 public:
     virtual ~FrameNet() = default;
