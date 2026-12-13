@@ -214,8 +214,23 @@ bool Executor::enable_gate_projection()
 void Executor::hd_frame_buffers(void *(&io)[2]) const
 {
     if (!fused_projection_ || uses_fp8() || !rgb_fits_) return;
-    const int stem = steps_[0].dst, first = steps_[1].dst, projected = steps_.back().src;
-    if (projected < 0 || tensor_[first] == tensor_[stem] || tensor_[projected] == tensor_[stem]) return;
+    // The first ReLU overwrites the RGB input. Later reads of the new feature in
+    // that same slot are fine, but no later operation may read the original RGB.
+    if (steps_.front().src != kModelInput) return;
+    for (size_t i = 1; i < steps_.size(); ++i) {
+        const Step &st = steps_[i];
+        if (st.src == kModelInput || st.resid == kModelInput) return;
+        if (st.concat)
+            for (int j = 0; j < st.cop.nsrc; ++j)
+                if (st.srcs[j] == kModelInput) return;
+    }
+
+    // Only the tail may follow the fused projection. It writes RGB over the stem,
+    // so neither a skip connection nor an alias of the stem may feed it.
+    const Step &tail = steps_.back();
+    const int stem = steps_[0].dst, first = steps_[1].dst;
+    if (!steps_[steps_.size() - 2].concat || tail.concat || tail.resid != -1 || tail.src < 0 ||
+        tensor_[first] == tensor_[stem] || tensor_[tail.src] == tensor_[stem]) return;
     io[0] = tensor_[first];
     io[1] = tensor_[stem];
 }

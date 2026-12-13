@@ -159,6 +159,28 @@ static bool check_gate_launches(const Plan &plan, const std::vector<cudaKernelNo
     return true;
 }
 
+// Probe the sharing decision only. Never execute a plan with a fabricated skip.
+static bool check_rgb_lifetimes(Plan plan)
+{
+    std::string why;
+    const auto refuses = [&](bool require_fusion) {
+        auto ex = Executor::create(plan, 32, 32, nullptr, &why);
+        if (!ex) return false;
+        if (!ex->enable_gate_projection()) return !require_fusion;
+        void *pair[2] = {};
+        ex->hd_frame_buffers(pair);
+        return !pair[0] && !pair[1];
+    };
+    // A body skip can still pass the projection checks but reads overwritten input.
+    const int residual = plan.steps[3].resid;
+    plan.steps[3].resid = kModelInput;
+    if (!refuses(true)) return false;
+    plan.steps[3].resid = residual;
+    // A tail skip from the stem must block either fusion or sharing.
+    plan.steps.back().resid = plan.steps.front().dst;
+    return refuses(false);
+}
+
 static bool compare(const char *path, int channels, Gate gate, const std::string &mode, bool expect_tuning, bool expect_fusion)
 {
     // Use more CTAs than can run at once so a later CTA can still need a neighbor's source
@@ -192,6 +214,10 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
         std::fprintf(stderr, "%s [%s]: unexpected frame buffers\n", path, mode.c_str());
         return false;
     }
+    if (rgb && !check_rgb_lifetimes(plan)) {
+        std::fprintf(stderr, "%s [%s]: unsafe frame buffer lifetime accepted\n", path, mode.c_str());
+        return false;
+    }
     const size_t operations = hd ? (channels == 64 ? 27 : 18) : plan.steps.size();
     const std::string label = video->describe();
     if (label.find(std::to_string(operations - size_t(fuse)) + " kernels, ") != 0 ||
@@ -210,8 +236,10 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
         std::fprintf(stderr, "%s [%s]: %s\n", path, mode.c_str(), why.c_str());
         return false;
     }
-    // The production 64-channel SM86 video path has one more full FP16 map than the in-place executor.
-    const bool separate_video = hd && channels == 64 && current_cuda_sm() == 86;
+    // SM86 Balanced requires a separate residual map. When exercising that layout
+    // on another GPU, also require its read-only gate launches below.
+    const bool separate_video = hd && channels == 64 && (current_cuda_sm() == 86 ||
+        (fuse && !fp8 && video->device_bytes() == reference->device_bytes()));
     if (video->device_bytes() != (separate_video ? reference : candidate)->device_bytes()) {
         std::fprintf(stderr, "%s [%s]: unexpected video feature allocation\n", path, mode.c_str());
         return false;
