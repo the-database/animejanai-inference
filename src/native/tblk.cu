@@ -162,7 +162,7 @@ struct Acc<true> {
 // last) LayerNormed. A16: fp16 accumulation (full tensor rate on GeForce; fp32 sums run at half).
 // 8 warps, 16 tokens each.
 template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
-__global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
+__global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(BlkP p)
 {
 #if TBLK_OK
     constexpr int CH = KT * 128, N1 = PRE ? KT / 4 : 0, NCH = N1 + NC2;  // uint4 per chunk; chunks
