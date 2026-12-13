@@ -38,6 +38,10 @@ struct TBlk {
     // fp16 accumulation: the tensor cores' full rate on GeForce, where fp32 sums run at half (FlashRelay's own
     // TensorRT plugins accumulate in fp16)
     bool acc16 = false;
+    // without w1 and ln_g: a plain GEMM, out = (x - asub) W2 + b2 (+ add1), asub [M][sx] fp16 or null, add1
+    // [M][s1] fp16 or null (may be out)
+    const void *asub = nullptr, *add1 = nullptr;
+    int s1 = 0;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.

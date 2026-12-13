@@ -36,6 +36,8 @@ struct BlkP {
     const float *og, *ob;
     float oeps;
     int oc0;
+    const half *asub, *add1;
+    int s1;
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -63,6 +65,11 @@ __device__ __forceinline__ float2 unpack2(uint32_t u)
 }
 __device__ __forceinline__ uint4 ld128(const half *p, bool ok) { return ok ? *reinterpret_cast<const uint4 *>(p) : make_uint4(0u, 0u, 0u, 0u); }
 __device__ __forceinline__ void st128(half *p, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { *reinterpret_cast<uint4 *>(p) = make_uint4(a, b, c, d); }
+__device__ __forceinline__ uint32_t h2sub(uint32_t a, uint32_t b)
+{
+    const half2 d = __hsub2(*reinterpret_cast<const half2 *>(&a), *reinterpret_cast<const half2 *>(&b));
+    return *reinterpret_cast<const uint32_t *>(&d);
+}
 __device__ __forceinline__ uint32_t comp(const uint4 &u, int q) { return q == 0 ? u.x : q == 1 ? u.y : q == 2 ? u.z : u.w; }
 // 16-byte I/O: in every 32 columns, the fragments' logical column 8q + 2t + e (n8 tile q, lane t of a quad)
 // is the physical column 8t + 2q + e, so a lane's values of 4 tiles are 16 contiguous bytes. tblk_mat
@@ -188,6 +195,18 @@ __global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
             a[2 * m][0] = u0.x, a[2 * m][2] = u0.y, a[2 * m + 1][0] = u0.z, a[2 * m + 1][2] = u0.w;
             a[2 * m][1] = u1.x, a[2 * m][3] = u1.y, a[2 * m + 1][1] = u1.z, a[2 * m + 1][3] = u1.w;
         }
+        if (!PRE && p.asub) {
+#pragma unroll
+            for (int m = 0; m < KT / 2; m++) {
+                const uint4 u0 = ld128(p.asub + (size_t)(v0 ? r0 : 0) * p.sx + 8 * t + 32 * m, v0), u1 = ld128(p.asub + (size_t)(v1 ? r1 : 0) * p.sx + 8 * t + 32 * m, v1);
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint32_t &d0 = a[2 * m + (q >> 1)][(q & 1) * 2], &d1 = a[2 * m + (q >> 1)][(q & 1) * 2 + 1];
+                    d0 = h2sub(d0, comp(u0, q));
+                    d1 = h2sub(d1, comp(u1, q));
+                }
+            }
+        }
         if (PRE && p.gate) {
             uint32_t gg[KT][4];
             const half *g0 = p.gate + (size_t)(v0 ? r0 : 0) * p.sg + 8 * t, *g1 = p.gate + (size_t)(v1 ? r1 : 0) * p.sg + 8 * t;
@@ -217,7 +236,7 @@ __global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
                 xr[(4 * m + q) % (PRE ? KT * 2 : 1)][1] = comp(u1, q);
             }
         }
-    if (!PRE) ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
+    if (!PRE && p.lg) ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
     Acc<A16> z[PRE ? KT * 2 : 1];  // the pre-GEMM's output, n8 tile by n8 tile
     uint32_t h[NH ? NH * 8 : 1][2];  // the held output chunks (fp16 pairs, rows g and g + 8)
 #pragma unroll
@@ -264,6 +283,13 @@ __global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
         }
         const int j = c - N1;
         uint32_t st[8][2];
+        uint4 ad[2][2];  // the fp16 residual's 16-byte chunks (rows g, g + 8) in this chunk's two 32-column halves
+        if (!PRE && p.add1)
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+                ad[m][0] = ld128(p.add1 + (size_t)(v0 ? r0 : 0) * p.s1 + j * 64 + 32 * m + 8 * t, v0);
+                ad[m][1] = ld128(p.add1 + (size_t)(v1 ? r1 : 0) * p.s1 + j * 64 + 32 * m + 8 * t, v1);
+            }
 #pragma unroll
         for (int n = 0; n < 8; n++) {
             const int col = j * 64 + n * 8 + 2 * t;
@@ -271,6 +297,10 @@ __global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
             float e[4];
             acc[n].get(e);
             e[0] += bb0, e[1] += bb1, e[2] += bb0, e[3] += bb1;
+            if (!PRE && p.add1) {
+                const float2 q0 = unpack2(comp(ad[n >> 2][0], n & 3)), q1 = unpack2(comp(ad[n >> 2][1], n & 3));
+                e[0] += q0.x, e[1] += q0.y, e[2] += q1.x, e[3] += q1.y;
+            }
             if (ACT == 1)
 #pragma unroll
                 for (int q = 0; q < 4; q++) e[q] = gelu(e[q]);
@@ -359,7 +389,10 @@ bool tblk_permute(float *w, float *bias, int K, int N)
 
 cudaError_t tblk(const TBlk &b, cudaStream_t s)
 {
-    if (!b.w2 || !b.x || !b.out || !b.ln_g || !b.ln_b || b.M < 1) return cudaErrorInvalidValue;
+    const bool plain = !b.w1 && !b.ln_g;  // a plain GEMM (asub, add1)
+    if (!b.w2 || !b.x || !b.out || (!plain && !b.ln_b) || b.M < 1) return cudaErrorInvalidValue;
+    if ((b.asub || b.add1) && (!plain || b.oln_g || ((uintptr_t)b.asub | (uintptr_t)b.add1) % 16 || (b.add1 && (b.s1 % 8 || b.s1 < b.w2->Npad))))
+        return cudaErrorNotSupported;
     const TMat &w2 = *b.w2;
     const int kt = w2.Kpad / 16, nc2 = w2.Npad / 64;
     if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1 | (uintptr_t)b.gate) % 16 || b.sx < w2.Kpad || b.so < w2.Npad || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
@@ -373,7 +406,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, (const half *)b.gate, b.sg, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
-           b.oln_eps, b.oln_c0};
+           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1};
     const bool pre = b.w1 != nullptr;
     // FlashRelay's (128 channels): qkvg (448), the crossing's projection (128), projection + FFN up (256, gate half normalised)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
