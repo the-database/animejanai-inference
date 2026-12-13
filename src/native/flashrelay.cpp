@@ -107,7 +107,7 @@ private:
     DevRes res;
     int maxw = 0, maxh = 0;
     std::string what;
-    float *stem_w = nullptr, *stem_b = nullptr, *mean = nullptr;
+    StemW stem;  // the stem's weights, a kernel parameter
     GOp stem_pack, mid_g5, conv_g5, conv_after, tail_unpack, tail_mix, tail_last, side_tap, in_conv, out_conv;
     std::vector<std::vector<Blk>> groups;
     GOp gmid[5], gconv[5];
@@ -327,10 +327,10 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     Loader L{rd, r, why};
     std::vector<float> v, v2;
     if (!L.get("stem_full.weight", {16, 3, 3, 3}, &v) || !L.get("stem_full.bias", {16}, &v2)) return nullptr;
-    f->stem_w = r.dfl(v, v.size());
-    f->stem_b = r.dfl(v2, 16);
+    std::copy(v.begin(), v.end(), f->stem.w);
+    std::copy(v2.begin(), v2.end(), f->stem.b);
     if (!L.get("mean", {1, 3, 1, 1}, &v)) return nullptr;
-    f->mean = r.dfl(v, 3);
+    std::copy(v.begin(), v.end(), f->stem.m);
     if (!L.conv("stem_pack", 76, C, 80, C, &f->stem_pack)) return nullptr;
     f->groups.resize(5);
     for (int gi = 0; gi < 5; gi++) {
@@ -695,8 +695,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
 
     // 1-3: stem and the two packed streams
     void *xs = XA, *xo = XB;
-    K(fr_stem(in, in_f32, w_in, h_in, Wp, Hp, stem_w, stem_b, mean, XF, s));
-    K(fr_pack(XF, Wp, Hp, P00, P11, s));
+    K(fr_stem_pack(in, in_f32, w_in, h_in, Wp, Hp, stem, XF, P00, P11, s));
     CK(conv16(stem_pack, P00, 80, FIRST, C, h, w, GAct::None));
     CK(conv16(stem_pack, P11, 80, SS, C, h, w, GAct::None));
     pr.mark(P_CONV);

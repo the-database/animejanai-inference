@@ -13,12 +13,13 @@
 namespace ajinative {
 
 // xf [Hp*Wp][32] fp16: 0..2 x - mean, 16..31 gelu(conv3x3(x - mean)) (zero padded: "full"), the rest zero. x: the NCHW
-// input (w x h) reflect-padded to Wp x Hp. wf: [16][3][3][3] (OIHW), bf [16], mean [3] (device floats).
-cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const float *wf, const float *bf, const float *mean, void *xf,
-                    cudaStream_t s);
-// The two pixel-unshuffled 19-channel streams, [h*w][80] fp16 (76 used): origin (0, 0) and origin (1, 1) (the LR
-// map shifted by one pixel, its last row / column reflected).
-cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaStream_t s);
+// input (w x h) reflect-padded to Wp x Hp. w: [16][3][3][3] (OIHW), b [16], m: the mean [3] (host floats, passed by value).
+// and from it, in the same pass, the two pixel-unshuffled 19-channel streams, [h*w][80] fp16 (76 used): origin (0, 0)
+// and origin (1, 1) (the LR map shifted by one pixel, its last row / column reflected). Wp, Hp even.
+struct StemW {
+    float w[432], b[16], m[3];
+};
+cudaError_t fr_stem_pack(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const StemW &sw, void *xf, void *p00, void *p11, cudaStream_t s);
 // ss ([M][128], fp32 or fp16) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
 cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16, int w, int h, cudaStream_t s);
 // dst[Y][X][c] (LR, c < C) = depth-to-space(src) moved by (1, 1), the top row and left column from base[Y][X][c];

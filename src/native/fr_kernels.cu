@@ -26,11 +26,10 @@ __device__ __forceinline__ float ldin(const void *in, bool f32, size_t i) { retu
 
 unsigned blocks(long long n, int b) { return (unsigned)((n + b - 1) / b); }
 
-__global__ void k_stem(const void *in, bool f32, int w, int h, int Wp, int Hp, const float *wf, const float *bf, const float *mean, half *xf)
+// the stem at pixel (Y, X) of the padded map: channels 0..2 the mean-subtracted input, 3..15 zero, 16..31
+// gelu(conv3x3); four 16-byte chunks. The weights are a kernel parameter: constant-bank operands of the FMAs.
+__device__ __forceinline__ void stem_px(const void *in, bool f32, int w, int h, int Wp, int Hp, const StemW &sw, int Y, int X, uint4 *d)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= Wp * Hp) return;
-    const int Y = i / Wp, X = i % Wp;
     const size_t plane = (size_t)w * h;
     float f[3][3][3];
 #pragma unroll
@@ -41,7 +40,7 @@ __global__ void k_stem(const void *in, bool f32, int w, int h, int Wp, int Hp, c
             const bool ok = y >= 0 && y < Hp && x >= 0 && x < Wp;
             const size_t px = ok ? (size_t)mref(y, h) * w + mref(x, w) : 0;
 #pragma unroll
-            for (int c = 0; c < 3; c++) f[c][ky][kx] = ok ? ldin(in, f32, c * plane + px) - __ldg(mean + c) : 0.f;
+            for (int c = 0; c < 3; c++) f[c][ky][kx] = ok ? ldin(in, f32, c * plane + px) - sw.m[c] : 0.f;
         }
     __align__(16) half o[32];
 #pragma unroll
@@ -50,54 +49,68 @@ __global__ void k_stem(const void *in, bool f32, int w, int h, int Wp, int Hp, c
     for (int c = 0; c < 3; c++) o[c] = __float2half(f[c][1][1]);
 #pragma unroll
     for (int oc = 0; oc < 16; oc++) {
-        float a = __ldg(bf + oc);
+        float a = sw.b[oc];
 #pragma unroll
         for (int c = 0; c < 3; c++)
 #pragma unroll
-            for (int k = 0; k < 9; k++) a += __ldg(wf + (oc * 3 + c) * 9 + k) * f[c][k / 3][k % 3];
+            for (int k = 0; k < 9; k++) a += sw.w[(oc * 3 + c) * 9 + k] * f[c][k / 3][k % 3];
         o[16 + oc] = __float2half(gelu(a));
     }
-    uint4 *d = reinterpret_cast<uint4 *>(xf + (size_t)i * 32);
 #pragma unroll
     for (int q = 0; q < 4; q++) d[q] = reinterpret_cast<const uint4 *>(o)[q];
 }
 
-__global__ void k_pack(const half *xf, int Wp, int Hp, half *p00, half *p11)
+// The stem and the two packed streams in one pass: a block's 8 x 16 LR tokens are a 16 x 32 pixel tile of the stem,
+// computed with one more row and column (p11's) into shared memory; xf is written for the tile's own pixels, and
+// p00 / p11 are packed from shared memory. Token (ti, tk)'s out channel c * 4 + q (q = dy * 2 + dx) of p00 is xf
+// channel sc(c) at (2ti + dy, 2tk + dx), of p11 one more down and right (clamped back by 2 past the end); sc: 0..2
+// then 16..31.
+constexpr int SP_TY = 8, SP_TX = 16, SP_PY = 2 * SP_TY + 1, SP_PX = 2 * SP_TX + 1;
+__global__ void __launch_bounds__(128) k_stem_pack(const void *in, bool f32, int w, int h, int Wp, int Hp, const __grid_constant__ StemW sw, half *xf,
+                                                   half *p00, half *p11)
 {
-    const int w = Wp / 2, h = Hp / 2, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= w * h) return;
-    const int ti = i / w, tk = i % w;
-    // out channel c * 4 + q (q = dy * 2 + dx) of p00 reads xf channel sc(c) at (2ti + dy, 2tk + dx), p11 at one more
-    // down and right (clamped back by 2 past the end); sc: 0..2 then 16..31
-    uint32_t a[40], b[40];
+    __shared__ uint2 st[SP_PY * SP_PX * 5];  // per pixel the 19 used channels (0..2, 16..31) and a zero
+    const int ty0 = blockIdx.y * SP_TY, tx0 = blockIdx.x * SP_TX, Y0 = 2 * ty0, X0 = 2 * tx0;
+    for (int pi = threadIdx.x; pi < SP_PY * SP_PX; pi += 128) {
+        const int ly = pi / SP_PX, lx = pi % SP_PX, Y = Y0 + ly, X = X0 + lx;
+        if (Y >= Hp || X >= Wp) continue;
+        uint4 d[4];
+        stem_px(in, f32, w, h, Wp, Hp, sw, Y, X, d);
+        st[pi * 5] = make_uint2(d[0].x, (d[0].y & 0xffffu) | (d[2].x << 16));
+        st[pi * 5 + 1] = make_uint2(__funnelshift_r(d[2].x, d[2].y, 16), __funnelshift_r(d[2].y, d[2].z, 16));
+        st[pi * 5 + 2] = make_uint2(__funnelshift_r(d[2].z, d[2].w, 16), __funnelshift_r(d[2].w, d[3].x, 16));
+        st[pi * 5 + 3] = make_uint2(__funnelshift_r(d[3].x, d[3].y, 16), __funnelshift_r(d[3].y, d[3].z, 16));
+        st[pi * 5 + 4] = make_uint2(__funnelshift_r(d[3].z, d[3].w, 16), d[3].w >> 16);
+        if (ly < 2 * SP_TY && lx < 2 * SP_TX) {
+            uint4 *g = reinterpret_cast<uint4 *>(xf + ((size_t)Y * Wp + X) * 32);
 #pragma unroll
-    for (int q = 0; q < 4; q++) {
-        const int dy = q >> 1, dx = q & 1;
-        const int Y0 = 2 * ti + dy, X0 = 2 * tk + dx;
-        int Y1 = Y0 + 1, X1 = X0 + 1;
-        if (Y1 >= Hp) Y1 = Hp - 2;
-        if (X1 >= Wp) X1 = Wp - 2;
-        const uint4 *r0 = reinterpret_cast<const uint4 *>(xf + ((size_t)Y0 * Wp + X0) * 32), *r1 = reinterpret_cast<const uint4 *>(xf + ((size_t)Y1 * Wp + X1) * 32);
-        const uint4 u00 = __ldg(r0), u02 = __ldg(r0 + 2), u03 = __ldg(r0 + 3), u10 = __ldg(r1), u12 = __ldg(r1 + 2), u13 = __ldg(r1 + 3);
-        const uint32_t f0[12] = {u00.x, u00.y, u02.x, u02.y, u02.z, u02.w, u03.x, u03.y, u03.z, u03.w, 0u, 0u};
-        const uint32_t f1[12] = {u10.x, u10.y, u12.x, u12.y, u12.z, u12.w, u13.x, u13.y, u13.z, u13.w, 0u, 0u};
-#pragma unroll
-        for (int c = 0; c < 19; c++) {
-            const int sc = c < 3 ? c : c + 13;  // half index within xf's 32 channels
-            const int wi = sc < 4 ? sc >> 1 : 2 + ((sc - 16) >> 1), hi = sc & 1;
-            const uint32_t va = (f0[wi] >> (16 * hi)) & 0xffffu, vb = (f1[wi] >> (16 * hi)) & 0xffffu;
-            const int o = c * 4 + q;
-            if (q == 0 && (o & 1) == 0) a[o >> 1] = va, b[o >> 1] = vb;
-            else if ((o & 1) == 0) a[o >> 1] = (a[o >> 1] & 0xffff0000u) | va, b[o >> 1] = (b[o >> 1] & 0xffff0000u) | vb;
-            else a[o >> 1] = (a[o >> 1] & 0xffffu) | (va << 16), b[o >> 1] = (b[o >> 1] & 0xffffu) | (vb << 16);
+            for (int q = 0; q < 4; q++) g[q] = d[q];
         }
     }
-    a[38] = a[39] = b[38] = b[39] = 0u;
-    uint4 *da = reinterpret_cast<uint4 *>(p00 + (size_t)i * 80), *db = reinterpret_cast<uint4 *>(p11 + (size_t)i * 80);
+    __syncthreads();
+    // the outputs a 16-byte chunk at a time (consecutive threads, consecutive chunks of a token's row): chunk k of a
+    // token is out channels 8k..8k+7, channel o = c * 4 + q from stem channel sc(c) at the token's pixel q (p11:
+    // one down and right, clamped)
+    const int lw = Wp / 2, lh = Hp / 2;
+    const half *sh = reinterpret_cast<const half *>(st);
+    for (int idx = threadIdx.x; idx < 2 * SP_TY * SP_TX * 10; idx += 128) {
+        const int b11 = idx >= SP_TY * SP_TX * 10, r = idx - b11 * SP_TY * SP_TX * 10, tok = r / 10, k = r % 10;
+        const int ti = ty0 + tok / SP_TX, tk = tx0 + tok % SP_TX;
+        if (ti >= lh || tk >= lw) continue;
+        __align__(16) half o[8];
 #pragma unroll
-    for (int q = 0; q < 10; q++) {
-        da[q] = make_uint4(a[4 * q], a[4 * q + 1], a[4 * q + 2], a[4 * q + 3]);
-        db[q] = make_uint4(b[4 * q], b[4 * q + 1], b[4 * q + 2], b[4 * q + 3]);
+        for (int e = 0; e < 8; e++) {
+            const int oc = k * 8 + e, c = oc >> 2, q = oc & 3;
+            if (c >= 19) {
+                o[e] = __float2half(0.f);
+                continue;
+            }
+            int Y = 2 * ti + (q >> 1) + b11, X = 2 * tk + (q & 1) + b11;
+            if (Y >= Hp) Y = Hp - 2;
+            if (X >= Wp) X = Wp - 2;
+            o[e] = sh[((Y - Y0) * SP_PX + (X - X0)) * 20 + c];
+        }
+        *reinterpret_cast<uint4 *>((b11 ? p11 : p00) + ((size_t)ti * lw + tk) * 80 + k * 8) = *reinterpret_cast<const uint4 *>(o);
     }
 }
 
@@ -900,17 +913,11 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
 
 }  // namespace
 
-cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const float *wf, const float *bf, const float *mean, void *xf,
-                    cudaStream_t s)
+cudaError_t fr_stem_pack(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const StemW &sw, void *xf, void *p00, void *p11, cudaStream_t s)
 {
-    if (Wp - w > w - 1 || Hp - h > h - 1) return cudaErrorInvalidValue;
-    k_stem<<<blocks((long long)Wp * Hp, 128), 128, 0, s>>>(in, in_f32, w, h, Wp, Hp, wf, bf, mean, (half *)xf);
-    return cudaGetLastError();
-}
-
-cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaStream_t s)
-{
-    k_pack<<<blocks((long long)Wp * Hp / 4, 128), 128, 0, s>>>((const half *)xf, Wp, Hp, (half *)p00, (half *)p11);
+    if (Wp - w > w - 1 || Hp - h > h - 1 || Wp % 2 || Hp % 2) return cudaErrorInvalidValue;
+    const dim3 grid((unsigned)((Wp / 2 + SP_TX - 1) / SP_TX), (unsigned)((Hp / 2 + SP_TY - 1) / SP_TY));
+    k_stem_pack<<<grid, 128, 0, s>>>(in, in_f32, w, h, Wp, Hp, sw, (half *)xf, (half *)p00, (half *)p11);
     return cudaGetLastError();
 }
 
