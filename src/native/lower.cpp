@@ -257,18 +257,22 @@ struct Lowerer {
         const auto *t = constant(name);
         return t && t->ints(v);
     }
-    bool input_dims(const std::string &name, std::vector<int64_t> *axes)
+    static void normalize_axes(std::vector<int64_t> &axes)
     {
-        const auto *get = producer(name);
-        if (!get || get->op != "Gather" || get->in.size() != 2 || get->attr_i("axis", 0) != 0) return false;
-        const auto *shape = producer(get->in[0]);
-        return shape && shape->op == "Shape" && shape->in.size() == 1 &&
-               (shape->in[0] == g.inputs[0] || canon(shape->in[0]) == X) &&
-               shape->attr_i("start", 0) == 0 && !shape->attr("end") && integers(get->in[1], axes) && !axes->empty();
+        for (auto &axis : axes)
+            if (axis < 0) axis += 4;  // NCHW
     }
     bool spatial_dims(const std::string &name, std::vector<int64_t> *axes)
     {
-        return input_dims(name, axes) && std::all_of(axes->begin(), axes->end(), [](int64_t axis) { return axis == 2 || axis == 3; });
+        const auto *get = producer(name);
+        if (!get || get->op != "Gather" || get->in.size() != 2) return false;
+        const auto axis = get->attr_i("axis", 0);
+        const auto *shape = producer(get->in[0]);
+        if ((axis != 0 && axis != -1) || !shape || shape->op != "Shape" || shape->in.size() != 1 ||
+            (shape->in[0] != g.inputs[0] && canon(shape->in[0]) != X) ||
+            shape->attr_i("start", 0) != 0 || shape->attr("end") || !integers(get->in[1], axes) || axes->empty()) return false;
+        normalize_axes(*axes);
+        return std::all_of(axes->begin(), axes->end(), [](int64_t d) { return d == 2 || d == 3; });
     }
 
     // A dynamic pad is removable only if every entry vanishes on the execution grid.
@@ -279,6 +283,12 @@ struct Lowerer {
         if (integers(name, &v)) return std::all_of(v.begin(), v.end(), [](int64_t x) { return !x; });
         const auto *p = producer(name);
         if (!p || p->in.empty()) return false;
+        // Raw torch.onnx.export casts the pad vector and creates its leading zeros at runtime.
+        if (p->op == "Cast" && p->attr_i("to", 0) == ONNX_INT64) return zero_pad(p->in[0], remaining);
+        if (p->op == "ConstantOfShape") {
+            const auto *fill = p->attr("value");
+            return !fill || (fill->t.ints(&v) && v.size() == 1 && v[0] == 0);
+        }
         // These operations only rearrange or select entries of the pad vector.
         if (p->op == "Reshape" || p->op == "Transpose" || p->op == "Unsqueeze" || p->op == "Slice")
             return zero_pad(p->in[0], remaining);
@@ -306,6 +316,7 @@ struct Lowerer {
     {
         std::vector<int64_t> axes, dims, m;
         if (n.in.size() < 4 || !integers(n.in[3], &axes)) return false;
+        normalize_axes(axes);
         std::string end = n.in[2];
         const auto *p = producer(end);
         if (p && p->op == "Unsqueeze" && !p->in.empty()) {
@@ -314,9 +325,11 @@ struct Lowerer {
         }
         int scale = 1;
         if (p && p->op == "Mul" && p->in.size() == 2) {
-            if (!integers(p->in[1], &m) || m.size() != 1 || m[0] < 1 || m[0] > 4) return false;
+            if (integers(p->in[1], &m)) end = p->in[0];
+            else if (integers(p->in[0], &m)) end = p->in[1];
+            else return false;
+            if (m.size() != 1 || m[0] < 1 || m[0] > 4) return false;
             scale = (int)m[0];
-            end = p->in[0];
         }
         if (!spatial_dims(end, &dims) || dims != axes ||
             (crop_scale && (crop_scale != scale || crop_input != canon(n.in[0])))) return false;
@@ -378,40 +391,25 @@ struct Lowerer {
         return true;
     }
 
-    // Require [1,3,H/2,2,W/2,2] -> [1,12,H/2,W/2]. A 1x4 split has the same
-    // element count and transpose permutation but puts different pixels in each channel.
-    bool unshuffle_shapes(const std::string &first, const std::string &last)
+    // PyTorch may infer the single batch (-1) or copy it from the input (0).
+    static bool single_batch(const OnnxNode &reshape, int64_t n)
+    {
+        return n == 1 || n == -1 || (n == 0 && !reshape.attr_i("allowzero", 0));
+    }
+
+    bool unshuffle_shapes(const OnnxNode &first, const OnnxNode &last)
     {
         std::vector<int64_t> a, b;
-        if (integers(first, &a))
-            return a.size() == 6 && a[0] == 1 && a[1] == 3 && a[3] == 2 && a[5] == 2 &&
-                   integers(last, &b) && b == std::vector<int64_t>{1, 12, a[2], a[4]} && fixed_grid(a[2], a[4]);
+        if (integers(first.in[1], &a))
+            return a.size() == 6 && single_batch(first, a[0]) && a[1] == 3 && a[3] == 2 && a[5] == 2 &&
+                   integers(last.in[1], &b) && b.size() == 4 && single_batch(last, b[0]) && b[1] == 12 &&
+                   b[2] == a[2] && b[3] == a[4] && fixed_grid(a[2], a[4]);
 
-        // Dynamic SPANF3 exports build both shapes from the padded input's dimensions.
-        const auto *u = producer(first), *v = producer(last);
-        if (!u || !v || u->op != "Concat" || v->op != "Concat" || u->in.size() != 6 || v->in.size() != 4)
-            return false;
-        auto literal = [&](const std::string &t, int value) {
-            std::vector<int64_t> x;
-            return integers(t, &x) && x.size() == 1 && x[0] == value;
-        };
-        auto dim = [&](std::string t, int axis, bool expanded = false) {
-            const auto *p = producer(t);
-            if (p && p->op == "Unsqueeze" && !p->in.empty()) t = p->in[0];
-            if (axis < 2 && literal(t, axis == 0 ? 1 : (expanded ? 12 : 3))) return true;
-            // C * 2 * 2 on the second reshape, H / 2 and W / 2 on both.
-            for (int i = expanded ? 2 : (axis >= 2 ? 1 : 0); i > 0; --i) {
-                p = producer(t);
-                if (!p || p->op != (expanded ? "Mul" : "Div") || p->in.size() != 2 || !literal(p->in[1], 2))
-                    return false;
-                t = p->in[0];
-            }
-            std::vector<int64_t> axes;
-            return input_dims(t, &axes) && axes.size() == 1 && axes[0] == axis;
-        };
-        return dim(u->in[0], 0) && dim(u->in[1], 1) && dim(u->in[2], 2) && literal(u->in[3], 2) &&
-               dim(u->in[4], 3) && literal(u->in[5], 2) && dim(v->in[0], 0) && dim(v->in[1], 1, true) &&
-               dim(v->in[2], 2) && dim(v->in[3], 3);
+        // Check the two literal split factors in [N,C,H/2,2,W/2,2]. Exporters spell
+        // the other dimensions differently, e.g. C*4 vs C*2*2 and Casts around Div.
+        const auto *u = producer(first.in[1]), *v = producer(last.in[1]);
+        return u && v && u->op == "Concat" && v->op == "Concat" && u->in.size() == 6 && v->in.size() == 4 &&
+               integers(u->in[3], &a) && a.size() == 1 && a[0] == 2 && integers(u->in[5], &b) && a == b;
     }
 
     // Reshape -> Transpose(0,1,3,5,2,4) -> Reshape: PyTorch's pixel-unshuffle (CRD order).
@@ -424,7 +422,7 @@ struct Lowerer {
         const OnnxAttr *perm = node(t).attr("perm");
         if (!perm || perm->ints != std::vector<int64_t>{0, 1, 3, 5, 2, 4}) return fail("Reshape/Transpose that is not a pixel-unshuffle");
         const int r2 = sole(node(t).out[0], "Reshape");
-        if (r2 < 0 || r1.in.size() != 2 || node(r2).in.size() != 2 || !unshuffle_shapes(r1.in[1], node(r2).in[1]))
+        if (r2 < 0 || r1.in.size() != 2 || node(r2).in.size() != 2 || !unshuffle_shapes(r1, node(r2)))
             return fail("unsupported pixel-unshuffle shapes");
         used[i] = used[t] = used[r2] = true;
         unshuffled[canon(node(r2).out[0])] = 0;
@@ -555,8 +553,8 @@ struct Lowerer {
         const OnnxTensor *a = constant(node(r1).in[1]), *b = constant(node(r2).in[1]);
         std::vector<int64_t> u, v;
         if (!a || !b || !a->ints(&u) || !b->ints(&v) || u.size() != 6 || v.size() != 4 ||
-            u[0] != 1 || u[1] != 3 || u[2] < 1 || u[2] > 4 || u[3] != u[2] ||
-            u[4] <= 0 || u[5] <= 0 || v[0] != 1 || v[1] != 3 || v[2] <= 0 || v[3] <= 0 ||
+            !single_batch(node(r1), u[0]) || u[1] != 3 || u[2] < 1 || u[2] > 4 || u[3] != u[2] ||
+            u[4] <= 0 || u[5] <= 0 || !single_batch(node(r2), v[0]) || v[1] != 3 || v[2] <= 0 || v[3] <= 0 ||
             v[2] % u[2] || v[3] % u[2] || v[2] / u[2] != u[4] || v[3] / u[2] != u[5]) return false;
         if (!fixed_grid(u[4], u[5])) return false;
         *r = (int)u[2];

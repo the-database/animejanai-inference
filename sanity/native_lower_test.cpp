@@ -35,25 +35,34 @@ std::string spanf3(int c, int blocks, bool space_to_depth, int alignment = 2)
     G g;
     // the shape plumbing for the alignment pad and output crop: Shape -> Gather -> ... (not data)
     g.node("Shape", {"input"}, {"shp"});
-    g.init(tensor_i("idx", {2}, {2, 3}));
+    g.init(tensor_i("idx", {2}, {-2, -1}));
     g.init(tensor_i("align", {1}, {alignment}));
     g.init(tensor_i("scale", {1}, {2}));
-    g.init(tensor_i("zeros", {6}, {0, 0, 0, 0, 0, 0}));
+    // Unoptimized PyTorch pad vector, including the zero fill and INT64 cast.
+    g.init(tensor_i("six", {1}, {6}));
+    g.node("ConstantOfShape", {"six"}, {"zeros"}, {Pb().bytes(1, "value").msg(5, tensor_i("", {1}, {0})).i(20, 4)});
     g.node("Gather", {"shp", "idx"}, {"hw"});
     const auto delta = g.op2("Sub", "align", g.op2("Mod", "hw", "align"));
     g.node("Concat", {"zeros", g.op2("Mod", delta, "align")}, {"pads"}, {attr_i("axis", 0)});
-    g.node("Pad", {"input", "pads"}, {"padded"}, {attr_s("mode", "reflect")});
+    const auto pads = g.op1("Cast", "pads", {attr_i("to", ONNX_INT64)});
+    g.node("Pad", {"input", pads}, {"padded"}, {attr_s("mode", "reflect")});
     std::string u;
     if (space_to_depth) {
         u = g.op1("SpaceToDepth", "padded", {attr_i("blocksize", 2)});
     } else {
         g.init(tensor_i("nc1", {1}, {1}));
         g.init(tensor_i("nc3", {1}, {3}));
-        g.init(tensor_i("nc12", {1}, {12}));
-        g.init(tensor_i("h", {1}, {2}));
-        g.init(tensor_i("w", {1}, {3}));
-        const auto half_h = g.op2("Div", g.op2("Gather", "shp", "h"), "scale");
-        const auto half_w = g.op2("Div", g.op2("Gather", "shp", "w"), "scale");
+        g.init(tensor_i("four", {1}, {4}));
+        g.node("Mul", {"nc3", "four"}, {"nc12"});
+        g.init(tensor_i("h", {}, {2}));
+        g.init(tensor_i("w", {}, {3}));
+        g.init(tensor_i("axis", {1}, {0}));
+        auto half = [&](const char *axis) {
+            const auto d = g.op2("Div", g.op2("Gather", "shp", axis), "scale");
+            const auto c = g.op1("Cast", d, {attr_i("to", ONNX_INT64)});
+            return g.op2("Unsqueeze", g.op1("Cast", c, {attr_i("to", ONNX_INT64)}), "axis");
+        };
+        const auto half_h = half("h"), half_w = half("w");
         g.node("Concat", {"nc1", "nc3", half_h, "scale", half_w, "scale"}, {"a"}, {attr_i("axis", 0)});
         g.node("Concat", {"nc1", "nc12", half_h, half_w}, {"b"}, {attr_i("axis", 0)});
         g.node("Reshape", {"padded", "a"}, {"r1"});
@@ -78,7 +87,9 @@ std::string spanf3(int c, int blocks, bool space_to_depth, int alignment = 2)
     const std::string y = g.conv(g.conv(cat, 4 * c, c, 1), c, 48, 3);
     const std::string d = g.op1("DepthToSpace", y, {attr_i("blocksize", 4), attr_s("mode", "CRD")});
     g.init(tensor_i("start", {2}, {0, 0}));
-    g.node("Slice", {d, "start", g.op2("Mul", "hw", "scale"), "idx"}, {"output"});
+    g.init(tensor_i("axes", {2}, {2, 3}));
+    const auto end = space_to_depth ? g.op2("Mul", "hw", "scale") : g.op2("Mul", "scale", "hw");
+    g.node("Slice", {d, "start", end, "axes"}, {"output"});
     return g.bytes("input", "output");
 }
 
@@ -395,8 +406,8 @@ int main()
     // The input unshuffle needs a 2x2 split as well.
     for (int r : {1, 2}) {
         G g;
-        g.init(tensor_i("a", {6}, {1, 3, 16, r, 16, 4 / r}));
-        g.init(tensor_i("b", {4}, {1, 12, 16, 16}));
+        g.init(tensor_i("a", {6}, {-1, 3, 16, r, 16, 4 / r}));
+        g.init(tensor_i("b", {4}, {0, 12, 16, 16}));
         g.node("Reshape", {"input", "a"}, {"r1"});
         g.node("Transpose", {"r1"}, {"tr"}, {attr_ints("perm", {0, 1, 3, 5, 2, 4})});
         g.node("Reshape", {"tr", "b"}, {"unsh"});
@@ -409,8 +420,9 @@ int main()
     for (int r : {1, 2}) {
         G g;
         const std::string y = g.conv(g.op1("Relu", g.conv("input", 3, 48, 3)), 48, 12, 3);
-        g.init(tensor_i("a", {6}, {1, 3, r, 4 / r, 32, 32}));
-        g.init(tensor_i("b", {4}, {1, 3, 64, 64}));
+        // Opsets 9 and 10 use an inferred batch for pixel_shuffle.
+        g.init(tensor_i("a", {6}, {-1, 3, r, 4 / r, 32, 32}));
+        g.init(tensor_i("b", {4}, {-1, 3, 64, 64}));
         g.node("Reshape", {y, "a"}, {"r1"});
         g.node("Transpose", {"r1"}, {"tr"}, {attr_ints("perm", {0, 1, 4, 2, 5, 3})});
         g.node("Reshape", {"tr", "b"}, {"out"});

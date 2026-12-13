@@ -71,7 +71,7 @@ struct InputGrid {
     const char *mismatch(int w, int h, int u) const
     {
         if (w < 1 || h < 1) return "invalid input size";
-        if (w % u || h % u) return "this model needs even video dimensions";
+        if (w % u || h % u) return "input dimensions must be multiples of the pixel-unshuffle factor";
         if (w % alignment || h % alignment) return "this model needs aligned video dimensions";
         if (shuffle_h && (h / u != shuffle_h || w / u != shuffle_w))
             return "input grid differs from the model's Reshape";

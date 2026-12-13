@@ -9,6 +9,7 @@
 #include "native/export_forms.h"
 #include "native/onnx_graph.h"
 #include "native/onnx_read.h"
+#include "native/rife_plan.h"
 #include "native/static_eval.h"
 #include "onnx_pb.h"
 
@@ -42,6 +43,38 @@ const OnnxNode *find_op(const OnnxGraph &g, const char *op, int nth = 0)
 
 int main()
 {
+    // A one-block RIFE export. Its residual activation runs in a fused kernel with slope 0.2.
+    for (float slope : {0.2f, 0.2000005f, 0.1f}) {
+        G g;
+        const std::string a = "/block0/conv0/conv0.0/conv0.0.0/Conv", b = "/block0/conv0/conv0.1/conv0.1.0/Conv";
+        const std::string r = "/block0/convblock/convblock.0/", last = "/block0/lastconv/";
+        g.init(tensor("in", {1, 7, 3, 3}));
+        g.init(tensor("w", {1, 1, 3, 3}));
+        g.init(tensor("beta", {1}, 1, 1.f));
+        g.init(tensor("out", {1, 20, 4, 4}));
+        g.node("Split", {"input"}, {"/Split", "time", "grid", "scale"}, {attr_ints("split", {6, 1, 2, 2})});
+        g.node("Concat", {"/Split", "time"}, {"frames"}, {attr_i("axis", 1)});
+        const auto stride = attr_ints("strides", {2, 2});
+        g.node("Conv", {"frames", "in"}, {a}, {stride});
+        g.node("LeakyRelu", {a}, {"x"}, {attr_f("alpha", 0.2f)});
+        g.node("Conv", {"x", "w"}, {b}, {stride});
+        g.node("LeakyRelu", {b}, {"y"}, {attr_f("alpha", 0.2f)});
+        g.node("Conv", {"y", "w"}, {r + "conv/Conv"});
+        g.node("Mul", {r + "conv/Conv", "beta"}, {r + "Mul"});
+        g.node("Add", {r + "Mul", "y"}, {r + "Add"});
+        g.node("LeakyRelu", {r + "Add"}, {r + "relu/LeakyRelu"}, {attr_f("alpha", slope)});
+        g.node("ConvTranspose", {r + "relu/LeakyRelu", "out"}, {last + "lastconv.0/ConvTranspose"}, {stride});
+        const auto output = last + "lastconv.1/DepthToSpace";
+        g.node("DepthToSpace", {last + "lastconv.0/ConvTranspose"}, {output}, {attr_i("blocksize", 2), attr_s("mode", "CRD")});
+        OnnxGraph og;
+        CHECK(parse(g, "input", output.c_str(), &og));
+        for (auto &n : og.nodes) n.name = n.out[0];
+        RifePlan plan;
+        std::string why;
+        CHECK(rife_plan(og, 64, 64, &plan, &why) == (slope != 0.1f));
+        if (slope == 0.1f) CHECK(why.find("residual LeakyReLU slope") != std::string::npos);
+    }
+
     // ---- Reader: a MatMul weight through Identity and Transpose, read as the folded tensor
     {
         G g;
