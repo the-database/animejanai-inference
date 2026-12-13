@@ -363,7 +363,7 @@ struct aji_ctx {
     // ONNX input frame counts, keyed by path, valid while size/mtime match
     struct OnnxFrames {
         long long size = -1;
-        int64_t mtime = 0;
+        int64_t mtime = 0, changed = 0;
         int frames = 1;
         bool rank5 = false;
         int elem_type = 0;
@@ -753,7 +753,7 @@ int ensure_engine(aji_ctx *c, const std::string &name,
             return -1;
         }
         if (c->check_engines_only &&
-            !ajicore::engine_matches_onnx(path, onnx_path)) {
+            !ajicore::engine_matches_onnx(path, onnx_path, false)) {
             c->set_error("AJN_ENGINE_INCOMPATIBLE: model=%s; path=%s; model "
                          "changed since the engine was built",
                          name.c_str(), path.c_str());
@@ -1002,7 +1002,7 @@ bool push_resize_step(aji_ctx *c, int *cw, int *ch, int nw, int nh)
 // The model `name` on the native kernels at w x h, or null with *why (the caller
 // then uses TensorRT): the lowered conv nets (SPAN, SPANF3, Compact) on the executor, else the
 // image models (ESRGAN, FDAT, HAT, DAT) on whole frames when they fit in memory. Lowering, and an
-// image-model refusal that is not about the size, are cached per ONNX path for the context's lifetime.
+// image-model refusal that is not about the size, are cached until onnx_frames detects an ONNX file change.
 std::unique_ptr<ajinative::FrameNet> try_native(aji_ctx *c, const std::string &name, int w, int h,
                                                 std::string *why, std::string *what)
 {
@@ -1106,21 +1106,24 @@ void finalize_log(aji_ctx *c)
 }
 
 // Input frame count of <model_dir>/<name>.onnx (1 = single-frame model),
-// cached while the file's size/mtime are unchanged.
+// cached while the file's size, write time and change time are unchanged.
 aji_ctx::OnnxFrames onnx_frames(aji_ctx *c, const std::string &name)
 {
     const std::string path =
         (fs::u8path(c->model_dir) / fs::u8path(name + ".onnx")).u8string();
-    long long size = -1, mtime = 0;
-    ajicore::file_stamp(path, &size, &mtime);
+    long long size = -1, mtime = 0, changed = 0;
+    const bool stamped = ajicore::file_stamp(path, &size, &mtime, &changed);
     auto it = c->onnx_frames.find(path);
-    if (it != c->onnx_frames.end() && it->second.size == size &&
-        it->second.mtime == mtime)
+    if (stamped && changed && it != c->onnx_frames.end() && it->second.size == size &&
+        it->second.mtime == mtime && it->second.changed == changed)
         return it->second;
 
+    // Cached lowering owns the old weights and any native refusal for this file.
+    c->native_plans.erase(path);
     aji_ctx::OnnxFrames f;
     f.size = size;
     f.mtime = mtime;
+    f.changed = changed;
     std::vector<char> blob;
     AjiOnnxInput in;
     if (read_file_bytes(path, &blob) &&

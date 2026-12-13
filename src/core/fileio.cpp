@@ -80,16 +80,21 @@ long long file_size(const std::string &path)
     return ((long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
 }
 
-bool file_stamp(const std::string &path, long long *size, long long *mtime)
+bool file_stamp(const std::string &path, long long *size, long long *mtime, long long *changed)
 {
-    WIN32_FILE_ATTRIBUTE_DATA a = {};
-    if (!GetFileAttributesExW(win_long_path(path).c_str(), GetFileExInfoStandard,
-                              &a) ||
-        (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        return false;
-    *size = ((long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
-    *mtime = ((long long)a.ftLastWriteTime.dwHighDateTime << 32) |
-             a.ftLastWriteTime.dwLowDateTime;
+    HANDLE h = CreateFileW(win_long_path(path).c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_BASIC_INFO info{};
+    LARGE_INTEGER bytes{};
+    const bool ok = GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof(info)) &&
+                    GetFileSizeEx(h, &bytes);
+    CloseHandle(h);
+    if (!ok) return false;
+    *size = bytes.QuadPart;
+    *mtime = info.LastWriteTime.QuadPart;
+    *changed = info.ChangeTime.QuadPart;
     return true;
 }
 
@@ -217,7 +222,7 @@ long long file_size(const std::string &path)
     return ec ? -1 : (long long)n;
 }
 
-bool file_stamp(const std::string &path, long long *size, long long *mtime)
+bool file_stamp(const std::string &path, long long *size, long long *mtime, long long *changed)
 {
     struct stat st;
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
@@ -225,8 +230,10 @@ bool file_stamp(const std::string &path, long long *size, long long *mtime)
     *size = (long long)st.st_size;
 #ifdef __APPLE__
     *mtime = (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+    *changed = (long long)st.st_ctimespec.tv_sec * 1000000000LL + st.st_ctimespec.tv_nsec;
 #else
     *mtime = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    *changed = (long long)st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec;
 #endif
     return true;
 }

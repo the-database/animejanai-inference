@@ -27,8 +27,9 @@ void remove_file(const std::string &path);
 // Size in bytes, or -1 if the file can't be stat'ed.
 long long file_size(const std::string &path);
 // Size and last-write time (Windows: FILETIME ticks; POSIX: ns since the
-// epoch) of a file; false if it can't be stat'ed.
-bool file_stamp(const std::string &path, long long *size, long long *mtime);
+// epoch), plus the change time for copies that preserve last-write time.
+// A zero change time is unusable for cache hits. False on stat failure.
+bool file_stamp(const std::string &path, long long *size, long long *mtime, long long *changed);
 // Rename over an existing file.
 bool move_file(const std::string &from, const std::string &to);
 bool read_file_bytes(const std::string &path, std::vector<char> *out);

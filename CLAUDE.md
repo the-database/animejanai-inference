@@ -84,10 +84,11 @@ stale cleanup only touches its own extension, so both share a model directory.
 
 **Engines remember their ONNX.** The cache key holds the model's file name, not its contents,
 so every engine (both backends, both front-ends) gets `<engine>.onnxinfo` beside it: the ONNX's
-size, last-write time and CRC-32 at build time (`engine_matches_onnx` in `core/trt_engine`). A
+size, last-write time, change time and CRC-32 at build time (`engine_matches_onnx` in `core/trt_engine`). A
 different size, or a different time *and* CRC, means the model under that name changed (a
 re-export, or VideoJaNai's `StageModels` copying another model over it), so the engine is deleted
-and rebuilt; a new time with the same CRC (the same file copied again) only refreshes the record.
+and rebuilt. A changed timestamp with the same CRC only refreshes the record. Older records
+without a change time get one checksum comparison. Cached-only checks leave records untouched.
 An engine without a record (built by an older libaji) gets one from the current ONNX and is
 reused, so updating libaji rebuilds nothing. Stale cleanup removes an engine's `.onnxinfo` (and
 `.jitcache`) with it.
@@ -269,8 +270,8 @@ and the model goes through `ensure_engine` as before; while its engine builds, t
 the `Building ...` step. RIFE and temporal steps get the same line. Up to 0.33.0 the outcome was a
 numbered step of its own before the model's (`N. Native kernels: <model> (<what>)`, `N. Native
 kernels not used for <model>: <why>; using TensorRT`); consumers (VideoJaNai, the mpv-AnimeJaNai
-benchmark and add-ons) read both. The lowering, and an image-builder refusal that is
-not about the frame size or memory, are cached per ONNX path for the context's life. Temporal
+benchmark and add-ons) read both. The lowering and size-independent image-builder refusals
+are cached per ONNX path until the file's size, write time or change time changes. Temporal
 models: `try_native_temporal` (`native/vidnet`).
 
 Image path: `load_native` builds `ImgNet::create` at the tile size, which tries ESRGAN, FDAT,

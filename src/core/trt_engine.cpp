@@ -204,7 +204,7 @@ const char *const ONNX_INFO_EXT = ".onnxinfo";
 
 bool read_onnx_info(const std::string &onnx_path, OnnxInfo *info)
 {
-    if (!file_stamp(onnx_path, &info->size, &info->mtime))
+    if (!file_stamp(onnx_path, &info->size, &info->mtime, &info->changed))
         return false;
     std::FILE *f = fopen_utf8(onnx_path, "rb");
     if (!f)
@@ -228,8 +228,8 @@ bool read_onnx_info(const std::string &onnx_path, OnnxInfo *info)
 void write_onnx_info(const std::string &engine_path, const OnnxInfo &info)
 {
     char text[128];
-    const int n = snprintf(text, sizeof(text), "size=%lld\nmtime=%lld\ncrc32=%08x\n",
-                           info.size, info.mtime, (unsigned)info.crc);
+    const int n = snprintf(text, sizeof(text), "size=%lld\nmtime=%lld\ncrc32=%08x\nchanged=%lld\n",
+                           info.size, info.mtime, (unsigned)info.crc, info.changed);
     const std::string path = engine_path + ONNX_INFO_EXT;
     // via a temp file, so a crash never leaves a half-written record
     if (!write_file_bytes(path + ".tmp", text, (size_t)n) ||
@@ -245,36 +245,38 @@ static bool load_onnx_info(const std::string &engine_path, OnnxInfo *info)
         return false;
     text.push_back('\0');
     unsigned crc = 0;
-    if (sscanf(text.data(), "size=%lld mtime=%lld crc32=%x", &info->size,
-               &info->mtime, &crc) != 3)
+    // Old three-field records need one checksum comparison before the first cache hit.
+    info->changed = 0;
+    if (sscanf(text.data(), "size=%lld mtime=%lld crc32=%x changed=%lld", &info->size,
+               &info->mtime, &crc, &info->changed) < 3)
         return false;
     info->crc = crc;
     return true;
 }
 
 bool engine_matches_onnx(const std::string &engine_path,
-                         const std::string &onnx_path)
+                         const std::string &onnx_path, bool refresh)
 {
     OnnxInfo now;
-    if (!file_stamp(onnx_path, &now.size, &now.mtime))
+    if (!file_stamp(onnx_path, &now.size, &now.mtime, &now.changed))
         return true;  // can't tell; the engine is all there is
     OnnxInfo rec;
     if (!load_onnx_info(engine_path, &rec)) {
         // an engine from before these records: trust it, once
-        if (read_onnx_info(onnx_path, &now))
+        if (refresh && read_onnx_info(onnx_path, &now))
             write_onnx_info(engine_path, now);
         return true;
     }
     if (now.size != rec.size)
         return false;
-    if (now.mtime == rec.mtime)
+    if (now.changed && now.changed == rec.changed && now.mtime == rec.mtime)
         return true;
     // same size, new time: a re-export, or the same file copied again
     if (!read_onnx_info(onnx_path, &now))
         return true;
     if (now.crc != rec.crc)
         return false;
-    write_onnx_info(engine_path, now);  // the same model: just a new time
+    if (refresh) write_onnx_info(engine_path, now);  // same model, new timestamps
     return true;
 }
 
