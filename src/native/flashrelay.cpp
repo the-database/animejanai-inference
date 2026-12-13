@@ -125,7 +125,7 @@ private:
     // buffers (see build's lifetimes)
     void *XA = nullptr, *XB = nullptr;
     void *XF = nullptr, *P00 = nullptr, *P11 = nullptr, *QKVG = nullptr, *O = nullptr, *H1 = nullptr, *PB = nullptr, *R16 = nullptr,
-         *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *T1 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr, *BLN = nullptr,
+         *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr, *BLN = nullptr,
          *V = nullptr, *TO = nullptr, *DV = nullptr;
     // the side maps, fp16 as the streams: the first features, the (1,1) stream, the synthesis state and its taps' bases, ...
     void *FIRST = nullptr, *SS = nullptr, *X5 = nullptr, *Z0 = nullptr, *U = nullptr, *GS = nullptr, *BODY = nullptr, *SRC = nullptr;
@@ -430,7 +430,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     const int Wp = (max_w + 3) / 4 * 4, Hp = (max_h + 3) / 4 * 4, w = Wp / 2, h = Hp / 2;
     const size_t M = (size_t)w * h, LM = (size_t)Wp * Hp;
     // Steps (exec): 1 stem, 2 pack, 3 stem convs, 4 trunk (blocks, crossings, ATD), 5 y = x + conv, 6 z0, 7 synthesis
-    // blocks, 8 g = x5 + conv, 9 cross g5, 10 body, 11 TM0, 12 T0, 13 TM1, 14 T1 / TACT, 15 SRC, 16 exit tower, 17 DV,
+    // blocks, 8 g = x5 + conv, 9 cross g5, 10 body, 11 TM0, 12 T0, 13 TM1, 14 TACT, 15 SRC, 16 exit tower, 17 DV,
     // 18 PHIN, 19 TL, 20 AB / BLN, 21 V, 22 TO, 23 out
     Lifetimes lt;
     lt.add(&f->XF, LM * 64, {{1, 18}});
@@ -454,7 +454,6 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     lt.add(&f->TM0, LM * 96, {{11, 12}});
     lt.add(&f->T0, LM * 64, {{12, 14}});
     lt.add(&f->TM1, LM * 96, {{13, 14}});
-    lt.add(&f->T1, LM * 64, {{14, 14}});
     lt.add(&f->TACT, LM * 64, {{14, 19}});
     lt.add(&f->SRC, M * C * 2, {{15, 17}});
     lt.add(&f->DV, M * C * 2, {{17, 18}});
@@ -764,8 +763,16 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     CK(conv16(tail_mix, TM0, 48, T0, 32, Hp, Wp, GAct::Gelu));
     CK(lin16(*side_unpack, SS, nullptr, nullptr, R16));
     K(fr_tail_tm(O, R16, C, XF, TM1, w, h, s));
-    CK(conv16(tail_mix, TM1, 48, T1, 32, Hp, Wp, GAct::Gelu));
-    K(fr_avg(T0, T1, 32, TACT, 32, LM, 32, s));
+    {  // TACT = (T0 + gelu(conv(TM1))) / 2, in the conv's epilogue
+        GConvArgs a = ga(TM1, 48, Hp, Wp, TACT, 32, Hp, Wp);
+        a.acc32 = true;
+        a.act = GAct::Gelu;
+        a.r1 = T0;
+        a.r1_stride = 32;
+        a.res_after_act = true;
+        a.c0 = a.c1 = 0.5f;
+        CK(Gc(tail_mix, a));
+    }
     pr.mark(P_UP);
     // 15-17: Haar exit tower
     K(fr_src(GS, TACT, 32, PB, 16, XF, 32, perm, sgn, SRC, false, w, h, s));

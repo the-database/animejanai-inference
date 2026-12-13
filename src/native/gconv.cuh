@@ -37,7 +37,8 @@ struct GParams {
     const half2 *bias;
     const half *r1, *r2;
     int r1s, r2s;
-    half2 c1, c2, slope;
+    half2 c1, c2, slope, c0;
+    int rpost;
     float c1f, c2f, slopef;
     int act, R, sy;
     int coutp_all, ksplit;              // all output channels; K splits (1: no workspace)
@@ -96,13 +97,30 @@ __device__ __forceinline__ half2 g_epi(const GParams &p, half2 v, int y, int x, 
 {
     const half2 z2 = __float2half2_rn(0.f);
     const size_t pix = (size_t)y * p.W + x;
-    if (p.r1) v = __hfma2(p.c1, __ldg(reinterpret_cast<const half2 *>(p.r1 + pix * p.r1s + ch)), v);
-    if (p.r2) v = __hfma2(p.c2, __ldg(reinterpret_cast<const half2 *>(p.r2 + pix * p.r2s + ch)), v);
+    if (!p.rpost) {
+        if (p.r1) v = __hfma2(p.c1, __ldg(reinterpret_cast<const half2 *>(p.r1 + pix * p.r1s + ch)), v);
+        if (p.r2) v = __hfma2(p.c2, __ldg(reinterpret_cast<const half2 *>(p.r2 + pix * p.r2s + ch)), v);
+    }
     if (p.act == 1) v = __hmax2(v, z2);
     else if (p.act == 2) v = __hfma2(__hmin2(v, z2), p.slope, __hmax2(v, z2));
     else if (p.act == 3) {
         const float2 f = __half22float2(v);
         v = __floats2half2_rn(0.5f * f.x * (1.f + erff(f.x / 1.4140625f)), 0.5f * f.y * (1.f + erff(f.y / 1.4140625f)));
+    }
+    if (p.rpost) {
+        // c0 v + c1 r1 rounded once (fp32), as an fp32 sum of the two fp16 maps would be
+        float2 f = __half22float2(v);
+        const float2 k0 = __half22float2(p.c0);
+        f.x *= k0.x, f.y *= k0.y;
+        if (p.r1) {
+            const float2 r = __half22float2(__ldg(reinterpret_cast<const half2 *>(p.r1 + pix * p.r1s + ch))), k = __half22float2(p.c1);
+            f.x += k.x * r.x, f.y += k.y * r.y;
+        }
+        if (p.r2) {
+            const float2 r = __half22float2(__ldg(reinterpret_cast<const half2 *>(p.r2 + pix * p.r2s + ch))), k = __half22float2(p.c2);
+            f.x += k.x * r.x, f.y += k.y * r.y;
+        }
+        v = __floats2half2_rn(f.x, f.y);
     }
     return v;
 }

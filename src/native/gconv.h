@@ -52,6 +52,9 @@ struct GConvArgs {
     const void *r1 = nullptr, *r2 = nullptr;  // residuals, NHWC at H x W
     int r1_stride = 0, r2_stride = 0;
     float c1 = 1.f, c2 = 1.f;
+    // res_after_act: out = c0 act(conv) + c1 r1 + c2 r2 (fp16 output) instead of act(conv + c1 r1 + c2 r2)
+    bool res_after_act = false;
+    float c0 = 1.f;
     GAct act = GAct::None;
     float slope = 0.2f;          // LeakyReLU
     int stride = 1;              // 1 or 2

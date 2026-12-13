@@ -27,8 +27,6 @@ cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16
 cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s);
 // dst[Y][X][c] (LR, c < C) = depth-to-space(src) (src [h*w][ss] fp16, 4C channels).
 cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s);
-// o = 0.5 (a + b), C channels (fp16).
-cudaError_t fr_avg(const void *a, const void *b, int sab, void *o, int so, int M, int C, cudaStream_t s);
 // The exit tower's source ([h*w][128]; g and src fp32, or both fp16): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
 // [t_act 0..15 | p_bar 0..7 | full 0..7] (full: xf channels 16..23), LNs without affine (eps 1e-5).
 cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, void *src,

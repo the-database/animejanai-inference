@@ -120,6 +120,7 @@ const GEntry *gfind(const GWeights &w, const GConvArgs &a, std::string *why, int
     if (a.dst_stride % 8 || a.dst_stride < (a.R ? w.cout_pad / a.R : w.coutp)) return gfail(why, "output pixel stride"), nullptr;
     if ((a.r1 && a.r1_stride % 2) || (a.r2 && a.r2_stride % 2)) return gfail(why, "residual stride"), nullptr;
     if (a.acc32 && (a.stride != 1 || a.nchw || a.R)) return gfail(why, "fp32 accumulation: stride 1, NHWC in and out"), nullptr;
+    if (a.res_after_act && a.out_f32) return gfail(why, "residuals after the activation: fp16 output only"), nullptr;
     if (a.out_f32 && (!a.acc32 || a.r1 || a.r2 || a.act == GAct::Gelu)) return gfail(why, "fp32 output: fp32 accumulation, r1f only, no GELU"), nullptr;
     if (a.sums && (a.out_f32 || a.R)) return gfail(why, "channel sums: fp16 NHWC output"), nullptr;
     if (a.nb < 1 || (a.nb > 1 && (a.nchw || a.R || a.up2 || a.acc32 || a.out_f32 || a.sums)))
@@ -165,6 +166,8 @@ gdev::GParams params(const GWeights &w, const GConvArgs &a, int ksplit, int cap)
     p.r2s = a.r2_stride;
     p.c1 = __float2half2_rn(a.c1);
     p.c2 = __float2half2_rn(a.c2);
+    p.c0 = __float2half2_rn(a.c0);
+    p.rpost = a.res_after_act ? 1 : 0;
     p.slope = __float2half2_rn(a.slope);
     p.act = (int)a.act;
     p.R = a.R;

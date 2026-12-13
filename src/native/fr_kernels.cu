@@ -158,15 +158,6 @@ __global__ void k_unpack_fill(const half *src, int ss, int C, const half *base, 
     dst[px * sd + c] = __float2half(avg ? 0.5f * (b + v) : v);
 }
 
-__global__ void k_avg(const half *a, const half *b, int sab, half *o, int so, int M, int C)
-{
-    const long long n = (long long)M * C, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const long long t = i / C;
-    const int c = (int)(i % C);
-    o[t * so + c] = __float2half(0.5f * (__half2float(a[t * sab + c]) + __half2float(b[t * sab + c])));
-}
-
 __device__ __forceinline__ float wsum(float v)
 {
 #pragma unroll
@@ -939,12 +930,6 @@ cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int
 cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s)
 {
     k_d2s<<<blocks((long long)w * h * 4 * C, 256), 256, 0, s>>>((const half *)src, ss, C, (half *)dst, sd, w, h);
-    return cudaGetLastError();
-}
-
-cudaError_t fr_avg(const void *a, const void *b, int sab, void *o, int so, int M, int C, cudaStream_t s)
-{
-    k_avg<<<blocks((long long)M * C, 256), 256, 0, s>>>((const half *)a, (const half *)b, sab, (half *)o, so, M, C);
     return cudaGetLastError();
 }
 
