@@ -1,0 +1,50 @@
+// native/tblk.h — fused transformer-block GEMMs on an fp16 token stream (reusable: any window /
+// routed-attention block whose stream is 128 or 192 channels wide).
+//
+// out = act(LN(z) W2 + b2), z the stream x, or with the pre-GEMM z = x + A1 W1 + b1 (stored over x):
+// the attention's projection, the residual and the FFN's first layer in one kernel. Each warp keeps 16
+// tokens' rows in registers (the LayerNorm is a quad reduction, the projection's accumulators become
+// the second GEMM's A fragments in place), the weights stream through shared memory in 64-column
+// chunks. Optionally the output columns [oln_c0, N) are LayerNormed before they are stored (an SGFN's
+// gate half), from the fp32 values.
+#ifndef AJI_NATIVE_TBLK_H
+#define AJI_NATIVE_TBLK_H
+#include <cuda_runtime.h>
+
+#include "native/tfm.h"
+
+namespace ajinative {
+
+struct TBlk {
+    // pre-GEMM (or null): w1 K = the stream's padded width, N = the same; a1 [M][sa1] fp16
+    const void *a1 = nullptr;
+    int sa1 = 0;
+    const TMat *w1 = nullptr;
+    // a1 times sigmoid(gate) as it is read (gated attention), gate [M][sg] fp16, or null
+    const void *gate = nullptr;
+    int sg = 0;
+    void *x = nullptr;  // the stream, [M][sx] fp16 (padding past C zero); written with w1
+    int sx = 0, M = 0;
+    const float *ln_g = nullptr, *ln_b = nullptr;  // LayerNorm over the first C channels
+    float ln_eps = 1e-5f;
+    int C = 0;
+    const TMat *w2 = nullptr;  // K = the stream's padded width
+    void *out = nullptr;
+    int so = 0;
+    TAct act = TAct::None;
+    const float *oln_g = nullptr, *oln_b = nullptr;  // LayerNorm of output columns [oln_c0, w2.N), or null
+    float oln_eps = 1e-5f;
+    int oln_c0 = 0;
+    // fp16 accumulation: the tensor cores' full rate on GeForce, where fp32 sums run at half (FlashRelay's own
+    // TensorRT plugins accumulate in fp16)
+    bool acc16 = false;
+};
+// cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
+// permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.
+cudaError_t tblk(const TBlk &b, cudaStream_t s);
+// A tblk weight before its upload, in place: w [K][N] floats (host), bias N floats or null; K and N multiples
+// of 32 (false otherwise). The rows and columns are permuted for tblk's 16-byte fragment I/O.
+bool tblk_permute(float *w, float *bias, int K, int N);
+
+}  // namespace ajinative
+#endif

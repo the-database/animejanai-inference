@@ -2303,6 +2303,8 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
     }
     if (!g.out_f32 && !gate) return nj2 == 8 ? launch_dwmm<8, false, false>(p, s) : launch_dwmm<12, false, false>(p, s);
     if (g.out_f32 && gate && g.mul && g.dwb) return nj2 == 12 ? launch_dwmm<12, true, true>(p, s) : launch_dwmm<8, true, true>(p, s);
+    // fp16 stream with the gate (FlashRelay)
+    if (!g.out_f32 && gate && g.mul && g.dwb && nj2 == 8) return launch_dwmm<8, false, true>(p, s);
     return cudaErrorNotSupported;
 }
 

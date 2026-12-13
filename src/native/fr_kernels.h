@@ -41,11 +41,11 @@ cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *d
 // v = gelu(ab[..][c]) * sigmoid(dw3x3(bln)[c] + dwb[c]) for c < C (LR maps; dw [C][9]).
 cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
                     cudaStream_t s);
-// Regional Flash-ATD on the fp32 map x [h*w][128] in place: 64 atoms pooled per 32 x 32 tile (reflected past
+// Regional Flash-ATD on the fp16 stream x [h*w][sx] in place: 64 atoms pooled per 32 x 32 tile (reflected past
 // the edge) over each 3 x 3 tile neighbourhood, read back per token. dkhat, dv [64][128], gate [128] (device);
-// num / atoms [tiles][64][128], den [tiles][64] scratch.
-cudaError_t fr_atd(float *x, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num, float *den,
-                   float *atoms, cudaStream_t s);
+// num / atoms [tiles][64][128], den [tiles][64], cs [h*w][64] scratch (fp32).
+cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num,
+                   float *den, float *atoms, float *cs, cudaStream_t s);
 // out (NCHW RGB, 2w x 2h) = depth-to-space(to) + bicubic 2x of the input (w x h, NCHW). to: LR [Hp*Wp][st]
 // fp16, channel c * 4 + dy * 2 + dx.
 cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, int w, int h, void *out, bool out_f32, cudaStream_t s);

@@ -1,0 +1,378 @@
+// native/tblk.cu — see tblk.h.
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+#include <cuda_fp16.h>
+
+#include "native/tblk.h"
+
+namespace ajinative {
+namespace {
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define TBLK_OK 0
+#else
+#define TBLK_OK 1
+#endif
+
+struct BlkP {
+    const half *a1;
+    int sa1;
+    const half *gate;
+    int sg;
+    const uint4 *w1;
+    const float *b1;
+    half *x;
+    int sx, M;
+    const float *lg, *lb;
+    float eps;
+    int C;
+    const uint4 *w2;
+    const float *b2;
+    int np16;  // w2's Npad / 16
+    half *out;
+    int so;
+    const float *og, *ob;
+    float oeps;
+    int oc0;
+};
+
+__device__ __forceinline__ void cp16(void *dst, const void *src)
+{
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t pack2(float a, float b)
+{
+    const half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t *>(&h);
+}
+__device__ __forceinline__ float2 unpack2(uint32_t u)
+{
+    return __half22float2(*reinterpret_cast<const half2 *>(&u));
+}
+__device__ __forceinline__ uint4 ld128(const half *p, bool ok) { return ok ? *reinterpret_cast<const uint4 *>(p) : make_uint4(0u, 0u, 0u, 0u); }
+__device__ __forceinline__ void st128(half *p, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { *reinterpret_cast<uint4 *>(p) = make_uint4(a, b, c, d); }
+__device__ __forceinline__ uint32_t comp(const uint4 &u, int q) { return q == 0 ? u.x : q == 1 ? u.y : q == 2 ? u.z : u.w; }
+// 16-byte I/O: in every 32 columns, the fragments' logical column 8q + 2t + e (n8 tile q, lane t of a quad)
+// is the physical column 8t + 2q + e, so a lane's values of 4 tiles are 16 contiguous bytes. tblk_mat
+// permutes the weights' rows and columns the same way, so the products are the model's.
+__device__ __forceinline__ uint32_t ld32(const half *p, bool ok) { return ok ? *reinterpret_cast<const uint32_t *>(p) : 0u; }
+__device__ __forceinline__ float gelu(float v) { return 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
+__device__ __forceinline__ float quad_sum(float v)
+{
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+}
+
+// LayerNorm of rows g (a[.][0], a[.][2]) and g + 8 (a[.][1], a[.][3]) over the first C of KT * 16 channels,
+// in place in the fragments.
+template <int KT>
+__device__ __forceinline__ void ln_frag(uint32_t (&a)[KT][4], int C, const float *lg, const float *lb, float eps, int t)
+{
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < KT; k++) {
+        const float2 p = unpack2(a[k][0]), q = unpack2(a[k][2]), r = unpack2(a[k][1]), u = unpack2(a[k][3]);
+        s0 += p.x + p.y + q.x + q.y;
+        s1 += r.x + r.y + u.x + u.y;
+    }
+    const float inv = 1.f / (float)C;
+    const float m0 = quad_sum(s0) * inv, m1 = quad_sum(s1) * inv;
+    float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < KT; k++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int c = 32 * (k >> 1) + 8 * t + 2 * ((k & 1) * 2 + h);  // the physical column (see pcol)
+            const float2 p = unpack2(a[k][h * 2]), r = unpack2(a[k][h * 2 + 1]);
+            const float e0 = c < C ? 1.f : 0.f, e1 = c + 1 < C ? 1.f : 0.f;
+            v0 += e0 * (p.x - m0) * (p.x - m0) + e1 * (p.y - m0) * (p.y - m0);
+            v1 += e0 * (r.x - m1) * (r.x - m1) + e1 * (r.y - m1) * (r.y - m1);
+        }
+    const float i0 = rsqrtf(quad_sum(v0) * inv + eps), i1 = rsqrtf(quad_sum(v1) * inv + eps);
+#pragma unroll
+    for (int k = 0; k < KT; k++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int c = 32 * (k >> 1) + 8 * t + 2 * ((k & 1) * 2 + h);
+            const float g0 = c < C ? lg[c] : 0.f, g1 = c + 1 < C ? lg[c + 1] : 0.f;
+            const float b0 = c < C ? lb[c] : 0.f, b1 = c + 1 < C ? lb[c + 1] : 0.f;
+            const float2 p = unpack2(a[k][h * 2]), r = unpack2(a[k][h * 2 + 1]);
+            a[k][h * 2] = pack2((p.x - m0) * i0 * g0 + b0, (p.y - m0) * i0 * g1 + b1);
+            a[k][h * 2 + 1] = pack2((r.x - m1) * i1 * g0 + b0, (r.y - m1) * i1 * g1 + b1);
+        }
+}
+
+__device__ __forceinline__ void mma16(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// One n8 tile's accumulators: fp32 {row g: c0, c1; row g + 8: c2, c3}, or fp16 pairs {row g, row g + 8}.
+template <bool A16>
+struct Acc;
+template <>
+struct Acc<false> {
+    float c[4];
+    __device__ __forceinline__ void zero() { c[0] = c[1] = c[2] = c[3] = 0.f; }
+    __device__ __forceinline__ void mma(const uint32_t (&a)[4], uint32_t b0, uint32_t b1) { ajinative::mma(c, a, b0, b1); }
+    __device__ __forceinline__ void get(float (&e)[4]) const { e[0] = c[0], e[1] = c[1], e[2] = c[2], e[3] = c[3]; }
+};
+template <>
+struct Acc<true> {
+    uint32_t c[2];
+    __device__ __forceinline__ void zero() { c[0] = c[1] = 0u; }
+    __device__ __forceinline__ void mma(const uint32_t (&a)[4], uint32_t b0, uint32_t b1) { mma16(c, a, b0, b1); }
+    __device__ __forceinline__ void get(float (&e)[4]) const
+    {
+        const float2 p = unpack2(c[0]), q = unpack2(c[1]);
+        e[0] = p.x, e[1] = p.y, e[2] = q.x, e[3] = q.y;
+    }
+};
+
+// KT: the stream's padded width / 16. PRE: the pre-GEMM. NC2: w2's 64-column chunks; NH of them (the
+// last) LayerNormed. A16: fp16 accumulation (full tensor rate on GeForce; fp32 sums run at half).
+// 8 warps, 16 tokens each.
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
+__global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
+{
+#if TBLK_OK
+    constexpr int CH = KT * 128, N1 = PRE ? KT / 4 : 0, NCH = N1 + NC2;  // uint4 per chunk; chunks
+    constexpr int NB2 = NC2 * 64, NB1 = PRE ? KT * 16 : 0, NOL = NH * 64;
+    extern __shared__ __align__(16) uint4 smb[];
+    float *sb2 = reinterpret_cast<float *>(smb + 2 * CH), *sb1 = sb2 + NB2, *sog = sb1 + NB1, *sob = sog + NOL;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
+    const bool v0 = r0 < p.M, v1 = r1 < p.M;
+    auto load = [&](int c, int buf) {
+        const uint4 *src = c < N1 ? p.w1 : p.w2;
+        const int np16 = c < N1 ? KT : p.np16, j = c < N1 ? c : c - N1;
+        uint4 *dst = smb + buf * CH;
+        for (int i = tid; i < CH; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * np16 + j * 4) * 32 + (i & 127)));
+        cp_commit();
+    };
+    load(0, 0);
+    for (int i = tid; i < NB2; i += 256) sb2[i] = p.b2 ? p.b2[i] : 0.f;
+    if (PRE)
+        for (int i = tid; i < NB1; i += 256) sb1[i] = p.b1[i];
+    if (NH)
+        for (int i = tid; i < NOL; i += 256) sog[i] = p.og[i], sob[i] = p.ob[i];
+    uint32_t a[KT][4];
+    {
+        const half *src = PRE ? p.a1 : p.x;
+        const int ss = PRE ? p.sa1 : p.sx;
+        const half *q0 = src + (size_t)(v0 ? r0 : 0) * ss + 8 * t, *q1 = src + (size_t)(v1 ? r1 : 0) * ss + 8 * t;
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = ld128(q0 + 32 * m, v0), u1 = ld128(q1 + 32 * m, v1);
+            a[2 * m][0] = u0.x, a[2 * m][2] = u0.y, a[2 * m + 1][0] = u0.z, a[2 * m + 1][2] = u0.w;
+            a[2 * m][1] = u1.x, a[2 * m][3] = u1.y, a[2 * m + 1][1] = u1.z, a[2 * m + 1][3] = u1.w;
+        }
+        if (PRE && p.gate) {
+            uint32_t gg[KT][4];
+            const half *g0 = p.gate + (size_t)(v0 ? r0 : 0) * p.sg + 8 * t, *g1 = p.gate + (size_t)(v1 ? r1 : 0) * p.sg + 8 * t;
+#pragma unroll
+            for (int m = 0; m < KT / 2; m++) {
+                const uint4 u0 = ld128(g0 + 32 * m, v0), u1 = ld128(g1 + 32 * m, v1);
+                gg[2 * m][0] = u0.x, gg[2 * m][2] = u0.y, gg[2 * m + 1][0] = u0.z, gg[2 * m + 1][2] = u0.w;
+                gg[2 * m][1] = u1.x, gg[2 * m][3] = u1.y, gg[2 * m + 1][1] = u1.z, gg[2 * m + 1][3] = u1.w;
+            }
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const float2 x = unpack2(a[k][e]), q = unpack2(gg[k][e]);
+                    a[k][e] = pack2(__fdividef(x.x, 1.f + __expf(-q.x)), __fdividef(x.y, 1.f + __expf(-q.y)));
+                }
+        }
+    }
+    uint32_t xr[PRE ? KT * 2 : 1][2];  // the residual, read early
+    if (PRE)
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = ld128(p.x + (size_t)(v0 ? r0 : 0) * p.sx + 32 * m + 8 * t, v0), u1 = ld128(p.x + (size_t)(v1 ? r1 : 0) * p.sx + 32 * m + 8 * t, v1);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                xr[(4 * m + q) % (PRE ? KT * 2 : 1)][0] = comp(u0, q);
+                xr[(4 * m + q) % (PRE ? KT * 2 : 1)][1] = comp(u1, q);
+            }
+        }
+    if (!PRE) ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
+    Acc<A16> z[PRE ? KT * 2 : 1];  // the pre-GEMM's output, n8 tile by n8 tile
+    uint32_t h[NH ? NH * 8 : 1][2];  // the held output chunks (fp16 pairs, rows g and g + 8)
+#pragma unroll
+    for (int c = 0; c < NCH; c++) {
+        cp_wait0();
+        __syncthreads();
+        if (c + 1 < NCH) load(c + 1, (c + 1) & 1);
+        if (PRE && c == N1) {
+            // z = fp16(acc + b1 + x), stored over x; then its LayerNorm as the A fragments
+#pragma unroll
+            for (int n = 0; n < KT * 2; n++) {
+                const int col = n * 8 + 2 * t;
+                const float bb0 = sb1[col], bb1 = sb1[col + 1];
+                float e[4];
+                z[n % (PRE ? KT * 2 : 1)].get(e);
+                const float2 x0 = unpack2(xr[n % (PRE ? KT * 2 : 1)][0]), x1 = unpack2(xr[n % (PRE ? KT * 2 : 1)][1]);
+                const uint32_t u0 = pack2(e[0] + bb0 + x0.x, e[1] + bb1 + x0.y), u1 = pack2(e[2] + bb0 + x1.x, e[3] + bb1 + x1.y);
+                a[n >> 1][(n & 1) * 2] = u0;
+                a[n >> 1][(n & 1) * 2 + 1] = u1;
+            }
+#pragma unroll
+            for (int m = 0; m < KT / 2; m++) {
+                if (v0) st128(p.x + (size_t)r0 * p.sx + 32 * m + 8 * t, a[2 * m][0], a[2 * m][2], a[2 * m + 1][0], a[2 * m + 1][2]);
+                if (v1) st128(p.x + (size_t)r1 * p.sx + 32 * m + 8 * t, a[2 * m][1], a[2 * m][3], a[2 * m + 1][1], a[2 * m + 1][3]);
+            }
+            ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
+        }
+        Acc<A16> acc[8];
+#pragma unroll
+        for (int n = 0; n < 8; n++) acc[n].zero();
+        const uint4 *B = smb + (c & 1) * CH;
+#pragma unroll
+        for (int k = 0; k < KT; k++)
+#pragma unroll
+            for (int n = 0; n < 4; n++) {
+                const uint4 b = B[(k * 4 + n) * 32 + lane];
+                acc[2 * n].mma(a[k], b.x, b.y);
+                acc[2 * n + 1].mma(a[k], b.z, b.w);
+            }
+        if (PRE && c < N1) {
+#pragma unroll
+            for (int n = 0; n < 8; n++) z[(c * 8 + n) % (PRE ? KT * 2 : 1)] = acc[n];
+            continue;
+        }
+        const int j = c - N1;
+        uint32_t st[8][2];
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const int col = j * 64 + n * 8 + 2 * t;
+            const float bb0 = sb2[col], bb1 = sb2[col + 1];
+            float e[4];
+            acc[n].get(e);
+            e[0] += bb0, e[1] += bb1, e[2] += bb0, e[3] += bb1;
+            if (ACT == 1)
+#pragma unroll
+                for (int q = 0; q < 4; q++) e[q] = gelu(e[q]);
+            const uint32_t u0 = pack2(e[0], e[1]), u1 = pack2(e[2], e[3]);
+            if (NH && j >= NC2 - NH) {
+                h[((j - (NC2 - NH)) * 8 + n) % (NH ? NH * 8 : 1)][0] = u0;
+                h[((j - (NC2 - NH)) * 8 + n) % (NH ? NH * 8 : 1)][1] = u1;
+            } else {
+                st[n][0] = u0;
+                st[n][1] = u1;
+            }
+        }
+        if (!(NH && j >= NC2 - NH))
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+                if (v0) st128(p.out + (size_t)r0 * p.so + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+                if (v1) st128(p.out + (size_t)r1 * p.so + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+            }
+    }
+    if (NH) {
+        constexpr int HN = NH ? NH * 8 : 1;
+        float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+        for (int n = 0; n < HN; n++) {
+            const float2 p0 = unpack2(h[n][0]), p1 = unpack2(h[n][1]);
+            s0 += p0.x + p0.y;
+            s1 += p1.x + p1.y;
+        }
+        const float inv = 1.f / (float)(NH ? NH * 64 : 1);
+        const float m0 = quad_sum(s0) * inv, m1 = quad_sum(s1) * inv;
+        float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+        for (int n = 0; n < HN; n++) {
+            const float2 p0 = unpack2(h[n][0]), p1 = unpack2(h[n][1]);
+            q0 += (p0.x - m0) * (p0.x - m0) + (p0.y - m0) * (p0.y - m0);
+            q1 += (p1.x - m1) * (p1.x - m1) + (p1.y - m1) * (p1.y - m1);
+        }
+        const float i0 = rsqrtf(quad_sum(q0) * inv + p.oeps), i1 = rsqrtf(quad_sum(q1) * inv + p.oeps);
+#pragma unroll
+        for (int n = 0; n < HN; n++) {
+            const int lc = 32 * (n >> 2) + 8 * t + 2 * (n & 3);  // physical, from the held region's start
+            const float g0 = sog[lc], g1 = sog[lc + 1], b0 = sob[lc], b1 = sob[lc + 1];
+            const float2 p0 = unpack2(h[n][0]), p1 = unpack2(h[n][1]);
+            h[n][0] = pack2((p0.x - m0) * i0 * g0 + b0, (p0.y - m0) * i0 * g1 + b1);
+            h[n][1] = pack2((p1.x - m1) * i1 * g0 + b0, (p1.y - m1) * i1 * g1 + b1);
+        }
+#pragma unroll
+        for (int m = 0; m < HN / 4; m++) {
+            if (v0) st128(p.out + (size_t)r0 * p.so + p.oc0 + 32 * m + 8 * t, h[4 * m][0], h[4 * m + 1][0], h[4 * m + 2][0], h[4 * m + 3][0]);
+            if (v1) st128(p.out + (size_t)r1 * p.so + p.oc0 + 32 * m + 8 * t, h[4 * m][1], h[4 * m + 1][1], h[4 * m + 2][1], h[4 * m + 3][1]);
+        }
+    }
+#endif
+}
+
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
+cudaError_t launch(const BlkP &p, cudaStream_t s)
+{
+    constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64) * 4;
+    static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    if (attr != cudaSuccess) return attr;
+    k_blk<KT, PRE, NC2, NH, ACT, A16><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
+    return cudaGetLastError();
+}
+template <int KT, bool PRE, int NC2, int NH, int ACT>
+cudaError_t launch(const BlkP &p, bool a16, cudaStream_t s)
+{
+    return a16 ? launch<KT, PRE, NC2, NH, ACT, true>(p, s) : launch<KT, PRE, NC2, NH, ACT, false>(p, s);
+}
+
+}  // namespace
+
+static int pcol(int l) { return (l & ~31) + 8 * ((l & 7) >> 1) + 2 * ((l & 31) >> 3) + (l & 1); }
+
+bool tblk_permute(float *w, float *bias, int K, int N)
+{
+    if (K % 32 || N % 32) return false;
+    std::vector<float> wp((size_t)K * N), bp(bias ? N : 0);
+    for (int k = 0; k < K; k++)
+        for (int n = 0; n < N; n++) wp[(size_t)k * N + n] = w[(size_t)pcol(k) * N + pcol(n)];
+    for (int n = 0; n < (int)bp.size(); n++) bp[n] = bias[pcol(n)];
+    std::copy(wp.begin(), wp.end(), w);
+    std::copy(bp.begin(), bp.end(), bias ? bias : bp.data());
+    return true;
+}
+
+cudaError_t tblk(const TBlk &b, cudaStream_t s)
+{
+    if (!b.w2 || !b.x || !b.out || !b.ln_g || !b.ln_b || b.M < 1) return cudaErrorInvalidValue;
+    const TMat &w2 = *b.w2;
+    const int kt = w2.Kpad / 16, nc2 = w2.Npad / 64;
+    if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1 | (uintptr_t)b.gate) % 16 || b.sx < w2.Kpad || b.so < w2.Npad || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
+    if ((b.gate && (b.sg % 8 || !b.w1)) || (b.w1 && b.sa1 % 8) || (b.w1 && (b.w1->Kpad != w2.Kpad || b.w1->Npad != w2.Kpad || !b.w1->bias || !b.a1 || b.sa1 % 2 || b.sa1 < w2.Kpad)))
+        return cudaErrorNotSupported;
+    int nh = 0;
+    if (b.oln_g) {
+        if (!b.oln_b || b.oln_c0 % 64 || w2.N != w2.Npad) return cudaErrorNotSupported;
+        nh = (w2.Npad - b.oln_c0) / 64;
+    }
+    const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
+    BlkP p{(const half *)b.a1, b.sa1, (const half *)b.gate, b.sg, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
+           b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
+           b.oln_eps, b.oln_c0};
+    const bool pre = b.w1 != nullptr;
+    // FlashRelay's (128 channels): qkvg (448), the crossing's projection (128), projection + FFN up (256, gate half normalised)
+    if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
+    if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);
+    if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
+    return cudaErrorNotSupported;
+}
+
+}  // namespace ajinative

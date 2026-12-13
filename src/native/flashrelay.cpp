@@ -17,11 +17,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "native/fr_kernels.h"
 #include "native/imgnet.h"
 #include "native/lane_attn.h"
+#include "native/tblk.h"
 #include "native/netres.h"
 
 namespace ajinative {
@@ -113,10 +115,11 @@ private:
     int *perm = nullptr;
     float *sgn = nullptr;
     // buffers (see build's lifetimes)
+    void *XA = nullptr, *XB = nullptr;
     void *XF = nullptr, *P00 = nullptr, *P11 = nullptr, *QKVG = nullptr, *O = nullptr, *H1 = nullptr, *S16 = nullptr, *PB = nullptr, *R16 = nullptr,
          *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *T1 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr, *BLN = nullptr,
          *V = nullptr, *TO = nullptr, *DV = nullptr;
-    float *FIRST = nullptr, *S = nullptr, *SS = nullptr, *X5 = nullptr, *Z0 = nullptr, *CUR = nullptr, *U = nullptr, *BODY = nullptr, *SRC = nullptr,
+    float *FIRST = nullptr, *SS = nullptr, *X5 = nullptr, *Z0 = nullptr, *CUR = nullptr, *U = nullptr, *BODY = nullptr, *SRC = nullptr,
           *P = nullptr, *LST = nullptr, *wsp = nullptr;
     float *DQ = nullptr, *DK = nullptr, *MASS = nullptr;
     int *IDS_SEED = nullptr, *IDS_EXP = nullptr;
@@ -157,7 +160,8 @@ struct Loader {
         return true;
     }
     // nn.Linear [N][K] (+ bias) as GEMM weights [K][N]; colscale per output column
-    TMat *lin(const std::string &n, int K, int N, bool bias, const std::vector<float> *colscale = nullptr, float scale = 1.f)
+    // tb: a tblk operand (permuted for its fragment I/O)
+    TMat *lin(const std::string &n, int K, int N, bool bias, const std::vector<float> *colscale = nullptr, float scale = 1.f, bool tb = false)
     {
         std::vector<float> w, b;
         if (!get(n + ".weight", {N, K}, &w) || (bias && !get(n + ".bias", {N}, &b))) return nullptr;
@@ -167,6 +171,7 @@ struct Loader {
             for (int k = 0; k < K; k++) t[(size_t)k * N + o] = w[(size_t)o * K + k] * sc;
             if (bias) b[o] *= sc;
         }
+        if (tb && !tblk_permute(t.data(), bias ? b.data() : nullptr, K, N)) return nullptr;
         return r.mat(t, bias ? &b : nullptr, K, N);
     }
     // Conv2d 3x3 [O][I][3][3] (+ bias) as gconv weights, output channels mapped by omap (new -> old, or all)
@@ -249,8 +254,8 @@ struct Loader {
         std::vector<float> cs(QS, 1.f);
         const float qs = kLog2e / std::sqrt(24.f);
         for (int i = 0; i < 96; i++) cs[i] = qs;
-        if (!ln(P + "norm1", &b->n1) || !ln(P + "norm2", &b->n2) || !ln(P + "ffn.norm_g", &b->ng) || !(b->qkvg = lin(P + "qkvg", C, QS, true, &cs)) ||
-            !(b->proj = lin(P + "proj", C, C, true)) || !(b->fc1 = lin(P + "ffn.fc1", C, 2 * C, true)) || !(b->fc2 = lin(P + "ffn.fc2", C, C, true)) ||
+        if (!ln(P + "norm1", &b->n1) || !ln(P + "norm2", &b->n2) || !ln(P + "ffn.norm_g", &b->ng) || !(b->qkvg = lin(P + "qkvg", C, QS, true, &cs, 1.f, true)) ||
+            !(b->proj = lin(P + "proj", C, C, true, nullptr, 1.f, true)) || !(b->fc1 = lin(P + "ffn.fc1", C, 2 * C, true, nullptr, 1.f, true)) || !(b->fc2 = lin(P + "ffn.fc2", C, C, true)) ||
             !dw(P + "ffn.dw", C, &b->dw, &b->dwb) || !lanes(P + "near_pos", sp.nn, 8, &b->nq, &b->nk, nullptr))
             return false;
         if (nf) {
@@ -266,7 +271,7 @@ struct Loader {
     }
     bool cross(const std::string &P, Cross *x)
     {
-        return ln(P + "norm_x", &x->n) && (x->proj = lin(P + "proj_x", C, C, true)) && conv(P + "conv_s", C, C, C, C, &x->conv);
+        return ln(P + "norm_x", &x->n) && (x->proj = lin(P + "proj_x", C, C, true, nullptr, 1.f, true)) && conv(P + "conv_s", C, C, C, C, &x->conv);
     }
 };
 
@@ -390,7 +395,8 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     lt.add(&f->P00, M * 160, {{2, 3}});
     lt.add(&f->P11, M * 160, {{2, 3}});
     lt.add((void **)&f->FIRST, M * C * 4, {{3, 10}});
-    lt.add((void **)&f->S, M * C * 4, {{3, 5}});
+    lt.add(&f->XA, M * C * 2, {{3, 9}, {15, 17}});  // the fp16 block streams (trunk, synthesis, exit tower), ping-pong
+    lt.add(&f->XB, M * C * 2, {{3, 9}});
     lt.add((void **)&f->SS, M * C * 4, {{3, 13}});
     lt.add(&f->PB, LM * 32, {{4, 18}});
     lt.add(&f->QKVG, M * QS * 2, {{4, 9}, {16, 16}});
@@ -438,7 +444,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
     if (!gprepare(ops, s, why)) return nullptr;
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
-    f->what = "FlashRelay 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, Haar phase head, fp32 streams";
+    f->what = "FlashRelay 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, Haar phase head, fp16 streams";
     return std::unique_ptr<ImgNet>(f.release());
 }
 
@@ -467,9 +473,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         a.r1f_stride = C;
         return Gc(op, a);
     };
-    auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0) -> cudaError_t {
+    auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
+                      bool a32 = true) -> cudaError_t {
         GConvArgs a = ga(src, ss, hh, ww, dst, ds, hh, ww);
-        a.acc32 = true;
+        a.acc32 = a32;
         a.act = act;
         a.r1 = r1;
         a.r1_stride = s1;
@@ -524,13 +531,19 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         CK(tdwconv2(S16, C, O, C, h, w, C, dw, dwb, false, H1, 2 * C, nullptr, s));
         return gemm(fc2, O, C, M, nullptr, 0, TAct::None, x);
     };
+    // fp16 sums in the block GEMMs (AJI_FR_ACC32=1: fp32, half the tensor rate on GeForce)
+    static const bool acc16 = !std::getenv("AJI_FR_ACC32");
     int *cur_ids = nullptr;
-    auto block = [&](Blk &b, float *x) -> cudaError_t {
+    auto block = [&](Blk &b, void *x) -> cudaError_t {
         if (collect) return cudaSuccess;
-        CK(gemm_ln(b.n1, x, *b.qkvg, QKVG, QS, TAct::None, nullptr, nullptr));
+        {
+            TBlk q;  // qkvg = LN1(x) W
+            q.x = x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QS; q.acc16 = acc16;
+            CK(tblk(q, s));
+        }
         pr.mark(P_QKV);
         TLaneAttn t;
-        t.qkv = QKVG; t.sq = QS; t.hqk = 24; t.hv = 32; t.cd = 24; t.H = h; t.W = w; t.gate = QKVG; t.sg = QS; t.out = O; t.so = C;
+        t.qkv = QKVG; t.sq = QS; t.hqk = 24; t.hv = 32; t.cd = 24; t.H = h; t.W = w; t.out = O; t.so = C;
         t.qo = 0; t.ko = 96; t.vo = 192; t.go = 320; t.oo = 0; t.heads = b.nn; t.ws = 8; t.shift = b.nshift; t.qlane = b.nq; t.klane = b.nk;
         CK(tlaneattn(t, s));
         const int nf = 4 - b.nn;
@@ -569,96 +582,136 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             CK(tlaneattn(t, s));
         }
         pr.mark(P_WIN);
-        CK(gemm(*b.proj, O, C, M, nullptr, 0, TAct::None, x));
+        {
+            TBlk f;  // x += proj(O * sigmoid(gate)); [a, LN_g(g)] = gelu(fc1(LN2(x)))
+            f.a1 = O; f.sa1 = C; f.gate = (const uint16_t *)QKVG + 320; f.sg = QS; f.w1 = b.proj; f.x = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;
+            f.w2 = b.fc1; f.out = H1; f.so = 2 * C; f.act = TAct::Gelu; f.oln_g = b.ng.g; f.oln_b = b.ng.b; f.oln_eps = b.ng.eps; f.oln_c0 = C; f.acc16 = acc16;
+            CK(tblk(f, s));
+        }
         pr.mark(P_PROJ);
-        CK(ffn(b.n2, b.ng, *b.fc1, *b.fc2, b.dw, b.dwb, x));
+        {
+            TDwGemm dg;  // x += fc2((dw(g) + b) * a)
+            dg.in = (const uint16_t *)H1 + C; dg.sin = 2 * C; dg.H = h; dg.W = w; dg.dw = b.dw; dg.dwb = b.dwb; dg.dwc = C; dg.mul = H1; dg.smul = 2 * C;
+            dg.out = x; dg.so = C; dg.add1 = x; dg.s1 = C;
+            cudaError_t e = tdwgemm(*b.fc2, dg, s);
+            if (e == cudaErrorNotSupported) {
+                CK(tdwconv2((const uint16_t *)H1 + C, 2 * C, O, C, h, w, C, b.dw, b.dwb, false, H1, 2 * C, nullptr, s));
+                TGemm gm;
+                gm.a = O; gm.sa = C; gm.M = M; gm.out = x; gm.so = C; gm.add1 = x; gm.s1 = C;
+                e = tgemm(*b.fc2, gm, s);
+            }
+            CK(e);
+        }
         pr.mark(P_FC2);
         return cudaSuccess;
     };
-    // x += conv(x) (fp32 map; its fp16 copy in S16)
+    // fp16 stream x -> y = x + conv(x)
+    auto resconv16 = [&](GOp &op, const void *x, void *y) -> cudaError_t {
+        CK(conv16(op, x, C, y, C, h, w, GAct::None, x, C, !acc16));
+        pr.mark(P_CONV);
+        return cudaSuccess;
+    };
+    // x (fp32) -> x + conv(x), its fp16 copy in S16
     auto resconv = [&](GOp &op, float *x, float *dst) -> cudaError_t {
         K(tconvert(x, true, C, S16, false, C, M, C, s));
         CK(conv32(op, S16, C, dst, x, h, w));
         pr.mark(P_CONV);
         return cudaSuccess;
     };
-    // PhaseCrossing: ss += pack11(d2s(proj(LN(x)))); ss += conv(gelu(ss))
+    // PhaseCrossing: ss += pack11(d2s(proj(LN(x)))); ss += conv(gelu(ss)); x fp16
     void *J = QKVG, *G16 = (uint16_t *)QKVG + (size_t)M * C;
-    auto crossing = [&](Cross &c, const float *x) -> cudaError_t {
-        CK(gemm_ln(c.n, x, *c.proj, J, C, TAct::None, nullptr, nullptr));
+    auto crossing = [&](Cross &c, void *x) -> cudaError_t {
+        if (!collect) {
+            TBlk q;
+            q.x = x; q.sx = C; q.M = M; q.ln_g = c.n.g; q.ln_b = c.n.b; q.ln_eps = c.n.eps; q.C = C; q.w2 = c.proj; q.out = J; q.so = C; q.acc16 = acc16;
+            CK(tblk(q, s));
+        }
         K(fr_cross_add(J, C, SS, G16, w, h, s));
         CK(conv32(c.conv, G16, C, SS, SS, h, w));
         return cudaSuccess;
     };
+    // x (fp16, in place) += A W
+    auto gemm_add16 = [&](const TMat &m, const void *a, void *x) -> cudaError_t {
+        if (collect) return cudaSuccess;
+        TGemm gm;
+        gm.a = a; gm.sa = C; gm.M = M; gm.out = x; gm.so = C; gm.add1 = x; gm.s1 = C;
+        return tgemm(m, gm, s);
+    };
 
     // 1-3: stem and the two packed streams
+    void *xs = XA, *xo = XB;
     K(fr_stem(in, in_f32, w_in, h_in, Wp, Hp, stem_w, stem_b, mean, XF, s));
     K(fr_pack(XF, Wp, Hp, P00, P11, s));
     CK(conv32(stem_pack, P00, 80, FIRST, nullptr, h, w));
     CK(conv32(stem_pack, P11, 80, SS, nullptr, h, w));
-    K(cudaMemcpyAsync(S, FIRST, (size_t)M * C * 4, cudaMemcpyDeviceToDevice, s));
+    K(tconvert(FIRST, true, C, xs, false, C, M, C, s));
     pr.mark(P_CONV);
     // 4: trunk
     for (int gi = 0; gi < 5; gi++) {
         cur_ids = nullptr;
         for (size_t i = 0; i < groups[gi].size(); i++) {
-            CK(block(groups[gi][i], S));
-            if ((gi == 0 || gi == 2) && i == 2) CK(resconv(gmid[gi], S, S));
+            CK(block(groups[gi][i], xs));
+            if ((gi == 0 || gi == 2) && i == 2) {
+                CK(resconv16(gmid[gi], xs, xo));
+                std::swap(xs, xo);
+            }
         }
-        CK(resconv(gconv[gi], S, S));
-        if (gi == 0) CK(crossing(cross[0], S));
+        CK(resconv16(gconv[gi], xs, xo));
+        std::swap(xs, xo);
+        if (gi == 0) CK(crossing(cross[0], xs));
         if (gi == 2) {
-            CK(crossing(cross[1], S));
+            CK(crossing(cross[1], xs));
             // the side tap of the (1,1) stream now, of the trunk after the feedback below
             void *Q1 = H1, *Q2 = (uint16_t *)H1 + (size_t)M * 64;
             K(tconvert(SS, true, C, S16, false, C, M, C, s));
             CK(conv16(side_tap, S16, C, Q2, 64, h, w, GAct::None));
             K(fr_unpack_zero(SS, O, w, h, s));
-            CK(gemm(*rev2, O, C, M, nullptr, 0, TAct::None, S));
-            K(tconvert(S, true, C, S16, false, C, M, C, s));
-            CK(conv16(side_tap, S16, C, Q1, 64, h, w, GAct::None));
+            CK(gemm_add16(*rev2, O, xs));
+            CK(conv16(side_tap, xs, C, Q1, 64, h, w, GAct::None));
             K(fr_d2s(Q1, 64, 16, PB, 16, w, h, s));
             K(fr_unpack_fill(Q2, 64, 16, PB, 16, PB, 16, true, w, h, s));
         }
         if (gi == 4) {
             CK(ffn(side_ffn.n2, side_ffn.ng, *side_ffn.fc1, *side_ffn.fc2, side_ffn.dw, side_ffn.dwb, SS));
-            CK(crossing(cross[2], S));
+            CK(crossing(cross[2], xs));
             K(fr_unpack_zero(SS, O, w, h, s));
-            CK(gemm(*rev4, O, C, M, nullptr, 0, TAct::None, S));
+            CK(gemm_add16(*rev4, O, xs));
             const size_t tiles = (size_t)((w + 31) / 32) * ((h + 31) / 32);
-            float *num = (float *)QKVG, *atoms = num + tiles * 64 * C, *den = atoms + tiles * 64 * C;
-            K(fr_atd(S, w, h, atd_dk, atd_dv, spool, sread, atd_g, num, den, atoms, s));
+            float *num = (float *)QKVG, *atoms = num + tiles * 64 * C, *den = atoms + tiles * 64 * C, *cs = den + tiles * 64;
+            K(fr_atd(xs, C, w, h, atd_dk, atd_dv, spool, sread, atd_g, num, den, atoms, cs, s));
         }
     }
-    // 5-8: synthesis stage
-    CK(resconv(mid_g5, S, X5));
-    K(tconvert(X5, true, C, S16, false, C, M, C, s));
+    // 5-8: synthesis stage: y = x + conv(x), z0 = chart_d(y) + chart_e(packed full), the blocks on z0 with taps into y
+    CK(resconv16(mid_g5, xs, xo));
+    K(tconvert(xo, false, C, X5, true, C, M, C, s));
     if (!collect) {
-        TGemm gm;  // z0 = chart_d(y) (fp32), then += chart_e over the re-packed (0,0) stream
-        gm.a = S16; gm.sa = C; gm.M = M; gm.out = Z0; gm.so = C; gm.out_f32 = true;
+        TGemm gm;
+        gm.a = xo; gm.sa = C; gm.M = M; gm.out = Z0; gm.so = C; gm.out_f32 = true;
         CK(tgemm(*chart_d, gm, s));
         void *pk = QKVG, *pk2 = (uint16_t *)QKVG + (size_t)M * 80;
         CK(fr_pack(XF, Wp, Hp, pk, pk2, s));
         CK(gemm(*chart_e, pk, 80, M, nullptr, 0, TAct::None, Z0));
-        CK(cudaMemcpyAsync(CUR, Z0, (size_t)M * C * 4, cudaMemcpyDeviceToDevice, s));
+        CK(tconvert(Z0, true, C, xs, false, C, M, C, s));
     }
     cur_ids = nullptr;
     for (size_t i = 0; i < g5.size(); i++) {
-        CK(block(g5[i], CUR));
+        CK(block(g5[i], xs));
         if (collect) continue;
         if (i == 3 || i == 7 || i == 11) {
-            CK(fr_sub(CUR, Z0, O, M, C, s));
+            float *hc = i == 11 ? U : CUR;
+            CK(tconvert(xs, false, C, hc, true, C, M, C, s));
+            CK(fr_sub(hc, Z0, O, M, C, s));
             CK(gemm(i == 3 ? *tap_h1 : i == 7 ? *tap_h2 : *tap_u, O, C, M, nullptr, 0, TAct::None, X5));
-            if (i == 11) CK(cudaMemcpyAsync(U, CUR, (size_t)M * C * 4, cudaMemcpyDeviceToDevice, s));
         } else if (i == 12) {
+            CK(tconvert(xs, false, C, CUR, true, C, M, C, s));
             CK(fr_sub(CUR, U, O, M, C, s));
             CK(gemm(*tap_h13, O, C, M, nullptr, 0, TAct::None, X5));
         }
     }
     CK(resconv(conv_g5, X5, X5));  // X5 is g_state now
-    CK(crossing(cross[3], X5));
-    // 10-14: dual-origin tail
     K(tconvert(X5, true, C, S16, false, C, M, C, s));
+    CK(crossing(cross[3], S16));
+    // 10-14: dual-origin tail
     CK(conv32(conv_after, S16, C, BODY, FIRST, h, w));
     K(tconvert(BODY, true, C, S16, false, C, M, C, s));
     CK(conv16(tail_unpack, S16, C, O, C, h, w, GAct::None));
@@ -674,9 +727,11 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     pr.mark(P_UP);
     // 15-17: Haar exit tower
     K(fr_src(X5, TACT, 32, PB, 16, XF, 32, perm, sgn, SRC, w, h, s));
-    K(cudaMemcpyAsync(P, SRC, (size_t)M * C * 4, cudaMemcpyDeviceToDevice, s));
-    CK(block(priv[0], P));
-    CK(block(priv[1], P));
+    xs = XA;
+    K(tconvert(SRC, true, C, xs, false, C, M, C, s));
+    CK(block(priv[0], xs));
+    CK(block(priv[1], xs));
+    K(tconvert(xs, false, C, P, true, C, M, C, s));
     K(fr_sub(P, SRC, O, M, C, s));
     CK(gemm(*priv_proj, O, C, M, DV, C, TAct::None, nullptr));
     // 18-23: phase head and output

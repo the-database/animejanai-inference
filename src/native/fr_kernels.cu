@@ -239,50 +239,72 @@ __global__ void k_gate(const half *ab, int sab, const half *bln, int sb, const f
 }
 
 // ---- Flash-ATD
-constexpr int AT = 64, AC = 128, ACH = 16;  // atoms, channels, tokens per chunk
+constexpr int AT = 64, AC = 128, PT = 256, PCH = 32;  // atoms, channels, tokens per pool CTA, per chunk
 
-__global__ void __launch_bounds__(256) k_atd_pool(const float *x, int w, int h, int tw, const float *dkhat, float spool, float *num, float *den)
+// A quarter of a 32 x 32 tile (reflected past the edge) per CTA: cosines to the atom keys, the pooling
+// weights, their weighted token sums into num / den (atomics over the quarters), the cosines of the tile's
+// real tokens into cs [h*w][64] for the read.
+__global__ void __launch_bounds__(256) k_atd_pool(const half *x, int sx, int w, int h, int tw, const float *dkhat, float spool, float *num, float *den,
+                                                  float *cs)
 {
     extern __shared__ float sm[];
-    float *sdk = sm, *sx = sdk + AT * AC, *sw = sx + ACH * AC, *sinv = sw + ACH * AT;
-    const int tile = blockIdx.x, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    for (int i = tid; i < AT * AC; i += 256) sdk[i] = dkhat[i];
+    float *sdk = sm, *sxs = sdk + AC * AT, *sw = sxs + PCH * AC, *sinv = sw + PCH * AT;  // sdk [c][a] (transposed)
+    const int tile = blockIdx.x >> 2, part = blockIdx.x & 3, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int i = tid; i < AT * AC; i += 256) sdk[(i % AC) * AT + i / AC] = dkhat[i];
     const int a = tid >> 2, cq = (tid & 3) * 32;
     float acc[32], dsum = 0.f;
 #pragma unroll
     for (int c = 0; c < 32; c++) acc[c] = 0.f;
-    for (int base = 0; base < 1024; base += ACH) {
+    for (int base = part * PT; base < part * PT + PT; base += PCH) {
         __syncthreads();
-        for (int i = tid; i < ACH * AC; i += 256) {
-            const int r = i / AC, c = i % AC, t = base + r;
+        for (int i = tid; i < PCH * AC / 8; i += 256) {
+            const int r = i / (AC / 8), c8 = (i % (AC / 8)) * 8, t = base + r;
             const int y = mref(ty * 32 + t / 32, h), xx = mref(tx * 32 + t % 32, w);
-            sx[i] = x[((size_t)y * w + xx) * AC + c];
+            const uint4 u = *reinterpret_cast<const uint4 *>(x + ((size_t)y * w + xx) * sx + c8);
+            const half2 *hp = reinterpret_cast<const half2 *>(&u);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float2 f = __half22float2(hp[j]);
+                sxs[r * AC + c8 + 2 * j] = f.x;
+                sxs[r * AC + c8 + 2 * j + 1] = f.y;
+            }
         }
         __syncthreads();
-        for (int r = warp; r < ACH; r += 8) {
+        for (int r = warp; r < PCH; r += 8) {
             float q = 0.f;
-            for (int c = lane; c < AC; c += 32) q += sx[r * AC + c] * sx[r * AC + c];
+            for (int c = lane; c < AC; c += 32) q += sxs[r * AC + c] * sxs[r * AC + c];
             q = wsum(q);
             if (lane == 0) sinv[r] = 1.f / fmaxf(sqrtf(q), 1e-6f);
         }
         __syncthreads();
-        for (int e = tid; e < ACH * AT; e += 256) {
-            const int r = e / AT, at = e % AT;
-            float d = 0.f;
-            for (int c = 0; c < AC; c++) d += sx[r * AC + c] * sdk[at * AC + c];
-            sw[e] = __expf(spool * (d * sinv[r] - 1.f));
+        // 8 (token, atom) cosines a thread: atom = tid & 63, tokens (tid >> 6) + 4 j
+        {
+            const int at = tid & 63, r0 = tid >> 6;
+            float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int c = 0; c < AC; c++) {
+                const float k = sdk[c * AT + at];
+#pragma unroll
+                for (int j = 0; j < 8; j++) d[j] += sxs[(r0 + 4 * j) * AC + c] * k;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int r = r0 + 4 * j, t = base + r, y = ty * 32 + t / 32, xx = tx * 32 + t % 32;
+                const float c = d[j] * sinv[r];
+                sw[r * AT + at] = __expf(spool * (c - 1.f));
+                if (y < h && xx < w) cs[((size_t)y * w + xx) * AT + at] = c;
+            }
         }
         __syncthreads();
-        for (int r = 0; r < ACH; r++) {
+        for (int r = 0; r < PCH; r++) {
             const float wv = sw[r * AT + a];
 #pragma unroll
-            for (int c = 0; c < 32; c++) acc[c] += wv * sx[r * AC + cq + c];
+            for (int c = 0; c < 32; c++) acc[c] += wv * sxs[r * AC + cq + c];
             if (tid < AT) dsum += sw[r * AT + tid];
         }
     }
 #pragma unroll
-    for (int c = 0; c < 32; c++) num[((size_t)tile * AT + a) * AC + cq + c] = acc[c];
-    if (tid < AT) den[(size_t)tile * AT + tid] = dsum;
+    for (int c = 0; c < 32; c++) atomicAdd(num + ((size_t)tile * AT + a) * AC + cq + c, acc[c]);
+    if (tid < AT) atomicAdd(den + (size_t)tile * AT + tid, dsum);
 }
 
 __global__ void k_atd_atoms(const float *num, const float *den, int th, int tw, const float *dv, float *atoms)
@@ -303,36 +325,54 @@ __global__ void k_atd_atoms(const float *num, const float *den, int th, int tw, 
     }
 }
 
-// a warp per token, 4 channels a lane
-__global__ void __launch_bounds__(256) k_atd_read(float *x, int w, int h, int tw, const float *dkhat, const float *atoms, float sread, const float *gate)
+// 4 rows of a tile per CTA, a warp per 16 tokens, 4 at a time: x += gate * (normalised read weights) . atoms
+__global__ void __launch_bounds__(256) k_atd_read(half *x, int sx, int w, int h, int tw, const float *cs, const float *atoms, float sread,
+                                                  const float *gate)
 {
     extern __shared__ float sm[];
-    float *sdk = sm, *sat = sdk + AT * AC;
-    const int tile = blockIdx.x, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    for (int i = tid; i < AT * AC; i += 256) {
-        sdk[i] = dkhat[i];
-        sat[i] = atoms[(size_t)tile * AT * AC + i];
-    }
+    float *sat = sm, *swr = sat + AT * AC;  // swr [8 warps][4][64]
+    const int tile = blockIdx.x >> 3, rows = (blockIdx.x & 7) * 4, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int i = tid; i < AT * AC / 4; i += 256)
+        reinterpret_cast<float4 *>(sat)[i] = reinterpret_cast<const float4 *>(atoms + (size_t)tile * AT * AC)[i];
     __syncthreads();
     const float4 gv = *reinterpret_cast<const float4 *>(gate + lane * 4);
-    for (int t = warp; t < 1024; t += 8) {
-        const int y = ty * 32 + t / 32, xx = tx * 32 + t % 32;
-        if (y >= h || xx >= w) continue;
-        float *px = x + ((size_t)y * w + xx) * AC + lane * 4;
-        const float4 v = *reinterpret_cast<const float4 *>(px);
-        const float inv = 1.f / fmaxf(sqrtf(wsum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w)), 1e-6f);
-        float o[4] = {0.f, 0.f, 0.f, 0.f}, sw = 0.f;
-        for (int a = 0; a < AT; a++) {
-            const float *d = sdk + a * AC + lane * 4;
-            const float cs = wsum(v.x * d[0] + v.y * d[1] + v.z * d[2] + v.w * d[3]) * inv;
-            const float wr = __expf(sread * (cs - 1.f));
-            sw += wr;
-            const float *at = sat + a * AC + lane * 4;
+    float *wr = swr + warp * 4 * AT;
+    for (int g4 = 0; g4 < 4; g4++) {
+        int px[4];
+        bool ok[4];
 #pragma unroll
-            for (int e = 0; e < 4; e++) o[e] += wr * at[e];
+        for (int j = 0; j < 4; j++) {
+            const int t = (rows + warp / 2) * 32 + (warp & 1) * 16 + g4 * 4 + j, y = ty * 32 + t / 32, xx = tx * 32 + t % 32;
+            ok[j] = y < h && xx < w;
+            px[j] = ok[j] ? y * w + xx : 0;
+            const float2 c = ok[j] ? *reinterpret_cast<const float2 *>(cs + (size_t)px[j] * AT + 2 * lane) : make_float2(1.f, 1.f);
+            const float e0 = __expf(sread * (c.x - 1.f)), e1 = __expf(sread * (c.y - 1.f));
+            const float inv = 1.f / fmaxf(wsum(e0 + e1), 1e-6f);
+            wr[j * AT + 2 * lane] = e0 * inv;
+            wr[j * AT + 2 * lane + 1] = e1 * inv;
         }
-        const float is = 1.f / fmaxf(sw, 1e-6f);
-        *reinterpret_cast<float4 *>(px) = make_float4(v.x + o[0] * is * gv.x, v.y + o[1] * is * gv.y, v.z + o[2] * is * gv.z, v.w + o[3] * is * gv.w);
+        __syncwarp();
+        float o[4][4] = {};
+        for (int a = 0; a < AT; a++) {
+            const float4 at = *reinterpret_cast<const float4 *>(sat + a * AC + lane * 4);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float v = wr[j * AT + a];
+                o[j][0] += v * at.x;
+                o[j][1] += v * at.y;
+                o[j][2] += v * at.z;
+                o[j][3] += v * at.w;
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (!ok[j]) continue;
+            half2 *p = reinterpret_cast<half2 *>(x + (size_t)px[j] * sx + lane * 4);
+            const float2 a0 = __half22float2(p[0]), a1 = __half22float2(p[1]);
+            p[0] = __floats2half2_rn(a0.x + o[j][0] * gv.x, a0.y + o[j][1] * gv.y);
+            p[1] = __floats2half2_rn(a1.x + o[j][2] * gv.z, a1.y + o[j][3] * gv.w);
+        }
     }
 }
 
@@ -454,19 +494,22 @@ cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const floa
     return cudaGetLastError();
 }
 
-cudaError_t fr_atd(float *x, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num, float *den,
-                   float *atoms, cudaStream_t s)
+cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num,
+                   float *den, float *atoms, float *cs, cudaStream_t s)
 {
     const int th = (h + 31) / 32, tw = (w + 31) / 32;
-    if (th * 32 - h > h - 1 || tw * 32 - w > w - 1) return cudaErrorInvalidValue;
-    const int sm1 = (AT * AC + ACH * AC + ACH * AT + ACH) * 4, sm2 = 2 * AT * AC * 4;
+    if (th * 32 - h > h - 1 || tw * 32 - w > w - 1 || sx % 8 || (uintptr_t)x % 16) return cudaErrorInvalidValue;
+    const int sm1 = (AC * AT + PCH * AC + PCH * AT + PCH) * 4, sm2 = (AT * AC + 8 * 4 * AT) * 4;
     static const cudaError_t a1 = cudaFuncSetAttribute(k_atd_pool, cudaFuncAttributeMaxDynamicSharedMemorySize, sm1);
     static const cudaError_t a2 = cudaFuncSetAttribute(k_atd_read, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2);
     if (a1 != cudaSuccess) return a1;
     if (a2 != cudaSuccess) return a2;
-    k_atd_pool<<<th * tw, 256, sm1, s>>>(x, w, h, tw, dkhat, spool, num, den);
+    cudaError_t e = cudaMemsetAsync(num, 0, (size_t)th * tw * AT * AC * 4, s);
+    if (e == cudaSuccess) e = cudaMemsetAsync(den, 0, (size_t)th * tw * AT * 4, s);
+    if (e != cudaSuccess) return e;
+    k_atd_pool<<<th * tw * 4, 256, sm1, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
     k_atd_atoms<<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
-    k_atd_read<<<th * tw, 256, sm2, s>>>(x, w, h, tw, dkhat, atoms, sread, gate);
+    k_atd_read<<<th * tw * 8, 256, sm2, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
     return cudaGetLastError();
 }
 
