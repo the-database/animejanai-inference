@@ -81,7 +81,10 @@ __device__ __forceinline__ float gelu(float x)
     const float a = fminf(fabsf(x), 8.f);
     const float p = fmaf(a, fmaf(a, fmaf(a, fmaf(a, fmaf(a, -0.000029923910915f, 0.00073987222277f), -0.0079774577171f), 0.053238179535f), 0.45891568065f),
                          1.1511471272f);
-    return fmaf(-0.5f * a, exp2f(-a * p), fmaxf(x, 0.f));
+    // (a / 2) 2^(-a p) as a 2^(-a p - 1), the exponent in one FMA; ex2's FTZ form (|a p| < 13: no denormal range check)
+    float e;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(fmaf(-a, p, -1.f)));
+    return fmaf(-a, e, fmaxf(x, 0.f));
 }
 __device__ __forceinline__ float quad_sum(float v)
 {
