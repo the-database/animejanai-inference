@@ -36,6 +36,7 @@ struct BlkP {
     int oc0;
     const half *asub, *add1;
     int s1;
+    half *xo;  // where the pre-GEMM's z goes (x, or another map)
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -243,8 +244,8 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
             }
 #pragma unroll
             for (int m = 0; m < KT / 2; m++) {
-                if (v0) st128(p.x + (size_t)r0 * p.sx + 32 * m + 8 * t, a[2 * m][0], a[2 * m][2], a[2 * m + 1][0], a[2 * m + 1][2]);
-                if (v1) st128(p.x + (size_t)r1 * p.sx + 32 * m + 8 * t, a[2 * m][1], a[2 * m][3], a[2 * m + 1][1], a[2 * m + 1][3]);
+                if (v0) st128(p.xo + (size_t)r0 * p.sx + 32 * m + 8 * t, a[2 * m][0], a[2 * m][2], a[2 * m + 1][0], a[2 * m + 1][2]);
+                if (v1) st128(p.xo + (size_t)r1 * p.sx + 32 * m + 8 * t, a[2 * m][1], a[2 * m][3], a[2 * m + 1][1], a[2 * m + 1][3]);
             }
             ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
         }
@@ -375,6 +376,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
 {
     const bool plain = !b.w1 && !b.ln_g;  // a plain GEMM (asub, add1)
     if (!b.w2 || !b.x || !b.out || (!plain && !b.ln_b) || b.M < 1) return cudaErrorInvalidValue;
+    if (b.xo && (!b.w1 || (uintptr_t)b.xo % 16)) return cudaErrorNotSupported;
     if ((b.asub || b.add1) && (!plain || b.oln_g || ((uintptr_t)b.asub | (uintptr_t)b.add1) % 16 || (b.add1 && (b.s1 % 8 || b.s1 < b.w2->Npad))))
         return cudaErrorNotSupported;
     const TMat &w2 = *b.w2;
@@ -390,7 +392,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
-           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1};
+           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x)};
     const bool pre = b.w1 != nullptr;
     // FlashRelay's (128 channels): qkvg (448), the crossing's projection (128), projection + FFN up (256, gate half normalised)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);

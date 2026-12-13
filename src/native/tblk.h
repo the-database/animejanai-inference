@@ -22,6 +22,7 @@ struct TBlk {
     const TMat *w1 = nullptr;
     void *x = nullptr;  // the stream, [M][sx] fp16 (padding past C zero); written with w1
     int sx = 0, M = 0;
+    void *xo = nullptr;  // with w1: z written here instead of over x (x then only read), [M][sx]
     const float *ln_g = nullptr, *ln_b = nullptr;  // LayerNorm over the first C channels
     float ln_eps = 1e-5f;
     int C = 0;

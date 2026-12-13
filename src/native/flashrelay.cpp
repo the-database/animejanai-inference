@@ -551,11 +551,12 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         return e;
     };
     int *cur_ids = nullptr;
-    auto block = [&](Blk &b, void *x) -> cudaError_t {
+    // xin (or null): the block's input, left as it is; x gets its output (no copy of xin into x first)
+    auto block = [&](Blk &b, void *x, void *xin = nullptr) -> cudaError_t {
         if (collect) return cudaSuccess;
         {
             TBlk q;  // qkvg = LN1(x) W
-            q.x = x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QS; q.acc16 = acc16;
+            q.x = xin ? xin : x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QS; q.acc16 = acc16;
             CK(tblk(q, s));
         }
         pr.mark(P_QKV);
@@ -624,7 +625,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         pr.mark(P_WIN);
         {
             TBlk f;  // x += proj(O) (O gated by the attention); [a, LN_g(g)] = gelu(fc1(LN2(x)))
-            f.a1 = O; f.sa1 = C; f.w1 = b.proj; f.x = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;
+            f.a1 = O; f.sa1 = C; f.w1 = b.proj; f.x = xin ? xin : x; f.xo = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;
             f.w2 = b.fc1; f.out = H1; f.so = 2 * C; f.act = TAct::Gelu; f.oln_g = b.ng.g; f.oln_b = b.ng.b; f.oln_eps = b.ng.eps; f.oln_c0 = C; f.acc16 = acc16;
             CK(tblk(f, s));
         }
@@ -681,13 +682,12 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     K(fr_pack(XF, Wp, Hp, P00, P11, s));
     CK(conv16(stem_pack, P00, 80, FIRST, C, h, w, GAct::None));
     CK(conv16(stem_pack, P11, 80, SS, C, h, w, GAct::None));
-    K(tconvert(FIRST, false, C, xs, false, C, M, C, s));
     pr.mark(P_CONV);
     // 4: trunk
     for (int gi = 0; gi < 5; gi++) {
         cur_ids = nullptr;
         for (size_t i = 0; i < groups[gi].size(); i++) {
-            CK(block(groups[gi][i], xs));
+            CK(block(groups[gi][i], xs, gi == 0 && i == 0 ? FIRST : nullptr));
             if ((gi == 0 || gi == 2) && i == 2) {
                 CK(resconv16(gmid[gi], xs, xo));
                 std::swap(xs, xo);
@@ -724,17 +724,17 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         TGemm ge;
         ge.a = P00; ge.sa = 80; ge.M = M; ge.out = Z0; ge.so = C; ge.add1 = Z0; ge.s1 = C;
         CK(tgemm(*chart_e, ge, s));
-        CK(tconvert(Z0, false, C, xs, false, C, M, C, s));
     }
     cur_ids = nullptr;
+    // block 0 reads z0 into the stream; the last (12) writes U, so the stream keeps block 11's output for its tap
     for (size_t i = 0; i < g5.size(); i++) {
-        CK(block(g5[i], xs));
+        const bool last = i == 12 && g5.size() == 13;
+        CK(last ? block(g5[i], U, xs) : block(g5[i], xs, i == 0 ? Z0 : nullptr));
         if (collect) continue;
         if (i == 3 || i == 7 || i == 11) {
-            if (i == 11) CK(cudaMemcpyAsync(U, xs, (size_t)M * C * 2, cudaMemcpyDeviceToDevice, s));
             CK(gemm_subadd16(i == 3 ? *tap_h1 : i == 7 ? *tap_h2 : *tap_u, xs, Z0, X5));
-        } else if (i == 12) {
-            CK(gemm_subadd16(*tap_h13, xs, U, X5));
+        } else if (last) {
+            CK(gemm_subadd16(*tap_h13, U, xs, X5));
         }
     }
     // the trunk's 3x3 convs sum in fp16 (as TensorRT's); the stems and everything from conv_after on keep fp32
@@ -755,8 +755,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // 15-17: Haar exit tower
     K(fr_src(GS, TACT, 32, PB, 16, XF, 32, perm, sgn, SRC, false, w, h, s));
     xs = XA;
-    K(tconvert(SRC, false, C, xs, false, C, M, C, s));
-    CK(block(priv[0], xs));
+    CK(block(priv[0], xs, SRC));
     CK(block(priv[1], xs));
     CK(lin16(*priv_proj, xs, SRC, nullptr, DV));
     // 18-23: phase head and output
