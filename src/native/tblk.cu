@@ -363,13 +363,16 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 #endif
 }
 
-// x += (a0 - s0) W0 + (a1 - s1) W1: two 128 -> 128 GEMMs on differences, x read and written once (FlashRelay's
-// synthesis readout, its taps two at a time). Chunks alternate the sources over each 64-column half, so one set of
-// accumulators; both sources' A rows stay in registers.
+// out = (a0 - s0) W0 + (a1 - s1) W1 (+ add): two 128 -> 128 GEMMs (FlashRelay's synthesis readout, its taps two at a
+// time; its chart). Chunks alternate the sources over each 64-column half, so one set of accumulators; both sources'
+// A rows stay in registers. Source i: stride sa[i], its first ka[i] columns (a multiple of 8; zeros past it), s[i] null
+// or at the same stride.
 struct TapP {
     const half *a[2], *sb[2];
     const uint4 *w[2];
-    half *x;
+    int sa[2], ka[2];
+    const half *add;
+    half *out;
     int M;
 };
 template <bool A16>
@@ -392,15 +395,26 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
     uint32_t a[2][8][4];
 #pragma unroll
     for (int sidx = 0; sidx < 2; sidx++) {
-        const half *q0 = p.a[sidx] + (size_t)(v0 ? r0 : 0) * 128 + 8 * t, *q1 = p.a[sidx] + (size_t)(v1 ? r1 : 0) * 128 + 8 * t;
-        const half *w0 = p.sb[sidx] + (size_t)(v0 ? r0 : 0) * 128 + 8 * t, *w1 = p.sb[sidx] + (size_t)(v1 ? r1 : 0) * 128 + 8 * t;
+        const int sa = p.sa[sidx];
+        const half *q0 = p.a[sidx] + (size_t)(v0 ? r0 : 0) * sa + 8 * t, *q1 = p.a[sidx] + (size_t)(v1 ? r1 : 0) * sa + 8 * t;
+        const half *sb = p.sb[sidx];
+        const half *w0 = sb + (size_t)(v0 ? r0 : 0) * sa + 8 * t, *w1 = sb + (size_t)(v1 ? r1 : 0) * sa + 8 * t;
 #pragma unroll
         for (int m = 0; m < 4; m++) {
-            const uint4 u0 = ld128(q0 + 32 * m, v0), u1 = ld128(q1 + 32 * m, v1), d0 = ld128(w0 + 32 * m, v0), d1 = ld128(w1 + 32 * m, v1);
+            const bool kin = 32 * m + 8 * t < p.ka[sidx];
+            uint4 u0 = ld128(q0 + 32 * m, v0 && kin), u1 = ld128(q1 + 32 * m, v1 && kin);
+            if (sb) {
+                const uint4 d0 = ld128(w0 + 32 * m, v0 && kin), d1 = ld128(w1 + 32 * m, v1 && kin);
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    reinterpret_cast<uint32_t *>(&u0)[q] = h2sub(comp(u0, q), comp(d0, q));
+                    reinterpret_cast<uint32_t *>(&u1)[q] = h2sub(comp(u1, q), comp(d1, q));
+                }
+            }
 #pragma unroll
             for (int q = 0; q < 4; q++) {
-                a[sidx][2 * m + (q >> 1)][(q & 1) * 2] = h2sub(comp(u0, q), comp(d0, q));
-                a[sidx][2 * m + (q >> 1)][(q & 1) * 2 + 1] = h2sub(comp(u1, q), comp(d1, q));
+                a[sidx][2 * m + (q >> 1)][(q & 1) * 2] = comp(u0, q);
+                a[sidx][2 * m + (q >> 1)][(q & 1) * 2 + 1] = comp(u1, q);
             }
         }
     }
@@ -427,8 +441,8 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         uint4 ad[2][2];
 #pragma unroll
         for (int m = 0; m < 2; m++) {
-            ad[m][0] = ld128(p.x + (size_t)(v0 ? r0 : 0) * 128 + j * 64 + 32 * m + 8 * t, v0);
-            ad[m][1] = ld128(p.x + (size_t)(v1 ? r1 : 0) * 128 + j * 64 + 32 * m + 8 * t, v1);
+            ad[m][0] = ld128(p.add + (size_t)(v0 ? r0 : 0) * 128 + j * 64 + 32 * m + 8 * t, v0 && p.add);
+            ad[m][1] = ld128(p.add + (size_t)(v1 ? r1 : 0) * 128 + j * 64 + 32 * m + 8 * t, v1 && p.add);
         }
         uint32_t st[8][2];
 #pragma unroll
@@ -441,8 +455,8 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         }
 #pragma unroll
         for (int m = 0; m < 2; m++) {
-            if (v0) st128(p.x + (size_t)r0 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
-            if (v1) st128(p.x + (size_t)r1 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+            if (v0) st128(p.out + (size_t)r0 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+            if (v1) st128(p.out + (size_t)r1 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
         }
     }
 #endif
@@ -608,13 +622,15 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     return cudaErrorNotSupported;
 }
 
-cudaError_t tblk_tap2(const void *a0, const void *s0, const TMat &w0, const void *a1, const void *s1, const TMat &w1, void *x, int M, bool acc16,
-                      cudaStream_t s)
+cudaError_t tblk_tap2(const TapSrc &x0, const TapSrc &x1, const void *add, void *out, int M, bool acc16, cudaStream_t s)
 {
-    for (const TMat *m : {&w0, &w1})
-        if (m->K != 128 || m->Kpad != 128 || m->Npad != 128 || m->bias) return cudaErrorNotSupported;
-    if (!a0 || !s0 || !a1 || !s1 || !x || M < 1 || ((uintptr_t)a0 | (uintptr_t)s0 | (uintptr_t)a1 | (uintptr_t)s1 | (uintptr_t)x) % 16) return cudaErrorInvalidValue;
-    TapP p{{(const half *)a0, (const half *)a1}, {(const half *)s0, (const half *)s1}, {(const uint4 *)w0.frag, (const uint4 *)w1.frag}, (half *)x, M};
+    for (const TapSrc *x : {&x0, &x1})
+        if (!x->w || x->w->K != 128 || x->w->Kpad != 128 || x->w->Npad != 128 || x->w->bias || x->sa % 8 || x->ka % 8 || x->ka > 128 || x->ka > x->sa ||
+            ((uintptr_t)x->a | (uintptr_t)x->sub) % 16 || !x->a)
+            return cudaErrorNotSupported;
+    if (!out || M < 1 || ((uintptr_t)add | (uintptr_t)out) % 16) return cudaErrorInvalidValue;
+    TapP p{{(const half *)x0.a, (const half *)x1.a}, {(const half *)x0.sub, (const half *)x1.sub}, {(const uint4 *)x0.w->frag, (const uint4 *)x1.w->frag},
+           {x0.sa, x1.sa}, {x0.ka, x1.ka}, (const half *)add, (half *)out, M};
     const unsigned grid = (unsigned)((M + 127) / 128);
     if (acc16)
         k_tap2<true><<<grid, 256, 2 * 8 * 128 * 16, s>>>(p);

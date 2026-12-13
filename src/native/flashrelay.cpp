@@ -374,11 +374,13 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     {  // z0 += pixel-unshuffle(chart_e(full)): over the packed stream p00 (channel (3 + j) * 4 + q is full[j] at phase q)
         std::vector<float> e;
         if (!L.get("chart_e.weight", {32, 16}, &e)) return nullptr;
-        std::vector<float> we((size_t)80 * C, 0.f);
+        // K padded to 128 (zero rows) for tblk_tap2, which runs it with chart_d
+        std::vector<float> we((size_t)C * C, 0.f);
         for (int c = 0; c < 32; c++)
             for (int j = 0; j < 16; j++)
                 for (int q = 0; q < 4; q++) we[(size_t)((3 + j) * 4 + q) * C + c * 4 + q] = e[c * 16 + j];
-        f->chart_e = r.mat(we, nullptr, 80, C);
+        if (!tblk_permute(we.data(), nullptr, C, C)) return refuse(why, "chart_e"), nullptr;
+        f->chart_e = r.mat(we, nullptr, C, C);
     }
     for (size_t i = 0; i < kG5.size(); i++) {
         Blk b;
@@ -731,12 +733,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     }
     // 5-8: synthesis stage: y = x + conv(x), z0 = chart_d(y) + chart_e(packed full), the blocks on z0 with taps into y
     CK(resconv16(mid_g5, xs, X5));
-    if (!collect) {
-        CK(lin16(*chart_d, X5, nullptr, nullptr, Z0));
-        TGemm ge;
-        ge.a = P00; ge.sa = 80; ge.M = M; ge.out = Z0; ge.so = C; ge.add1 = Z0; ge.s1 = C;
-        CK(tgemm(*chart_e, ge, s));
-    }
+    if (!collect) CK(tblk_tap2({X5, nullptr, C, C, chart_d}, {P00, nullptr, 80, 80, chart_e}, nullptr, Z0, M, false, s));
     cur_ids = nullptr;
     // block 0 reads z0 into the stream; blocks 4 and 8 move it to the other buffer, so block 3's output (h1) stays
     // for block 7's (h2) and both taps run in one GEMM; the last (12) writes U, so the stream keeps block 11's
@@ -747,8 +744,8 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         if (i == 4 || i == 8) std::swap(xs, xo);
         CK(block(g5[i], i == 12 ? U : xs, i == 12 ? xs : in));
         if (collect) continue;
-        if (i == 7) CK(tblk_tap2(xo, Z0, *tap_h1, xs, Z0, *tap_h2, X5, M, false, s));
-        if (i == 12) CK(tblk_tap2(xs, Z0, *tap_u, U, xs, *tap_h13, X5, M, false, s));
+        if (i == 7) CK(tblk_tap2({xo, Z0, C, C, tap_h1}, {xs, Z0, C, C, tap_h2}, X5, X5, M, false, s));
+        if (i == 12) CK(tblk_tap2({xs, Z0, C, C, tap_u}, {U, xs, C, C, tap_h13}, X5, X5, M, false, s));
     }
     // the trunk's 3x3 convs sum in fp16 (as TensorRT's); the stems and everything from conv_after on keep fp32
     // sums (fp16 there: -1.5 dB at 640x480)
