@@ -16,8 +16,7 @@ bool layout(const Plan &plan, int in_w, int in_h, Layout *out, std::string *why)
     };
     if (plan.steps.empty()) return fail("empty plan");
     const int u = plan.unshuffle, r = plan.depth_to_space;
-    if (in_w % u || in_h % u) return fail("this model needs even video dimensions");
-    if (plan.aligned_only && (in_w % u || in_h % u)) return fail("this model needs aligned video dimensions");
+    if (const char *reason = plan.grid.mismatch(in_w, in_h, u)) return fail(reason);
 
     Layout L;
     L.u = u;

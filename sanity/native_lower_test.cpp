@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "native/layout.h"
 #include "native/lower.h"
 #include "native/onnx_graph.h"
 #include "onnx_pb.h"
@@ -29,21 +30,35 @@ bool lower_bytes(const std::string &model, Plan *p, std::string *why)
 }
 
 // SPANF3 2x with unshuffle, `blocks` blocks of c channels, exported the way PyTorch does it
-std::string spanf3(int c, int blocks, bool space_to_depth)
+std::string spanf3(int c, int blocks, bool space_to_depth, int alignment = 2)
 {
     G g;
     // the shape plumbing for the alignment pad and output crop: Shape -> Gather -> ... (not data)
     g.node("Shape", {"input"}, {"shp"});
-    g.init(tensor("idx", {1}, 7));
-    g.node("Gather", {"shp", "idx"}, {"hdim"});
-    g.node("Pad", {"input", "hdim"}, {"padded"}, {attr_s("mode", "reflect")});
+    g.init(tensor_i("idx", {2}, {2, 3}));
+    g.init(tensor_i("align", {1}, {alignment}));
+    g.init(tensor_i("scale", {1}, {2}));
+    g.init(tensor_i("zeros", {6}, {0, 0, 0, 0, 0, 0}));
+    g.node("Gather", {"shp", "idx"}, {"hw"});
+    const auto delta = g.op2("Sub", "align", g.op2("Mod", "hw", "align"));
+    g.node("Concat", {"zeros", g.op2("Mod", delta, "align")}, {"pads"}, {attr_i("axis", 0)});
+    g.node("Pad", {"input", "pads"}, {"padded"}, {attr_s("mode", "reflect")});
     std::string u;
     if (space_to_depth) {
         u = g.op1("SpaceToDepth", "padded", {attr_i("blocksize", 2)});
     } else {
-        g.node("Reshape", {"padded", "shp"}, {"r1"});
+        g.init(tensor_i("nc1", {1}, {1}));
+        g.init(tensor_i("nc3", {1}, {3}));
+        g.init(tensor_i("nc12", {1}, {12}));
+        g.init(tensor_i("h", {1}, {2}));
+        g.init(tensor_i("w", {1}, {3}));
+        const auto half_h = g.op2("Div", g.op2("Gather", "shp", "h"), "scale");
+        const auto half_w = g.op2("Div", g.op2("Gather", "shp", "w"), "scale");
+        g.node("Concat", {"nc1", "nc3", half_h, "scale", half_w, "scale"}, {"a"}, {attr_i("axis", 0)});
+        g.node("Concat", {"nc1", "nc12", half_h, half_w}, {"b"}, {attr_i("axis", 0)});
+        g.node("Reshape", {"padded", "a"}, {"r1"});
         g.node("Transpose", {"r1"}, {"tr"}, {attr_ints("perm", {0, 1, 3, 5, 2, 4})});
-        g.node("Reshape", {"tr", "shp"}, {"unsh"});
+        g.node("Reshape", {"tr", "b"}, {"unsh"});
         u = "unsh";
     }
     const std::string feat = g.conv(u, 12, c, 3);
@@ -62,8 +77,8 @@ std::string spanf3(int c, int blocks, bool space_to_depth)
     g.node("Concat", {feat, x, out_b1, mid}, {cat}, {attr_i("axis", 1)});
     const std::string y = g.conv(g.conv(cat, 4 * c, c, 1), c, 48, 3);
     const std::string d = g.op1("DepthToSpace", y, {attr_i("blocksize", 4), attr_s("mode", "CRD")});
-    g.node("Slice", {d, "zero", "hdim"}, {"output"});
-    g.init(tensor("zero", {1}, 7));
+    g.init(tensor_i("start", {2}, {0, 0}));
+    g.node("Slice", {d, "start", g.op2("Mul", "hw", "scale"), "idx"}, {"output"});
     return g.bytes("input", "output");
 }
 
@@ -206,10 +221,16 @@ int main()
     Plan p;
     std::string why;
 
+    {
+        Layout l;
+        CHECK(lower_bytes(spanf3(48, 5, false, 8), &p, &why));
+        CHECK(layout(p, 32, 32, &l, &why));
+        CHECK(!layout(p, 34, 34, &l, &why));
+    }
     for (bool s2d : {false, true}) {
         CHECK(lower_bytes(spanf3(48, 5, s2d), &p, &why));
         CHECK(p.steps.size() == 18);                 // head + 5 x 3 + concat + tail
-        CHECK(p.unshuffle == 2 && p.depth_to_space == 4 && p.aligned_only);
+        CHECK(p.unshuffle == 2 && p.depth_to_space == 4 && p.grid.alignment == 2);
         CHECK(p.steps[0].in == 2 && p.steps[0].src == kModelInput && p.steps[0].cin == 12);
         CHECK(count(p, 2, 0) == 5 && count(p, 0, 1) == 10);   // tanh gates, ReLU convs
         CHECK(p.steps[16].kind == PlanStep::CONCAT && p.steps[16].nsrc == 4 && p.steps[16].c == 48);
@@ -223,7 +244,7 @@ int main()
 
     for (bool leaky : {false, true}) {
         CHECK(lower_bytes(compact(64, 16, leaky), &p, &why));
-        CHECK(p.steps.size() == 18 && p.unshuffle == 1 && p.depth_to_space == 2 && !p.aligned_only);
+        CHECK(p.steps.size() == 18 && p.unshuffle == 1 && p.depth_to_space == 2 && p.grid.alignment == 1);
         CHECK(p.steps[0].in == 1 && p.steps[0].act == 2 && !p.steps[0].w.slope.empty());
         CHECK(p.steps.back().out == 1 && p.steps.back().resid == kModelInput);
         if (leaky) CHECK(p.steps[5].w.slope[3] == 0.1f);
@@ -344,6 +365,15 @@ int main()
         CHECK(p.model_channels.empty() && p.channels[0] == 24 && p.steps[1].cin == 24 && p.steps[1].w.w.size() == (size_t)9 * 24 * 24);
     }
 
+    // ONNX broadcasts from the right. A rank-one RGB-sized vector acts on W, not C.
+    {
+        G g;
+        g.init(tensor("width", {3}, 1, 0.45f));
+        const std::string z = g.op2("Sub", "input", "width");
+        const std::string y = g.conv(g.op1("Relu", g.conv(z, 3, 48, 3)), 48, 3, 3);
+        CHECK(!lower_bytes(g.bytes("input", y), &p, &why));
+    }
+
     // refusals, with a reason
     {
         G g;
@@ -360,6 +390,36 @@ int main()
         G g;  // ends without depth-to-space, not in RGB
         const std::string y = g.conv(g.op1("Relu", g.conv("input", 3, 48, 3)), 48, 6, 3);
         CHECK(!lower_bytes(g.bytes("input", y), &p, &why) && !why.empty());
+    }
+
+    // The input unshuffle needs a 2x2 split as well.
+    for (int r : {1, 2}) {
+        G g;
+        g.init(tensor_i("a", {6}, {1, 3, 16, r, 16, 4 / r}));
+        g.init(tensor_i("b", {4}, {1, 12, 16, 16}));
+        g.node("Reshape", {"input", "a"}, {"r1"});
+        g.node("Transpose", {"r1"}, {"tr"}, {attr_ints("perm", {0, 1, 3, 5, 2, 4})});
+        g.node("Reshape", {"tr", "b"}, {"unsh"});
+        const auto y = g.conv(g.op1("Relu", g.conv("unsh", 12, 48, 3)), 48, 12, 3);
+        const auto out = g.op1("DepthToSpace", y, {attr_i("blocksize", 2)});
+        CHECK(lower_bytes(g.bytes("input", out), &p, &why) == (r == 2));
+    }
+
+    // The same transpose with a 1x4 grid instead of 2x2 permutes different pixels.
+    for (int r : {1, 2}) {
+        G g;
+        const std::string y = g.conv(g.op1("Relu", g.conv("input", 3, 48, 3)), 48, 12, 3);
+        g.init(tensor_i("a", {6}, {1, 3, r, 4 / r, 32, 32}));
+        g.init(tensor_i("b", {4}, {1, 3, 64, 64}));
+        g.node("Reshape", {y, "a"}, {"r1"});
+        g.node("Transpose", {"r1"}, {"tr"}, {attr_ints("perm", {0, 1, 4, 2, 5, 3})});
+        g.node("Reshape", {"tr", "b"}, {"out"});
+        CHECK(lower_bytes(g.bytes("input", "out"), &p, &why) == (r == 2));
+        if (r == 2) {
+            Layout l;
+            CHECK(layout(p, 32, 32, &l, &why));
+            CHECK(!layout(p, 64, 16, &l, &why));
+        }
     }
 
     // output forms: 1x (the last conv's 3 channels are the output), 3x, a final Clip(0, 1)

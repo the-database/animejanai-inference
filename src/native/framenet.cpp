@@ -153,10 +153,10 @@ public:
         return ex->device_bytes() + (in16 ? (size_t)3 * maxw * maxh * 2 : 0) + (out16 ? (size_t)3 * maxw * maxh * sc * sc * 2 : 0);
     }
     size_t weight_bytes() const override { return ex->weight_bytes(); }
-    bool accepts(int w, int h) const override { return w > 0 && h > 0 && w <= maxw && h <= maxh && w % u == 0 && h % u == 0; }
+    bool accepts(int w, int h) const override { return ex->accepts(w, h); }
 
     std::unique_ptr<Executor> ex;
-    int sc = 1, u = 1, maxw = 0, maxh = 0;
+    int sc = 1, maxw = 0, maxh = 0;
     void *in16 = nullptr, *out16 = nullptr;
     std::string what;
 };
@@ -176,7 +176,6 @@ std::unique_ptr<ImgNet> build_lowered(const OnnxGraph &g, int max_w, int max_h, 
     auto n = std::make_unique<LoweredImg>();
     n->ex = std::move(ex);
     n->sc = plan.depth_to_space / plan.unshuffle;
-    n->u = plan.unshuffle;
     n->maxw = max_w;
     n->maxh = max_h;
     n->what = describe(plan);

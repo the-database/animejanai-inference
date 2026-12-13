@@ -18,7 +18,7 @@
  *     after the last conv, optionally plus the nearest-upsampled model input (SRVGG's skip: a
  *     Resize that is pixel replication, nearest_replicates in onnx_graph.h) and a final
  *     Clip(0, 1), into the output.
- * Casts between float types, Identity / Dropout, and Pad / Slice used to align the input to the unshuffle factor
+ * Casts between float types, Identity / Dropout, and Pad / Slice used to align the input
  * and crop the output back, pass through (the executor then requires aligned sizes). Any other
  * op on the data path refuses the model. Host only.
  */
@@ -63,13 +63,29 @@ struct PlanStep {
     int srcs[4] = {-1, -1, -1, -1};
 };
 
+// A smaller tile must obey the same ONNX shape constraints as the allocation.
+struct InputGrid {
+    int64_t shuffle_h = 0, shuffle_w = 0;  // feature grid fixed by a Reshape-based shuffle or unshuffle
+    int64_t alignment = 1;      // a dynamic Pad is a no-op on multiples of this size
+
+    const char *mismatch(int w, int h, int u) const
+    {
+        if (w < 1 || h < 1) return "invalid input size";
+        if (w % u || h % u) return "this model needs even video dimensions";
+        if (w % alignment || h % alignment) return "this model needs aligned video dimensions";
+        if (shuffle_h && (h / u != shuffle_h || w / u != shuffle_w))
+            return "input grid differs from the model's Reshape";
+        return nullptr;
+    }
+};
+
 struct Plan {
     std::vector<PlanStep> steps;
     std::vector<int> channels;   // per feature id
     std::vector<int> model_channels;  // the model's own, when narrower ones were widened to a kernel width (else empty)
     int unshuffle = 1;           // the input is pixel-unshuffled by this before the first conv
     int depth_to_space = 1;      // the output is depth-to-space'd by this after the last conv
-    bool aligned_only = false;   // the graph pads/crops to the unshuffle factor: sizes must be multiples
+    InputGrid grid;
     bool fp32_weights = false;   // the model was exported in fp32 (the kernels compute in fp16)
     bool in_norm = false;        // the input is normalized per channel (the steps reading it carry it)
     bool out_clamp = false;      // the output is clamped to [0, 1] (the output step carries it)
