@@ -1,4 +1,5 @@
 // native/tblk.cu — see tblk.h.
+#include <cstdlib>
 #include <algorithm>
 #include <cstdint>
 #include <vector>
@@ -38,6 +39,7 @@ struct BlkP {
     int s1;
     half *xo;  // where the pre-GEMM's z goes (x, or another map)
     int uw;    // the unpack-and-shift A's map width (UNZ)
+    int pf;    // > 0: prefetch into L2 the token rows of block blockIdx.x + pf (a wave ahead)
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -181,6 +183,14 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
         cp_commit();
     };
     load(0, 0);
+    if (!UNZ && p.pf && (int)blockIdx.x + p.pf < (int)gridDim.x) {
+        // the block a wave from now finds its A rows in L2 (each block's start waits on them from DRAM)
+        const int rr = ((int)blockIdx.x + p.pf) * 128 + (tid >> 1);
+        if (rr < p.M) {
+            const half *q = (PRE ? p.a1 : p.x) + (size_t)rr * (PRE ? p.sa1 : p.sx) + (tid & 1) * 64;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(q));
+        }
+    }
     for (int i = tid; i < NB2; i += 256) sb2[i] = p.b2 ? p.b2[i] : 0.f;
     if (PRE)
         for (int i = tid; i < NB1; i += 256) sb1[i] = p.b1[i];
@@ -608,7 +618,14 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
-           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w};
+           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w, 0};
+    static const int waves_ahead = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        return std::getenv("AJI_FR_PF0") ? 0 : 2 * n;
+    }();
+    p.pf = waves_ahead;
     const bool pre = b.w1 != nullptr;
     if (b.unz_w) {
         if (!plain || b.asub || kt != 8 || nc2 != 2 || nh || act || b.unz_w < 1 || b.M % b.unz_w) return cudaErrorNotSupported;
