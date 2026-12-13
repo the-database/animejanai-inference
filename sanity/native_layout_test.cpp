@@ -57,7 +57,7 @@ int test_refusals()
     p.steps.push_back(conv(kModelInput, kModelOutput, 12, 12, Input::NCHW3Unshuffle2, Output::DepthToSpace2));
     p.unshuffle = 2;
     p.depth_to_space = 2;
-    CHECK(!layout(p, 63, 64, &L, &why) && why == "this model needs even video dimensions");
+    CHECK(!layout(p, 63, 64, &L, &why) && why == "input dimensions must be multiples of the pixel-unshuffle factor");
     CHECK(!layout(p, 64, 31, &L, &why));
     CHECK(layout(p, 64, 32, &L, &why));
     CHECK(L.u == 2 && L.W == 32 && L.H == 16 && L.out_w == 64 && L.out_h == 32);

@@ -51,6 +51,7 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
 
     std::unique_ptr<Executor> e(new Executor());
     e->u_ = L.u;
+    e->grid_ = plan.grid;
     e->W_ = L.W;
     e->H_ = L.H;
     e->out_w_ = L.out_w;
@@ -207,7 +208,7 @@ bool Executor::enable_gate_projection()
 
 cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s) const
 {
-    if (w < 1 || h < 1 || w % u_ || h % u_ || w / u_ > W_ || h / u_ > H_) return cudaErrorInvalidValue;
+    if (!accepts(w, h)) return cudaErrorInvalidValue;
     const int W = w / u_, H = h / u_;
     for (size_t i = 0; i < steps_.size(); ++i) {
         const Step &st = steps_[i];

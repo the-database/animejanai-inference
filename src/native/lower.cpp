@@ -179,7 +179,7 @@ struct Lowerer {
     }
 
     // A per-channel constant of an elementwise op on the input: a scalar or 3 values over the
-    // channel axis ([3], [3,1,1], [1,3,1,1]).
+    // channel axis ([3,1,1], [1,3,1,1]). A rank-one [3] broadcasts across width.
     bool channel_const(const std::string &name, float v[3])
     {
         const OnnxTensor *t = constant(name);
@@ -195,7 +195,7 @@ struct Lowerer {
             if (d != 1) big++;
         if (big != 1 || t->dims.empty()) return false;
         const size_t nd = t->dims.size();
-        if (!(nd == 1 || (nd >= 3 && t->dims[nd - 3] == 3))) return false;  // the channel axis
+        if ((nd != 3 && nd != 4) || t->dims[nd - 3] != 3) return false;
         for (int c = 0; c < 3; c++) v[c] = f[c];
         return true;
     }
@@ -245,8 +245,99 @@ struct Lowerer {
         return true;
     }
 
-    // Pad / Slice on the data path: accepted as alignment to the unshuffle factor when their
-    // amounts are computed (from Shape) or are zero / open-ended; anything else is a real crop.
+    const OnnxNode *producer(const std::string &name) const
+    {
+        auto it = prod.find(name);
+        if (it == prod.end()) return nullptr;
+        const auto &p = node(it->second);
+        return p.domain.empty() || p.domain == "ai.onnx" ? &p : nullptr;
+    }
+    bool integers(const std::string &name, std::vector<int64_t> *v)
+    {
+        const auto *t = constant(name);
+        return t && t->ints(v);
+    }
+    static void normalize_axes(std::vector<int64_t> &axes)
+    {
+        for (auto &axis : axes)
+            if (axis < 0) axis += 4;  // NCHW
+    }
+    bool spatial_dims(const std::string &name, std::vector<int64_t> *axes)
+    {
+        const auto *get = producer(name);
+        if (!get || get->op != "Gather" || get->in.size() != 2) return false;
+        const auto axis = get->attr_i("axis", 0);
+        const auto *shape = producer(get->in[0]);
+        if ((axis != 0 && axis != -1) || !shape || shape->op != "Shape" || shape->in.size() != 1 ||
+            (shape->in[0] != g.inputs[0] && canon(shape->in[0]) != X) ||
+            shape->attr_i("start", 0) != 0 || shape->attr("end") || !integers(get->in[1], axes) || axes->empty()) return false;
+        normalize_axes(*axes);
+        return std::all_of(axes->begin(), axes->end(), [](int64_t d) { return d == 2 || d == 3; });
+    }
+
+    // A dynamic pad is removable only if every entry vanishes on the execution grid.
+    bool zero_pad(const std::string &name, int &remaining)
+    {
+        if (--remaining < 0) return false;
+        std::vector<int64_t> v;
+        if (integers(name, &v)) return std::all_of(v.begin(), v.end(), [](int64_t x) { return !x; });
+        const auto *p = producer(name);
+        if (!p || p->in.empty()) return false;
+        // Raw torch.onnx.export casts the pad vector and creates its leading zeros at runtime.
+        if (p->op == "Cast" && p->attr_i("to", 0) == ONNX_INT64) return zero_pad(p->in[0], remaining);
+        if (p->op == "ConstantOfShape") {
+            const auto *fill = p->attr("value");
+            return !fill || (fill->t.ints(&v) && v.size() == 1 && v[0] == 0);
+        }
+        // These operations only rearrange or select entries of the pad vector.
+        if (p->op == "Reshape" || p->op == "Transpose" || p->op == "Unsqueeze" || p->op == "Slice")
+            return zero_pad(p->in[0], remaining);
+        if (p->op == "Concat") {
+            for (const auto &s : p->in)
+                if (!zero_pad(s, remaining)) return false;
+            return true;
+        }
+        // (m - (input spatial dimension % m)) % m
+        if (p->op != "Mod" || p->in.size() != 2 || !integers(p->in[1], &v) || v.size() != 1 || v[0] < 1) return false;
+        const auto *sub = producer(p->in[0]);
+        std::vector<int64_t> m;
+        if (!sub || sub->op != "Sub" || sub->in.size() != 2 || !integers(sub->in[0], &m) || m != v) return false;
+        const auto *mod = producer(sub->in[1]);
+        if (!mod || mod->op != "Mod" || mod->in.size() != 2 || !integers(mod->in[1], &m) || m != v ||
+            !spatial_dims(mod->in[0], &m) || (plan.grid.alignment != 1 && plan.grid.alignment != v[0])) return false;
+        plan.grid.alignment = v[0];
+        return true;
+    }
+
+    // A dynamic output crop must stop at the actual scaled input size.
+    std::string crop_input;
+    int crop_scale = 0;
+    bool output_slice(const OnnxNode &n)
+    {
+        std::vector<int64_t> axes, dims, m;
+        if (n.in.size() < 4 || !integers(n.in[3], &axes)) return false;
+        normalize_axes(axes);
+        std::string end = n.in[2];
+        const auto *p = producer(end);
+        if (p && p->op == "Unsqueeze" && !p->in.empty()) {
+            end = p->in[0];
+            p = producer(end);
+        }
+        int scale = 1;
+        if (p && p->op == "Mul" && p->in.size() == 2) {
+            if (integers(p->in[1], &m)) end = p->in[0];
+            else if (integers(p->in[0], &m)) end = p->in[1];
+            else return false;
+            if (m.size() != 1 || m[0] < 1 || m[0] > 4) return false;
+            scale = (int)m[0];
+        }
+        if (!spatial_dims(end, &dims) || dims != axes ||
+            (crop_scale && (crop_scale != scale || crop_input != canon(n.in[0])))) return false;
+        crop_input = canon(n.in[0]);
+        crop_scale = scale;
+        return true;
+    }
+
     bool pass_through_ok(const OnnxNode &n)
     {
         if (n.op == "Cast" && !float_cast(n)) return fail("Cast to a non-float type on the data path");
@@ -259,7 +350,10 @@ struct Lowerer {
             }
             const OnnxTensor *t = constant(n.in[1]);
             std::vector<int64_t> v;
-            if (!t) { plan.aligned_only = true; return true; }
+            if (!t) {
+                int remaining = 64;
+                return zero_pad(n.in[1], remaining) || fail("unrecognized dynamic padding");
+            }
             if (!t->ints(&v) || std::any_of(v.begin(), v.end(), [](int64_t x) { return x != 0; }))
                 return fail("Pad by a fixed amount");
             return true;
@@ -268,7 +362,7 @@ struct Lowerer {
             if (n.in.size() < 3) return fail("Slice without starts/ends");
             const OnnxTensor *st = constant(n.in[1]), *en = constant(n.in[2]);
             std::vector<int64_t> s, e;
-            if (st && (!st->ints(&s) || std::any_of(s.begin(), s.end(), [](int64_t x) { return x != 0; })))
+            if (!st || !st->ints(&s) || std::any_of(s.begin(), s.end(), [](int64_t x) { return x != 0; }))
                 return fail("Slice that crops the start");
             if (n.in.size() > 4 && !n.in[4].empty()) {
                 const OnnxTensor *sp = constant(n.in[4]);
@@ -279,12 +373,43 @@ struct Lowerer {
             if (en) {
                 if (!en->ints(&e) || std::any_of(e.begin(), e.end(), [](int64_t x) { return x < (int64_t(1) << 30); }))
                     return fail("Slice by a fixed size");
-            } else {
-                plan.aligned_only = true;
+            } else if (!output_slice(n)) {
+                return fail("unrecognized dynamic crop");
             }
             return true;
         }
         return true;
+    }
+
+    // A static unshuffle and shuffle, when both present, must name the same feature grid.
+    bool fixed_grid(int64_t h, int64_t w)
+    {
+        auto &grid = plan.grid;
+        if (h <= 0 || w <= 0 || (grid.shuffle_h && (grid.shuffle_h != h || grid.shuffle_w != w))) return false;
+        grid.shuffle_h = h;
+        grid.shuffle_w = w;
+        return true;
+    }
+
+    // PyTorch may infer the single batch (-1) or copy it from the input (0).
+    static bool single_batch(const OnnxNode &reshape, int64_t n)
+    {
+        return n == 1 || n == -1 || (n == 0 && !reshape.attr_i("allowzero", 0));
+    }
+
+    bool unshuffle_shapes(const OnnxNode &first, const OnnxNode &last)
+    {
+        std::vector<int64_t> a, b;
+        if (integers(first.in[1], &a))
+            return a.size() == 6 && single_batch(first, a[0]) && a[1] == 3 && a[3] == 2 && a[5] == 2 &&
+                   integers(last.in[1], &b) && b.size() == 4 && single_batch(last, b[0]) && b[1] == 12 &&
+                   b[2] == a[2] && b[3] == a[4] && fixed_grid(a[2], a[4]);
+
+        // Check the two literal split factors in [N,C,H/2,2,W/2,2]. Exporters spell
+        // the other dimensions differently, e.g. C*4 vs C*2*2 and Casts around Div.
+        const auto *u = producer(first.in[1]), *v = producer(last.in[1]);
+        return u && v && u->op == "Concat" && v->op == "Concat" && u->in.size() == 6 && v->in.size() == 4 &&
+               integers(u->in[3], &a) && a.size() == 1 && a[0] == 2 && integers(u->in[5], &b) && a == b;
     }
 
     // Reshape -> Transpose(0,1,3,5,2,4) -> Reshape: PyTorch's pixel-unshuffle (CRD order).
@@ -297,7 +422,8 @@ struct Lowerer {
         const OnnxAttr *perm = node(t).attr("perm");
         if (!perm || perm->ints != std::vector<int64_t>{0, 1, 3, 5, 2, 4}) return fail("Reshape/Transpose that is not a pixel-unshuffle");
         const int r2 = sole(node(t).out[0], "Reshape");
-        if (r2 < 0) return fail("Reshape/Transpose that is not a pixel-unshuffle");
+        if (r2 < 0 || r1.in.size() != 2 || node(r2).in.size() != 2 || !unshuffle_shapes(r1, node(r2)))
+            return fail("unsupported pixel-unshuffle shapes");
         used[i] = used[t] = used[r2] = true;
         unshuffled[canon(node(r2).out[0])] = 0;
         return true;
@@ -421,7 +547,17 @@ struct Lowerer {
         if (!perm || perm->ints != std::vector<int64_t>{0, 1, 4, 2, 5, 3}) return false;
         const int r2 = sole(node(t).out[0], "Reshape");
         if (r2 < 0) return false;
-        *r = 0;  // from the channel count
+        // The permutation alone also accepts rectangular subpixel grids.
+        // Require concrete [N, C, r, r, H, W] and [N, C, rH, rW] shapes.
+        if (node(r1).in.size() != 2 || node(r2).in.size() != 2) return false;
+        const OnnxTensor *a = constant(node(r1).in[1]), *b = constant(node(r2).in[1]);
+        std::vector<int64_t> u, v;
+        if (!a || !b || !a->ints(&u) || !b->ints(&v) || u.size() != 6 || v.size() != 4 ||
+            !single_batch(node(r1), u[0]) || u[1] != 3 || u[2] < 1 || u[2] > 4 || u[3] != u[2] ||
+            u[4] <= 0 || u[5] <= 0 || !single_batch(node(r2), v[0]) || v[1] != 3 || v[2] <= 0 || v[3] <= 0 ||
+            v[2] % u[2] || v[3] % u[2] || v[2] / u[2] != u[4] || v[3] / u[2] != u[5]) return false;
+        if (!fixed_grid(u[4], u[5])) return false;
+        *r = (int)u[2];
         *dcr = false;
         *ns = {r1, t, r2};
         *out = node(r2).out[0];
@@ -694,6 +830,8 @@ struct Lowerer {
         for (const PlanStep &s : plan.steps) out = out || s.dst == kModelOutput;
         if (!out) return fail("the model does not end in a depth-to-space to RGB");
         if (plan.steps.back().dst != kModelOutput) return fail("ops after the output conv");
+        if (crop_scale && (crop_input != Y || crop_scale * plan.unshuffle != plan.depth_to_space))
+            return fail("dynamic crop changes the output size");
         return true;
     }
 };
