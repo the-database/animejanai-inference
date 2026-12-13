@@ -949,6 +949,47 @@ __global__ void k_tile_desc(const half *qkv, int sq, int qo, int ko, int hqk, in
     }
 }
 
+// k_tile_desc for 24-channel descriptors at 8-half alignment: a thread sums 8 tokens of one 8-channel chunk with
+// 16-byte loads, then the 32 token groups are added in a fixed order (as fast as the tile's reads allow).
+__global__ void __launch_bounds__(192) k_tile_desc24(const half *qkv, int sq, int qo, int ko, int hqk, int heads, int H, int W, int ntx, int nt, float *dq, float *dk)
+{
+    constexpr int cd = 24;
+    const int h = (int)(blockIdx.x % heads), tile = (int)(blockIdx.x / heads), tid = threadIdx.x;
+    const int c6 = tid % 6, tg = tid / 6, y0 = (tile / ntx) * 16, x0 = (tile % ntx) * 16;
+    const int col0 = (c6 < 3 ? qo + c6 * 8 : ko + (c6 - 3) * 8) + h * hqk;
+    __shared__ float part[32][2 * cd + 1];
+    __shared__ float sv[2 * cd];
+    float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int t = tg * 8 + j;
+        const uint4 u = __ldg(reinterpret_cast<const uint4 *>(qkv + ((size_t)mref(y0 + t / 16, H) * W + mref(x0 + t % 16, W)) * sq + col0));
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const float2 f = __half22float2(*reinterpret_cast<const half2 *>(&w[q]));
+            a[2 * q] += f.x, a[2 * q + 1] += f.y;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 8; q++) part[tg][c6 * 8 + q] = a[q];
+    __syncthreads();
+    float m = 0.f;
+    if (tid < 2 * cd) {
+        for (int g = 0; g < 32; g++) m += part[g][tid];
+        m *= 1.f / 256;
+        sv[tid] = m * m;
+    }
+    __syncthreads();
+    if (tid < 2 * cd) {
+        float n = 0.f;
+        const int b = tid < cd ? 0 : cd;
+        for (int j = 0; j < cd; j++) n += sv[b + j];
+        const float v = m / fmaxf(sqrtf(n), 1e-6f);
+        (tid < cd ? dq : dk)[((size_t)h * nt + tile) * cd + (tid % cd)] = v;
+    }
+}
+
 __constant__ int kSeedOff[16][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1},  {1, -1},  {1, 0},  {1, 1},
                                     {-2, 0},  {2, 0},  {0, -2}, {0, 2},  {-3, -3}, {-3, 3}, {3, -3}, {3, 3}};
 
@@ -1128,7 +1169,10 @@ cudaError_t tile_desc(const void *qkv, int sq, int qo, int ko, int hqk, int cd, 
 {
     if (cd < 1 || cd > 32) return cudaErrorInvalidValue;
     const int ntx = (W + 15) / 16, nt = ntx * ((H + 15) / 16);
-    k_tile_desc<<<(unsigned)(nt * heads), 64, 0, s>>>((const half *)qkv, sq, qo, ko, hqk, cd, heads, H, W, ntx, nt, dq, dk);
+    if (cd == 24 && sq % 8 == 0 && qo % 8 == 0 && ko % 8 == 0 && hqk % 8 == 0 && (uintptr_t)qkv % 16 == 0)
+        k_tile_desc24<<<(unsigned)(nt * heads), 192, 0, s>>>((const half *)qkv, sq, qo, ko, hqk, heads, H, W, ntx, nt, dq, dk);
+    else
+        k_tile_desc<<<(unsigned)(nt * heads), 64, 0, s>>>((const half *)qkv, sq, qo, ko, hqk, cd, heads, H, W, ntx, nt, dq, dk);
     return cudaGetLastError();
 }
 
