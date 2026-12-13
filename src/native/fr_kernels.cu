@@ -547,6 +547,83 @@ __global__ void __launch_bounds__(256) k_atd_read(half *x, int sx, int w, int h,
     }
 }
 
+// k_atd_read on the tensor cores: per warp 16 tokens, A = their read weights (fp16, 16 x 64 atoms) built in the
+// fragments, B = the tile's atoms (fp16, [channel][atom] in shared memory), fp32 sums, 64 channels at a time
+constexpr int RQ = AT + 8;  // the atoms' row stride (halfs): conflict-free ldmatrix
+__global__ void __launch_bounds__(256) k_atd_read16(half *x, int sx, int w, int h, int tw, const float *cs, const float *atoms, float sread,
+                                                    const float *gate)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) half sat[AC * RQ];
+    const int tile = blockIdx.x >> 3, rows = (blockIdx.x & 7) * 4, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tq = lane & 3;
+    const float *at = atoms + (size_t)tile * AT * AC;
+    for (int i = tid; i < AT * AC / 4; i += 256) {
+        const int a = i / (AC / 4), c = (i % (AC / 4)) * 4;
+        const float4 v = *reinterpret_cast<const float4 *>(at + a * AC + c);
+        sat[(c + 0) * RQ + a] = __float2half(v.x);
+        sat[(c + 1) * RQ + a] = __float2half(v.y);
+        sat[(c + 2) * RQ + a] = __float2half(v.z);
+        sat[(c + 3) * RQ + a] = __float2half(v.w);
+    }
+    // the warp's tokens: tile row rows + warp / 2, columns (warp & 1) * 16 + g (+ 8)
+    int px[2];
+    bool ok[2];
+    uint32_t af[AT / 16][4];
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+        const int y = ty * 32 + rows + warp / 2, xx = tx * 32 + (warp & 1) * 16 + g + hh * 8;
+        ok[hh] = y < h && xx < w;
+        px[hh] = ok[hh] ? y * w + xx : 0;
+        float e[AT / 16][4];
+        float sm = 0.f;
+#pragma unroll
+        for (int k = 0; k < AT / 16; k++) {
+            const float2 c0 = ok[hh] ? *reinterpret_cast<const float2 *>(cs + (size_t)px[hh] * AT + 16 * k + 2 * tq) : make_float2(1.f, 1.f);
+            const float2 c1 = ok[hh] ? *reinterpret_cast<const float2 *>(cs + (size_t)px[hh] * AT + 16 * k + 8 + 2 * tq) : make_float2(1.f, 1.f);
+            e[k][0] = __expf(sread * (c0.x - 1.f)), e[k][1] = __expf(sread * (c0.y - 1.f));
+            e[k][2] = __expf(sread * (c1.x - 1.f)), e[k][3] = __expf(sread * (c1.y - 1.f));
+            sm += e[k][0] + e[k][1] + e[k][2] + e[k][3];
+        }
+        sm += __shfl_xor_sync(0xffffffffu, sm, 1);
+        sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+        const float inv = 1.f / fmaxf(sm, 1e-6f);
+#pragma unroll
+        for (int k = 0; k < AT / 16; k++) {
+            const half2 lo = __floats2half2_rn(e[k][0] * inv, e[k][1] * inv), hi = __floats2half2_rn(e[k][2] * inv, e[k][3] * inv);
+            af[k][hh] = *reinterpret_cast<const uint32_t *>(&lo);
+            af[k][2 + hh] = *reinterpret_cast<const uint32_t *>(&hi);
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int nh = 0; nh < 2; nh++) {
+        float acc[8][4] = {};
+#pragma unroll
+        for (int k = 0; k < AT / 16; k++)
+#pragma unroll
+            for (int np = 0; np < 4; np++) {
+                uint32_t b[4];
+                q_ldsm4(b, sat + (nh * 64 + np * 16 + (lane & 7) + (lane >> 4) * 8) * RQ + k * 16 + ((lane >> 3) & 1) * 8);
+                q_mma32(acc[2 * np], af[k], b[0], b[1]);
+                q_mma32(acc[2 * np + 1], af[k], b[2], b[3]);
+            }
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const int ch = nh * 64 + n * 8 + 2 * tq;
+            const float2 gv = *reinterpret_cast<const float2 *>(gate + ch);
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                if (!ok[hh]) continue;
+                half2 *p = reinterpret_cast<half2 *>(x + (size_t)px[hh] * sx + ch);
+                const float2 a = __half22float2(*p);
+                *p = __floats2half2_rn(a.x + acc[n][2 * hh] * gv.x, a.y + acc[n][2 * hh + 1] * gv.y);
+            }
+        }
+    }
+#endif
+}
+
 // ---- output: depth-to-space + bicubic 2x (PyTorch's: A = -0.75, align_corners false, taps clamped)
 __device__ __forceinline__ void cubic_w(float t, float (&wt)[4])
 {
@@ -1064,7 +1141,11 @@ cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const floa
         k_atd_pool16<<<th * tw * 4, 256, sm3, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
     }
     k_atd_atoms<<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
-    k_atd_read<<<th * tw * 8, 256, sm2, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
+    static const bool old_read = std::getenv("AJI_FR_OLDREAD") != nullptr;
+    if (old_read)
+        k_atd_read<<<th * tw * 8, 256, sm2, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
+    else
+        k_atd_read16<<<th * tw * 8, 256, 0, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
     return cudaGetLastError();
 }
 
