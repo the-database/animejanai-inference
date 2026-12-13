@@ -214,15 +214,17 @@ struct Loader {
             for (int i = 0; i < I; i++)
                 for (int k = 0; k < 9; k++) t[((size_t)k * I + i) * Oo + o] = hb(ww[((size_t)o * I + i) * 9 + k]);
         op->w = r.gup(t, bb, I, ipad, Oo, opad);
-        if (op->w && I == 128 && Oo == 128 && ipad == 128 && opad == 128) {
+        if (op->w && ((I == 128 && ipad == 128) || ipad == 80) && Oo == 128 && opad == 128) {  // 128 -> 128, the stem (76 -> 128)
             // fr_conv128's weights: pack_fragments' [tap][k16][n16 pair][lane] reordered to [k16][tap][n16 pair][lane]
-            const std::vector<uint32_t> f = pack_fragments(t.data(), 9, 128, 128, 128, 128);
+            const int nk = ipad / 16;
+            const std::vector<uint32_t> f = pack_fragments(t.data(), 9, I, ipad, 128, 128);
             const size_t blk = (size_t)8 * 32 * 4;  // one tap's k16 slice: 8 pairs x 32 lanes x 4 words
             std::vector<uint16_t> g(f.size() * 2);
-            for (int k = 0; k < 8; k++)
+            for (int k = 0; k < nk; k++)
                 for (int tap = 0; tap < 9; tap++)
-                    std::memcpy(&g[((size_t)k * 9 + tap) * blk * 2], &f[((size_t)tap * 8 + k) * blk], blk * 4);
+                    std::memcpy(&g[((size_t)k * 9 + tap) * blk * 2], &f[((size_t)tap * nk + k) * blk], blk * 4);
             op->frag128 = upload16(g);
+            op->frag_k = ipad;
             if (!op->frag128) return false;
         }
         return op->w != nullptr;
@@ -507,9 +509,9 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // AJI_FR_GCONV=1: the 128 -> 128 convs on gconv too
     static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
-                      bool a32 = true) -> cudaError_t {
-        if (op.frag128 && act == GAct::None && !no_c128 && !collect) {
-            const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s);
+                      bool a32 = true, bool frag = true) -> cudaError_t {
+        if (frag && op.frag128 && act == GAct::None && !no_c128 && !collect) {
+            const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k);
             if (e != cudaErrorNotSupported) return e;
         }
         GConvArgs a = ga(src, ss, hh, ww, dst, ds, hh, ww);
@@ -696,8 +698,12 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // 1-3: stem and the two packed streams
     void *xs = XA, *xo = XB;
     K(fr_stem_pack(in, in_f32, w_in, h_in, Wp, Hp, stem, XF, P00, P11, s));
-    CK(conv16(stem_pack, P00, 80, FIRST, C, h, w, GAct::None));
-    CK(conv16(stem_pack, P11, 80, SS, C, h, w, GAct::None));
+    // fr_conv128's mixed sums (each tap's in fp16, then fp32): 0.6 ms less at 1080p than gconv's fp32 for 0.3-0.45 dB,
+    // faster than TensorRT's (fp16) stems and still 2 dB closer to fp32 than its engine on the same weights.
+    // AJI_FR_STEM32=1: gconv's fp32 sums; 0: fp16 (a further 80 us, 1 dB)
+    static const int stem32 = [] { const char *e = std::getenv("AJI_FR_STEM32"); return e ? std::atoi(e) : 2; }();
+    CK(conv16(stem_pack, P00, 80, FIRST, C, h, w, GAct::None, nullptr, 0, stem32 != 0, stem32 != 1));
+    CK(conv16(stem_pack, P11, 80, SS, C, h, w, GAct::None, nullptr, 0, stem32 != 0, stem32 != 1));
     pr.mark(P_CONV);
     // 4: trunk
     for (int gi = 0; gi < 5; gi++) {
@@ -743,11 +749,11 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         if (i == 4 || i == 8) std::swap(xs, xo);
         CK(block(g5[i], i == 12 ? U : xs, i == 12 ? xs : in));
         if (collect) continue;
-        if (i == 7) CK(tblk_tap2({xo, Z0, C, C, tap_h1}, {xs, Z0, C, C, tap_h2}, X5, X5, M, false, s));
-        if (i == 12) CK(tblk_tap2({xs, Z0, C, C, tap_u}, {U, xs, C, C, tap_h13}, X5, X5, M, false, s));
+        if (i == 7) CK(tblk_tap2({xo, Z0, C, C, tap_h1}, {xs, Z0, C, C, tap_h2}, X5, X5, M, acc16, s));
+        if (i == 12) CK(tblk_tap2({xs, Z0, C, C, tap_u}, {U, xs, C, C, tap_h13}, X5, X5, M, acc16, s));
     }
-    // the trunk's 3x3 convs sum in fp16 (as TensorRT's); the stems and everything from conv_after on keep fp32
-    // sums (fp16 there: -1.5 dB at 640x480), but for in_conv and the second tail_mix (no loss)
+    // the trunk's 3x3 convs sum in fp16 (as TensorRT's), the stems per tap; everything from conv_after on keeps fp32 sums
+    // (fp16 there: -0.1 to -0.17 dB a conv at 640x480), but for in_conv and the second tail_mix (no loss)
     CK(conv16(conv_g5, X5, C, GS, C, h, w, GAct::None, X5, C, !acc16));  // g_state
     pr.mark(P_CONV);
     CK(crossing(cross[3], GS));

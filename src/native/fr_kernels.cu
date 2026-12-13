@@ -710,7 +710,7 @@ __device__ __forceinline__ void c_gelu_halo(unsigned char *hb, int tid)
     }
 }
 
-template <bool GELU>
+template <bool GELU, int KS = 8>
 __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
                                                     int s1, int W, int H)
 {
@@ -739,11 +739,11 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
     // this lane's ldmatrix row: pixel lane & 15 of the A tile, channel chunk lane >> 4
     const int apx = lane & 15, ach = lane >> 4;
 #pragma unroll 1
-    for (int ks = 0; ks < 8; ks++) {
+    for (int ks = 0; ks < KS; ks++) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         if (GELU) c_gelu_halo<256>(csm + (ks & 1) * C128_STAGE, tid);
         __syncthreads();
-        if (ks + 1 < 8) stage(ks + 1, (ks + 1) & 1);
+        if (ks + 1 < KS) stage(ks + 1, (ks + 1) & 1);
         const uint32_t hb = sbase + (ks & 1) * C128_STAGE, wb = hb + C128_HALO;
 #pragma unroll
         for (int tap = 0; tap < 9; tap++) {
@@ -954,7 +954,7 @@ __global__ void k_tail_phin(const half *tact, int st, const half *dv, int sdv, c
 // Each 16-channel slice (144 products) sums in fp16 at the tensor cores' full rate, then into fp32 totals (fp32 sums
 // throughout run at half rate). out = round(sum + bias (+ r1)), in fp32.
 
-template <bool GELU>
+template <bool GELU, int KS = 8>
 __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
                                                      int s1, int W, int H)
 {
@@ -981,11 +981,11 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
     stage(0, 0);
     const int apx = lane & 15, ach = lane >> 4;
 #pragma unroll 1
-    for (int ks = 0; ks < 8; ks++) {
+    for (int ks = 0; ks < KS; ks++) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         if (GELU) c_gelu_halo<512>(csm + (ks & 1) * C128_STAGE, tid);
         __syncthreads();
-        if (ks + 1 < 8) stage(ks + 1, (ks + 1) & 1);
+        if (ks + 1 < KS) stage(ks + 1, (ks + 1) & 1);
         const uint32_t hb = sbase + (ks & 1) * C128_STAGE, wb = hb + C128_HALO;
         uint32_t a16[2][8][2];
 #pragma unroll
@@ -1157,28 +1157,38 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 }
 
 
-cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
+template <int KS>
+cudaError_t conv128_ks(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
                        cudaStream_t s, bool gelu_in)
 {
-    if (sin % 8 || so % 8 || (r1 && s1 % 8) || ((uintptr_t)in | (uintptr_t)out | (uintptr_t)r1) % 16 || sin < 128 || so < 128) return cudaErrorNotSupported;
+    const dim3 grid((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16));
     if (acc32) {
         static const cudaError_t attrf = [] {
-            const cudaError_t e = cudaFuncSetAttribute(k_conv128f<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
-            return e != cudaSuccess ? e : cudaFuncSetAttribute(k_conv128f<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
+            const cudaError_t e = cudaFuncSetAttribute(k_conv128f<false, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
+            return e != cudaSuccess ? e : cudaFuncSetAttribute(k_conv128f<true, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
         }();
         if (attrf != cudaSuccess) return attrf;
-        (gelu_in ? k_conv128f<true> : k_conv128f<false>)<<<dim3((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16)), 512, C128_SMEM, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in,
-                                                                                                    sin, (half *)out, so, (const half *)r1, s1, w, h);
+        (gelu_in ? k_conv128f<true, KS> : k_conv128f<false, KS>)<<<grid, 512, C128_SMEM, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin,
+                                                                                         (half *)out, so, (const half *)r1, s1, w, h);
         return cudaGetLastError();
     }
     static const cudaError_t attr = [] {
-        const cudaError_t e = cudaFuncSetAttribute(k_conv128<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
-        return e != cudaSuccess ? e : cudaFuncSetAttribute(k_conv128<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
+        const cudaError_t e = cudaFuncSetAttribute(k_conv128<false, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
+        return e != cudaSuccess ? e : cudaFuncSetAttribute(k_conv128<true, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C128_SMEM);
     }();
     if (attr != cudaSuccess) return attr;
-    (gelu_in ? k_conv128<true> : k_conv128<false>)<<<dim3((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16)), 256, C128_SMEM, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin,
-                                                                                               (half *)out, so, (const half *)r1, s1, w, h);
+    (gelu_in ? k_conv128<true, KS> : k_conv128<false, KS>)<<<grid, 256, C128_SMEM, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin,
+                                                                                   (half *)out, so, (const half *)r1, s1, w, h);
     return cudaGetLastError();
+}
+
+cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
+                       cudaStream_t s, bool gelu_in, int kin)
+{
+    if ((kin != 128 && kin != 80) || sin % 8 || so % 8 || (r1 && s1 % 8) || ((uintptr_t)in | (uintptr_t)out | (uintptr_t)r1) % 16 || sin < kin || so < 128)
+        return cudaErrorNotSupported;
+    return kin == 80 ? conv128_ks<5>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in)
+                     : conv128_ks<8>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in);
 }
 
 
