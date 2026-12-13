@@ -19,8 +19,6 @@ namespace {
 struct BlkP {
     const half *a1;
     int sa1;
-    const half *gate;
-    int sg;
     const uint4 *w1;
     const float *b1;
     half *x;
@@ -210,23 +208,6 @@ __global__ void __launch_bounds__(256, A16 ? 2 : 1) k_blk(BlkP p)
                 }
             }
         }
-        if (PRE && p.gate) {
-            uint32_t gg[KT][4];
-            const half *g0 = p.gate + (size_t)(v0 ? r0 : 0) * p.sg + 8 * t, *g1 = p.gate + (size_t)(v1 ? r1 : 0) * p.sg + 8 * t;
-#pragma unroll
-            for (int m = 0; m < KT / 2; m++) {
-                const uint4 u0 = ld128(g0 + 32 * m, v0), u1 = ld128(g1 + 32 * m, v1);
-                gg[2 * m][0] = u0.x, gg[2 * m][2] = u0.y, gg[2 * m + 1][0] = u0.z, gg[2 * m + 1][2] = u0.w;
-                gg[2 * m][1] = u1.x, gg[2 * m][3] = u1.y, gg[2 * m + 1][1] = u1.z, gg[2 * m + 1][3] = u1.w;
-            }
-#pragma unroll
-            for (int k = 0; k < KT; k++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    const float2 x = unpack2(a[k][e]), q = unpack2(gg[k][e]);
-                    a[k][e] = pack2(__fdividef(x.x, 1.f + __expf(-q.x)), __fdividef(x.y, 1.f + __expf(-q.y)));
-                }
-        }
     }
     uint32_t xr[PRE ? KT * 2 : 1][2];  // the residual, read early
     if (PRE)
@@ -398,8 +379,8 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         return cudaErrorNotSupported;
     const TMat &w2 = *b.w2;
     const int kt = w2.Kpad / 16, nc2 = w2.Npad / 64;
-    if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1 | (uintptr_t)b.gate) % 16 || b.sx < w2.Kpad || b.so < w2.Npad || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
-    if ((b.gate && (b.sg % 8 || !b.w1)) || (b.w1 && b.sa1 % 8) || (b.w1 && (b.w1->Kpad != w2.Kpad || b.w1->Npad != w2.Kpad || !b.w1->bias || !b.a1 || b.sa1 % 2 || b.sa1 < w2.Kpad)))
+    if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1) % 16 || b.sx < w2.Kpad || b.so < w2.Npad || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
+    if ((b.w1 && b.sa1 % 8) || (b.w1 && (b.w1->Kpad != w2.Kpad || b.w1->Npad != w2.Kpad || !b.w1->bias || !b.a1 || b.sa1 % 2 || b.sa1 < w2.Kpad)))
         return cudaErrorNotSupported;
     int nh = 0;
     if (b.oln_g) {
@@ -407,7 +388,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         nh = (w2.Npad - b.oln_c0) / 64;
     }
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
-    BlkP p{(const half *)b.a1, b.sa1, (const half *)b.gate, b.sg, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
+    BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
            b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1};
     const bool pre = b.w1 != nullptr;

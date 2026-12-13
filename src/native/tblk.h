@@ -20,9 +20,6 @@ struct TBlk {
     const void *a1 = nullptr;
     int sa1 = 0;
     const TMat *w1 = nullptr;
-    // a1 times sigmoid(gate) as it is read (gated attention), gate [M][sg] fp16, or null
-    const void *gate = nullptr;
-    int sg = 0;
     void *x = nullptr;  // the stream, [M][sx] fp16 (padding past C zero); written with w1
     int sx = 0, M = 0;
     const float *ln_g = nullptr, *ln_b = nullptr;  // LayerNorm over the first C channels
