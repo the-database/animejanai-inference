@@ -64,7 +64,7 @@ struct Ln {
 };
 struct Blk {
     Ln n1, n2, ng;
-    TMat *qkvg = nullptr, *proj = nullptr, *fc1 = nullptr, *fc2 = nullptr;
+    TMat *qkvg = nullptr, *proj = nullptr, *fc1 = nullptr, *fc2 = nullptr, *fc2p = nullptr;  // fc2p: tblk layout (tffn2)
     float *dw = nullptr, *dwb = nullptr;
     int nn = 0, nshift = 0, fshift = 0;
     Role role = STD;
@@ -305,7 +305,7 @@ struct Loader {
             for (int i = 0; i < 80; i++) om[80 * hh + i] = i < 24 ? 24 * hh + i : i < 48 ? 96 + 24 * hh + i - 24 : 192 + 32 * hh + i - 48;
         for (int i = 320; i < QS; i++) om[i] = i;
         if (!ln(P + "norm1", &b->n1) || !ln(P + "norm2", &b->n2) || !ln(P + "ffn.norm_g", &b->ng) || !(b->qkvg = lin(P + "qkvg", C, QS, true, &cs, 1.f, true, &om)) ||
-            !(b->proj = lin(P + "proj", C, C, true, nullptr, 1.f, true)) || !(b->fc1 = lin(P + "ffn.fc1", C, 2 * C, true, nullptr, 1.f, true)) || !(b->fc2 = lin(P + "ffn.fc2", C, C, true)) ||
+            !(b->proj = lin(P + "proj", C, C, true, nullptr, 1.f, true)) || !(b->fc1 = lin(P + "ffn.fc1", C, 2 * C, true, nullptr, 1.f, true)) || !(b->fc2 = lin(P + "ffn.fc2", C, C, true)) || !(b->fc2p = lin(P + "ffn.fc2", C, C, true, nullptr, 1.f, true)) ||
             !dw(P + "ffn.dw", C, &b->dw, &b->dwb) || !lanes(P + "near_pos", sp.nn, 8, &b->nq, &b->nk, nullptr))
             return false;
         if (nf) {
@@ -634,6 +634,25 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             }
         }
         pr.mark(P_WIN);
+        // AJI_FR_FFN2=0: the FFN as tblk's [a, g'] to H1 and k_dwmm_fr4 (the a half through memory)
+        static const bool ffn2 = [] { const char *e = std::getenv("AJI_FR_FFN2"); return !e || std::atoi(e) != 0; }();
+        if (ffn2 && w % 16 == 0 && b.fc2p) {
+            TBlk f;  // x += proj(O); g' = LN_g(gelu(fc1_g(LN2(x)))) to H1 ([M][128])
+            f.a1 = O; f.sa1 = C; f.w1 = b.proj; f.x = xin ? xin : x; f.xo = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;
+            f.w2 = b.fc1; f.w2_c0 = C; f.w2_n = C; f.out = H1; f.so = C; f.act = TAct::Gelu; f.oln_g = b.ng.g; f.oln_b = b.ng.b; f.oln_eps = b.ng.eps; f.oln_c0 = 0;
+            f.acc16 = acc16;
+            const cudaError_t e = tblk(f, s);
+            if (e != cudaErrorNotSupported) {
+                CK(e);
+                pr.mark(P_PROJ);
+                TFfn2 q;  // x += fc2((dw(g') + b) * gelu(fc1_a(LN2(x))))
+                q.z = x; q.g = H1; q.out = x; q.H = h; q.W = w; q.ln_g = b.n2.g; q.ln_b = b.n2.b; q.ln_eps = b.n2.eps; q.C = C; q.fc1 = b.fc1; q.fc2 = b.fc2p;
+                q.dw = b.dw; q.dwb = b.dwb;
+                CK(tffn2(q, s));
+                pr.mark(P_FC2);
+                return cudaSuccess;
+            }
+        }
         {
             TBlk f;  // x += proj(O) (O gated by the attention); [a, LN_g(g)] = gelu(fc1(LN2(x)))
             f.a1 = O; f.sa1 = C; f.w1 = b.proj; f.x = xin ? xin : x; f.xo = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;

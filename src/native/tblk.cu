@@ -390,6 +390,192 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 #endif
 }
 
+__device__ __forceinline__ void cpz(void *dst, const void *src, int n)  // 16 bytes, zero past the first n
+{
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
+__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+
+struct Ffn2P {
+    const half *z, *g;
+    half *out;
+    int H, W;
+    const float *lg, *lb;
+    float eps;
+    int C;
+    const uint4 *w1, *w2;
+    const float *b1, *b2, *dw, *dwb;  // dw: [128][9], then [8][9][16]
+};
+// tffn2: persistent, 8 warps, tiles of 8 rows x 16 tokens (a warp a row: one m16 tile). Per tile: the g' halo
+// (10 x 18 tokens, 16-byte chunks swizzled by the token's parity) and four weight chunks stream in by cp.async
+// (fc1's a half in two 64-column chunks, fc2's two 64-column output halves), the next tile's halo and z rows during
+// this tile's fc2. The a half's sums (fp16, as tblk's) become fc2's A fragments in registers, times the depthwise
+// conv (fp32) of the tokens' g'; fc2 sums in fp32, as k_dwmm_fr's. (12 warps, 32-column chunks, the residual read
+// again at the store: 5% slower; the tensor and FMA phases of all warps coincide either way.)
+__global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
+{
+#if TBLK_OK
+    constexpr int KT = 8, HW = 18, HP = 10 * HW;  // halo width, positions
+    extern __shared__ __align__(16) uint4 smb[];
+    uint4 *sw = smb, *sh = smb + 2 * 1024;
+    float *sdw = reinterpret_cast<float *>(sh + HP * 16), *sdwb = sdw + 9 * 128, *slg = sdwb + 128, *slb = slg + 128, *sb1 = slb + 128, *sb2 = sb1 + 128;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    auto loadw = [&](int c, int buf) {  // 0, 1: fc1's a-half chunks; 2, 3: fc2's
+        const uint4 *src = c < 2 ? p.w1 : p.w2;
+        const int np16 = c < 2 ? 16 : 8, j = c & 1;
+        uint4 *dst = sw + buf * 1024;
+        for (int i = tid; i < 1024; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * np16 + j * 4) * 32 + (i & 127)));
+        cp_commit();
+    };
+    auto loadh = [&](int tile) {
+        if (tile < ntiles) {
+            const int y0 = tile / ntx * 8 - 1, x0 = tile % ntx * 16 - 1;
+            for (int i = tid; i < HP * 16; i += 256) {
+                const int pos = i >> 4, ch = i & 15, y = y0 + pos / HW, x = x0 + pos % HW;
+                const bool ok = y >= 0 && y < p.H && x >= 0 && x < p.W;
+                cpz(sh + pos * 16 + (ch ^ ((pos & 1) << 2)), ok ? p.g + ((size_t)y * p.W + x) * 128 + ch * 8 : p.g, ok ? 16 : 0);
+            }
+        }
+        cp_commit();
+    };
+    uint4 zn[2][KT / 2];
+    auto loadz = [&](int tile) {
+        const int y = tile / ntx * 8 + warp, x = tile % ntx * 16 + g;
+        const bool ok = tile < ntiles && y < p.H;
+        const half *q = p.z + ((size_t)(ok ? y : 0) * p.W + x) * 128 + 8 * t;
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) zn[0][m] = ld128(q + 32 * m, ok), zn[1][m] = ld128(q + 8 * 128 + 32 * m, ok);
+    };
+    for (int i = tid; i < 9 * 128; i += 256) sdw[i] = p.dw[(i & 127) * 9 + (i >> 7)];  // [tap][channel]
+    for (int i = tid; i < 128; i += 256) {
+        sdwb[i] = p.dwb[i], sb1[i] = p.b1[i], sb2[i] = p.b2 ? p.b2[i] : 0.f;
+        slg[i] = p.lg[i], slb[i] = p.lb[i];
+    }
+    __syncthreads();  // the parameters (LN reads them before the first chunk's barrier)
+    int tile = (int)blockIdx.x;
+    loadh(tile);
+    loadw(0, 0);
+    loadz(tile);
+    for (; tile < ntiles; tile += (int)gridDim.x) {
+        const int yr = tile / ntx * 8 + warp, xr = tile % ntx * 16 + g;
+        const bool vr = yr < p.H, more = tile + (int)gridDim.x < ntiles;
+        uint32_t z[KT][4], a1[KT][4], a2[KT][4];
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = zn[0][m], u1 = zn[1][m];
+            z[2 * m][0] = u0.x, z[2 * m][2] = u0.y, z[2 * m + 1][0] = u0.z, z[2 * m + 1][2] = u0.w;
+            z[2 * m][1] = u1.x, z[2 * m][3] = u1.y, z[2 * m + 1][1] = u1.z, z[2 * m + 1][3] = u1.w;
+        }
+#pragma unroll
+        for (int k = 0; k < KT; k++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) a1[k][e] = z[k][e];
+        ln_frag<KT>(a1, 128, slg, slb, p.eps, t);
+#pragma unroll
+        for (int j = 0; j < 2; j++) {  // fc1's a half, 64 columns at a time, and the conv of their channels
+            cp_wait0();
+            __syncthreads();
+            loadw(j + 1, (j + 1) & 1);
+            Acc<true> acc[8];
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+            const uint4 *B = sw + (j & 1) * 1024;
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint4 b = B[(k * 4 + n) * 32 + lane];
+                    acc[2 * n].mma(a1[k], b.x, b.y);
+                    acc[2 * n + 1].mma(a1[k], b.z, b.w);
+                }
+#pragma unroll
+            for (int hk = 0; hk < 2; hk++) {
+                // n8 tiles 4 hk + q hold logical columns 64 j + 8 (4 hk + q) + 2 t: physical 32 kk + 8 t + 2 q
+                const int kk = 2 * j + hk, c0 = 32 * kk + 8 * t;
+                float d[2][8];
+#pragma unroll
+                for (int e = 0; e < 8; e++) d[0][e] = d[1][e] = sdwb[c0 + e];
+#pragma unroll
+                for (int dy = 0; dy < 3; dy++)
+#pragma unroll
+                    for (int dx = 0; dx < 3; dx++) {
+                        const float4 w0 = *reinterpret_cast<const float4 *>(sdw + (dy * 3 + dx) * 128 + c0), w1 = *reinterpret_cast<const float4 *>(sdw + (dy * 3 + dx) * 128 + c0 + 4);
+                        const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+                        for (int rh = 0; rh < 2; rh++) {
+                            const int pos = (warp + dy) * HW + g + 8 * rh + dx;
+                            const uint4 v = sh[pos * 16 + ((4 * kk + t) ^ ((pos & 1) << 2))];
+#pragma unroll
+                            for (int q = 0; q < 4; q++) {
+                                const float2 f = unpack2(comp(v, q));
+                                d[rh][2 * q] = fmaf(f.x, wv[2 * q], d[rh][2 * q]);
+                                d[rh][2 * q + 1] = fmaf(f.y, wv[2 * q + 1], d[rh][2 * q + 1]);
+                            }
+                        }
+                    }
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int n = 4 * hk + q, col = 64 * j + 8 * n + 2 * t, k2 = 4 * j + (n >> 1);
+                    float e[4];
+                    acc[n].get(e);
+                    // the a half rounded to fp16 (as stored by tblk before), then times the conv in fp32
+                    const float2 m0 = unpack2(pack2(gelu(e[0] + sb1[col]), gelu(e[1] + sb1[col + 1])));
+                    const float2 m1 = unpack2(pack2(gelu(e[2] + sb1[col]), gelu(e[3] + sb1[col + 1])));
+                    a2[k2][(n & 1) * 2] = pack2(d[0][2 * q] * m0.x, d[0][2 * q + 1] * m0.y);
+                    a2[k2][(n & 1) * 2 + 1] = pack2(d[1][2 * q] * m1.x, d[1][2 * q + 1] * m1.y);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 2; c++) {  // fc2's output halves
+            if (c == 0) {
+                cp_wait0();
+                __syncthreads();  // every warp is done with this tile's halo
+                loadw(3, 1);
+                loadh(tile + (int)gridDim.x);
+                if (more) loadz(tile + (int)gridDim.x);
+            } else {
+                cp_wait1();  // fc2's second half (the next halo may still come)
+                __syncthreads();
+                if (more) loadw(0, 0);
+            }
+            Acc<false> acc[8];
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+            const uint4 *B = sw + (c & 1) * 1024;
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint4 b = B[(k * 4 + n) * 32 + lane];
+                    acc[2 * n].mma(a2[k], b.x, b.y);
+                    acc[2 * n + 1].mma(a2[k], b.z, b.w);
+                }
+            uint32_t st[8][2];
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const int col = 64 * c + 8 * n + 2 * t, k = 4 * c + (n >> 1);
+                float e[4];
+                acc[n].get(e);
+                const float2 r0 = unpack2(z[k][(n & 1) * 2]), r1 = unpack2(z[k][(n & 1) * 2 + 1]);
+                st[n][0] = pack2(e[0] + sb2[col] + r0.x, e[1] + sb2[col + 1] + r0.y);
+                st[n][1] = pack2(e[2] + sb2[col] + r1.x, e[3] + sb2[col + 1] + r1.y);
+            }
+            if (vr) {
+                half *o = p.out + ((size_t)yr * p.W + xr) * 128 + 64 * c + 8 * t;
+#pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    st128(o + 32 * m, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+                    st128(o + 8 * 128 + 32 * m, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+                }
+            }
+        }
+    }
+    cp_wait0();
+#endif
+}
+
 // out = (a0 - s0) W0 + (a1 - s1) W1 (+ add): two 128 -> 128 GEMMs (FlashRelay's synthesis readout, its taps two at a
 // time; its chart). Chunks alternate the sources over each 64-column half, so one set of accumulators; both sources'
 // A rows stay in registers. Source i: stride sa[i], its first ka[i] columns (a multiple of 8; zeros past it), s[i] null
@@ -623,19 +809,23 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if ((b.asub || b.add1) && (!plain || b.oln_g || ((uintptr_t)b.asub | (uintptr_t)b.add1) % 16 || (b.add1 && (b.s1 % 8 || b.s1 < b.w2->Npad))))
         return cudaErrorNotSupported;
     const TMat &w2 = *b.w2;
-    const int kt = w2.Kpad / 16, nc2 = w2.Npad / 64;
-    if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1) % 16 || b.sx < w2.Kpad || b.so < w2.Npad || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
+    const int ncols = b.w2_n ? b.w2_n : w2.Npad;
+    if (b.w2_c0 % 64 || ncols % 64 || b.w2_c0 + ncols > w2.Npad || ((b.w2_c0 || b.w2_n) && (b.unz_w || b.asub || b.add1))) return cudaErrorNotSupported;
+    const int kt = w2.Kpad / 16, nc2 = ncols / 64;
+    if (w2.Npad % 64 || w2.K != w2.Kpad || b.sx % 8 || b.so % 8 || ((uintptr_t)b.x | (uintptr_t)b.out | (uintptr_t)b.a1) % 16 || b.sx < w2.Kpad || b.so < ncols || b.C > w2.Kpad || b.C < 1) return cudaErrorNotSupported;
     if ((b.w1 && b.sa1 % 8) || (b.w1 && (b.w1->Kpad != w2.Kpad || b.w1->Npad != w2.Kpad || !b.w1->bias || !b.a1 || b.sa1 % 2 || b.sa1 < w2.Kpad)))
         return cudaErrorNotSupported;
     int nh = 0;
     if (b.oln_g) {
         if (!b.oln_b || b.oln_c0 % 64 || w2.N != w2.Npad) return cudaErrorNotSupported;
-        nh = (w2.Npad - b.oln_c0) / 64;
+        nh = (ncols - b.oln_c0) / 64;
     }
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
            b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w, 0};
+    p.w2 += (size_t)(b.w2_c0 / 16) * 32;
+    if (p.b2) p.b2 += b.w2_c0;
     static const int waves_ahead = [] {
         int dev = 0, n = 0;
         cudaGetDevice(&dev);
@@ -652,8 +842,32 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);
     if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
+    if (kt == 8 && pre && nc2 == 2 && nh == 2 && act == 1) return launch<8, true, 2, 2, 1>(p, b.acc16, s);  // ... the gate half alone (tffn2)
     if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
     return cudaErrorNotSupported;
+}
+
+cudaError_t tffn2(const TFfn2 &f, cudaStream_t s)
+{
+    if (!f.z || !f.g || !f.out || !f.fc1 || !f.fc2 || !f.dw || !f.dwb || !f.ln_g || !f.ln_b || f.H < 1 || f.W < 16 || f.W % 16 || f.C != 128)
+        return cudaErrorNotSupported;
+    if (f.fc1->Kpad != 128 || f.fc1->K != 128 || f.fc1->Npad != 256 || !f.fc1->bias || f.fc2->Kpad != 128 || f.fc2->K != 128 || f.fc2->Npad != 128 ||
+        ((uintptr_t)f.z | (uintptr_t)f.g | (uintptr_t)f.out) % 16)
+        return cudaErrorNotSupported;
+    Ffn2P p{(const half *)f.z, (const half *)f.g, (half *)f.out, f.H, f.W, f.ln_g, f.ln_b, f.ln_eps, f.C, (const uint4 *)f.fc1->frag, (const uint4 *)f.fc2->frag,
+            (const float *)f.fc1->bias, (const float *)f.fc2->bias, f.dw, f.dwb};
+    constexpr int sm = (2 * 1024 + 10 * 18 * 16) * 16 + (9 * 128 + 5 * 128) * 4;
+    static const cudaError_t attr = cudaFuncSetAttribute(k_ffn2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    if (attr != cudaSuccess) return attr;
+    static int nsm = 0;
+    if (!nsm) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+    }
+    const int ntx = f.W / 16, ntiles = ntx * ((f.H + 7) / 8);
+    k_ffn2<<<(unsigned)std::min(ntiles, nsm), 256, sm, s>>>(p, ntx, ntiles);
+    return cudaGetLastError();
 }
 
 cudaError_t tblk_tap2(const TapSrc &x0, const TapSrc &x1, const void *add, void *out, int M, bool acc16, cudaStream_t s)

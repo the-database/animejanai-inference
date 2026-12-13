@@ -44,6 +44,9 @@ struct TBlk {
     // channel 4 c + 2 sy + sx of token (i, k) is channel 4 c + 2 (1 - sy) + (1 - sx) of token (i + sy - 1,
     // k + sx - 1), zero outside the map; 0: x as it is
     int unz_w = 0;
+    // w2's columns [w2_c0, w2_c0 + w2_n) only (multiples of 64; 0: all), written from out's column 0 (oln_c0 counts
+    // from w2_c0)
+    int w2_c0 = 0, w2_n = 0;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.
@@ -51,6 +54,21 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s);
 // FlashRelay's PhaseCrossing update in one kernel: J = LN(x) W2 + b2 (b: ln_g, ln_b, w2 128 -> 128, x [w * h][128]),
 // then sso (fp16 [w * h][128]) = ss + pack11(depth-to-space(J)) and g16 = gelu(sso) (g16 null: none), as tblk then
 // fr_cross_add (sso may be ss).
+// FlashRelay's FFN after tblk wrote g' = LN_g(gelu(fc1_g(LN2(z)))) to g (w2_c0 = w2_n = 128):
+// out = z + fc2((dw(g') + dwb) * gelu(fc1_a(LN2(z)))), with the a half in registers (never stored). z and g [M][128]
+// fp16 (out may be z); fc1 the block's (tblk layout, N 256: its first 128 columns), fc2 in tblk layout (K = N = 128);
+// dw [128][9] then [8][9][16] fp32 (Loader::dw's), C 128, W % 16 == 0. cudaErrorNotSupported otherwise.
+struct TFfn2 {
+    const void *z = nullptr, *g = nullptr;
+    void *out = nullptr;
+    int H = 0, W = 0;
+    const float *ln_g = nullptr, *ln_b = nullptr;
+    float ln_eps = 1e-5f;
+    int C = 0;
+    const TMat *fc1 = nullptr, *fc2 = nullptr;
+    const float *dw = nullptr, *dwb = nullptr;
+};
+cudaError_t tffn2(const TFfn2 &f, cudaStream_t s);
 cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s);
 // out = (a0 - sub0) W0 + (a1 - sub1) W1 (+ add): W 128 -> 128 without bias (tblk_permute'd); a source's first ka
 // columns at stride sa (multiples of 8; the rest of its 128 rows of W meet zeros), sub null or at the same stride;
