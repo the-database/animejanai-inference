@@ -2,13 +2,25 @@
 #include "native/fr_kernels.h"
 
 #include <cstdint>
+#include <cstdlib>
 
 #include <cuda_fp16.h>
 
 namespace ajinative {
 namespace {
 
-__device__ __forceinline__ float gelu(float x) { return 0.5f * x * (1.f + erff(x * 0.70710678118654752f)); }
+// exact GELU within 1e-7 (absolute) with one exp2 and no erff: x+ - (a/2) 2^(-a p(a)), a = min(|x|, 8)
+__device__ __forceinline__ float gelu(float x)
+{
+    const float a = fminf(fabsf(x), 8.f);
+    const float p = fmaf(a, fmaf(a, fmaf(a, fmaf(a, fmaf(a, -0.000029923910915f, 0.00073987222277f), -0.0079774577171f), 0.053238179535f), 0.45891568065f),
+                         1.1511471272f);
+    return fmaf(-0.5f * a, exp2f(-a * p), fmaxf(x, 0.f));
+}
+__device__ __forceinline__ float ldv(const float *p, size_t i) { return p[i]; }
+__device__ __forceinline__ float ldv(const half *p, size_t i) { return __half2float(p[i]); }
+__device__ __forceinline__ void stv(float *p, size_t i, float v) { p[i] = v; }
+__device__ __forceinline__ void stv(half *p, size_t i, float v) { p[i] = __float2half(v); }
 __device__ __forceinline__ int mref(int i, int n) { return i < 0 ? -i : i >= n ? 2 * (n - 1) - i : i; }
 __device__ __forceinline__ float ldin(const void *in, bool f32, size_t i) { return f32 ? ((const float *)in)[i] : __half2float(((const half *)in)[i]); }
 
@@ -79,7 +91,8 @@ __global__ void k_pack(const half *xf, int Wp, int Hp, half *p00, half *p11)
 }
 
 // channel c' = c*4 + dy*2 + dx of the origin-(1,1) grid reads LR pixel (2i+dy+1, 2k+dx+1), reflected past the end
-__global__ void k_cross_add(const half *j, int sj, float *ss, half *g16, int w, int h)
+template <typename T>
+__global__ void k_cross_add(const half *j, int sj, T *ss, half *g16, int w, int h)
 {
     const long long n = (long long)w * h * 128, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -88,12 +101,13 @@ __global__ void k_cross_add(const half *j, int sj, float *ss, half *g16, int w, 
     int Y = 2 * ti + dy + 1, X = 2 * tk + dx + 1;
     if (Y >= 2 * h) Y = 2 * h - 2;
     if (X >= 2 * w) X = 2 * w - 2;
-    const float v = ss[i] + __half2float(j[((size_t)(Y >> 1) * w + (X >> 1)) * sj + c * 4 + (Y & 1) * 2 + (X & 1)]);
-    ss[i] = v;
+    const float v = ldv(ss, i) + __half2float(j[((size_t)(Y >> 1) * w + (X >> 1)) * sj + c * 4 + (Y & 1) * 2 + (X & 1)]);
+    stv(ss, i, v);
     g16[i] = __float2half(gelu(v));
 }
 
-__global__ void k_unpack_zero(const float *ss, half *u, int w, int h)
+template <typename T>
+__global__ void k_unpack_zero(const T *ss, half *u, int w, int h)
 {
     const long long n = (long long)w * h * 128, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -102,7 +116,7 @@ __global__ void k_unpack_zero(const float *ss, half *u, int w, int h)
     float v = 0.f;
     if (Y >= 1 && X >= 1) {
         const int y = Y - 1, x = X - 1;
-        v = ss[((size_t)(y >> 1) * w + (x >> 1)) * 128 + c * 4 + (y & 1) * 2 + (x & 1)];
+        v = ldv(ss, ((size_t)(y >> 1) * w + (x >> 1)) * 128 + c * 4 + (y & 1) * 2 + (x & 1));
     }
     u[i] = __float2half(v);
 }
@@ -152,8 +166,9 @@ __device__ __forceinline__ float wsum(float v)
 }
 
 // a warp per token, 4 channels a lane
-__global__ void __launch_bounds__(128) k_src(const float *g, const half *tact, int st, const half *pb, int sp, const half *xf, int sx, const int *perm,
-                                             const float *sgn, float *src, int w, int h)
+template <typename T>
+__global__ void __launch_bounds__(128) k_src(const T *g, const half *tact, int st, const half *pb, int sp, const half *xf, int sx, const int *perm,
+                                             const float *sgn, T *src, int w, int h)
 {
     __shared__ float snh[4][128];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.x * 4 + warp;
@@ -161,8 +176,8 @@ __global__ void __launch_bounds__(128) k_src(const float *g, const half *tact, i
     const int ti = t / w, tk = t % w, Wp = 2 * w;
     float ng[4], hl[4];
     {
-        const float4 v = *reinterpret_cast<const float4 *>(g + (size_t)t * 128 + lane * 4);
-        ng[0] = v.x, ng[1] = v.y, ng[2] = v.z, ng[3] = v.w;
+#pragma unroll
+        for (int e = 0; e < 4; e++) ng[e] = ldv(g, (size_t)t * 128 + lane * 4 + e);
         const float m = wsum(ng[0] + ng[1] + ng[2] + ng[3]) * (1.f / 128);
         float q = 0.f;
 #pragma unroll
@@ -200,13 +215,15 @@ __global__ void __launch_bounds__(128) k_src(const float *g, const half *tact, i
         const int c = lane * 4 + e;
         o[e] = 0.93541434669348535f * ng[e] + 0.35355339059327376f * snh[warp][__ldg(perm + c)] * __ldg(sgn + c);
     }
-    *reinterpret_cast<float4 *>(src + (size_t)t * 128 + lane * 4) = make_float4(o[0], o[1], o[2], o[3]);
+#pragma unroll
+    for (int e = 0; e < 4; e++) stv(src, (size_t)t * 128 + lane * 4 + e, o[e]);
 }
 
-__global__ void k_sub(const float *a, const float *b, half *d, long long n)
+template <typename T>
+__global__ void k_sub(const T *a, const T *b, half *d, long long n)
 {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) d[i] = __float2half(a[i] - b[i]);
+    if (i < n) d[i] = __float2half(ldv(a, i) - ldv(b, i));
 }
 
 __global__ void k_tprime(const half *tact, int st, const half *dv, int sdv, half *dst, int sd, int w, int h)
@@ -305,6 +322,138 @@ __global__ void __launch_bounds__(256) k_atd_pool(const half *x, int sx, int w, 
 #pragma unroll
     for (int c = 0; c < 32; c++) atomicAdd(num + ((size_t)tile * AT + a) * AC + cq + c, acc[c]);
     if (tid < AT) atomicAdd(den + (size_t)tile * AT + tid, dsum);
+}
+
+// The pool on tensor cores: per CTA 256 tokens of a tile in chunks of 64; cos = X dk^T (fp32 sums), w = exp(spool (cos - 1))
+// in fp16, num += w^T X (fp32 sums) kept in registers (8 warps: 16 atoms x 64 channels each), den += sum of w.
+constexpr int QP = AC + 8, WP = AT + 8;  // smem pitches (halves)
+__device__ __forceinline__ void q_ldsm4(uint32_t (&r)[4], const void *p)
+{
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void q_ldsm4t(uint32_t (&r)[4], const void *p)
+{
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void q_mma32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__global__ void __launch_bounds__(256) k_atd_pool16(const half *x, int sx, int w, int h, int tw, const float *dkhat, float spool, float *num,
+                                                    float *den, float *cs)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char smraw[];
+    half *sdk = reinterpret_cast<half *>(smraw);  // [AT][QP]
+    half *sx_ = sdk + AT * QP;                    // [64][QP]
+    half *sw = sx_ + 64 * QP;                     // [64 tokens][WP]
+    float *sinv = reinterpret_cast<float *>(sw + 64 * WP), *sden = sinv + 64;
+    const int tile = blockIdx.x >> 2, part = blockIdx.x & 3, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tq = lane & 3;
+    for (int i = tid; i < AT * AC / 2; i += 256) {
+        const int a = i / (AC / 2), c = (i % (AC / 2)) * 2;
+        *reinterpret_cast<half2 *>(sdk + a * QP + c) = __floats2half2_rn(dkhat[a * AC + c], dkhat[a * AC + c + 1]);
+    }
+    if (tid < AT) sden[tid] = 0.f;
+    float acc[8][4] = {};
+    const int am = (warp & 3) * 16, cn = (warp >> 2) * 64;  // num: this warp's atoms and channels
+    const int tm = (warp & 3) * 16, an = (warp >> 2) * 32;  // cos: this warp's tokens and atoms
+    for (int base = part * PT; base < part * PT + PT; base += 64) {
+        __syncthreads();  // sx_, sw free
+        for (int i = tid; i < 64 * AC / 8; i += 256) {
+            const int r = i / (AC / 8), c8 = (i % (AC / 8)) * 8, t = base + r;
+            const int y = mref(ty * 32 + t / 32, h), xx = mref(tx * 32 + t % 32, w);
+            *reinterpret_cast<uint4 *>(sx_ + r * QP + c8) = *reinterpret_cast<const uint4 *>(x + ((size_t)y * w + xx) * sx + c8);
+        }
+        __syncthreads();
+        for (int r = warp; r < 64; r += 8) {
+            const float2 a = __half22float2(*reinterpret_cast<const half2 *>(sx_ + r * QP + lane * 4));
+            const float2 b = __half22float2(*reinterpret_cast<const half2 *>(sx_ + r * QP + lane * 4 + 2));
+            float q = a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+            if (lane == 0) sinv[r] = 1.f / fmaxf(sqrtf(q), 1e-6f);
+        }
+        __syncthreads();
+        {
+            float c[4][4] = {};
+#pragma unroll
+            for (int k = 0; k < AC / 16; k++) {
+                uint32_t a[4];
+                q_ldsm4(a, sx_ + (tm + (lane & 15)) * QP + k * 16 + (lane >> 4) * 8);
+#pragma unroll
+                for (int np = 0; np < 2; np++) {
+                    uint32_t b[4];
+                    q_ldsm4(b, sdk + (an + np * 16 + (lane & 7) + (lane >> 4) * 8) * QP + k * 16 + ((lane >> 3) & 1) * 8);
+                    q_mma32(c[2 * np], a, b[0], b[1]);
+                    q_mma32(c[2 * np + 1], a, b[2], b[3]);
+                }
+            }
+            float ds[4][2] = {};
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const int r = tm + g + hh * 8, t = base + r, y = ty * 32 + t / 32, xx = tx * 32 + t % 32;
+                const float iv = sinv[r];
+                const bool in = y < h && xx < w;
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const int at = an + n * 8 + tq * 2;
+                    const float c0 = c[n][2 * hh] * iv, c1 = c[n][2 * hh + 1] * iv;
+                    if (in) *reinterpret_cast<float2 *>(cs + ((size_t)y * w + xx) * AT + at) = make_float2(c0, c1);
+                    const half2 wv = __floats2half2_rn(__expf(spool * (c0 - 1.f)), __expf(spool * (c1 - 1.f)));
+                    *reinterpret_cast<half2 *>(sw + r * WP + at) = wv;
+                    const float2 wf = __half22float2(wv);
+                    ds[n][0] += wf.x;
+                    ds[n][1] += wf.y;
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < 4; n++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    float v = ds[n][e];
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    v += __shfl_xor_sync(0xffffffffu, v, 16);
+                    if (g == 0) atomicAdd(&sden[an + n * 8 + tq * 2 + e], v);
+                }
+        }
+        __syncthreads();
+        // num[am.., cn..] += w^T X: A = w^T from sw [token][atom] (transposed loads), B = X [token][channel]
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            uint32_t a[4];
+            {
+                const int q = lane >> 3, i = lane & 7;
+                q_ldsm4t(a, sw + (k * 16 + (q >> 1) * 8 + i) * WP + am + (q & 1) * 8);
+            }
+#pragma unroll
+            for (int dp = 0; dp < 4; dp++) {
+                uint32_t b[4];
+                q_ldsm4t(b, sx_ + (k * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * QP + cn + dp * 16 + (lane >> 4) * 8);
+                q_mma32(acc[2 * dp], a, b[0], b[1]);
+                q_mma32(acc[2 * dp + 1], a, b[2], b[3]);
+            }
+        }
+    }
+    float *nt = num + (size_t)tile * AT * AC;
+#pragma unroll
+    for (int n = 0; n < 8; n++) {
+        const int c = cn + n * 8 + tq * 2;
+        atomicAdd(nt + (am + g) * AC + c, acc[n][0]);
+        atomicAdd(nt + (am + g) * AC + c + 1, acc[n][1]);
+        atomicAdd(nt + (am + g + 8) * AC + c, acc[n][2]);
+        atomicAdd(nt + (am + g + 8) * AC + c + 1, acc[n][3]);
+    }
+    __syncthreads();
+    if (tid < AT) atomicAdd(den + (size_t)tile * AT + tid, sden[tid]);
+#else
+    __trap();
+#endif
 }
 
 __global__ void k_atd_atoms(const float *num, const float *den, int th, int tw, const float *dv, float *atoms)
@@ -437,15 +586,21 @@ cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaSt
     return cudaGetLastError();
 }
 
-cudaError_t fr_cross_add(const void *j, int sj, float *ss, void *g16, int w, int h, cudaStream_t s)
+cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16, int w, int h, cudaStream_t s)
 {
-    k_cross_add<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)j, sj, ss, (half *)g16, w, h);
+    if (ss_f32)
+        k_cross_add<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)j, sj, (float *)ss, (half *)g16, w, h);
+    else
+        k_cross_add<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)j, sj, (half *)ss, (half *)g16, w, h);
     return cudaGetLastError();
 }
 
-cudaError_t fr_unpack_zero(const float *ss, void *u16, int w, int h, cudaStream_t s)
+cudaError_t fr_unpack_zero(const void *ss, bool ss_f32, void *u16, int w, int h, cudaStream_t s)
 {
-    k_unpack_zero<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>(ss, (half *)u16, w, h);
+    if (ss_f32)
+        k_unpack_zero<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const float *)ss, (half *)u16, w, h);
+    else
+        k_unpack_zero<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)ss, (half *)u16, w, h);
     return cudaGetLastError();
 }
 
@@ -467,17 +622,25 @@ cudaError_t fr_avg(const void *a, const void *b, int sab, void *o, int so, int M
     return cudaGetLastError();
 }
 
-cudaError_t fr_src(const float *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, float *src,
-                   int w, int h, cudaStream_t s)
+cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, void *src,
+                   bool f32, int w, int h, cudaStream_t s)
 {
-    k_src<<<blocks((long long)w * h, 4), 128, 0, s>>>(g, (const half *)tact, st, (const half *)pb, sp, (const half *)xf, sx, perm, sgn, src, w, h);
+    if (f32)
+        k_src<<<blocks((long long)w * h, 4), 128, 0, s>>>((const float *)g, (const half *)tact, st, (const half *)pb, sp, (const half *)xf, sx, perm, sgn,
+                                                         (float *)src, w, h);
+    else
+        k_src<<<blocks((long long)w * h, 4), 128, 0, s>>>((const half *)g, (const half *)tact, st, (const half *)pb, sp, (const half *)xf, sx, perm, sgn,
+                                                         (half *)src, w, h);
     return cudaGetLastError();
 }
 
-cudaError_t fr_sub(const float *a, const float *b, void *d16, int M, int C, cudaStream_t s)
+cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int C, cudaStream_t s)
 {
     const long long n = (long long)M * C;
-    k_sub<<<blocks(n, 256), 256, 0, s>>>(a, b, (half *)d16, n);
+    if (f32)
+        k_sub<<<blocks(n, 256), 256, 0, s>>>((const float *)a, (const float *)b, (half *)d16, n);
+    else
+        k_sub<<<blocks(n, 256), 256, 0, s>>>((const half *)a, (const half *)b, (half *)d16, n);
     return cudaGetLastError();
 }
 
@@ -507,7 +670,15 @@ cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const floa
     cudaError_t e = cudaMemsetAsync(num, 0, (size_t)th * tw * AT * AC * 4, s);
     if (e == cudaSuccess) e = cudaMemsetAsync(den, 0, (size_t)th * tw * AT * 4, s);
     if (e != cudaSuccess) return e;
-    k_atd_pool<<<th * tw * 4, 256, sm1, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
+    static const bool old_pool = std::getenv("AJI_FR_OLDPOOL") != nullptr;
+    if (old_pool) {
+        k_atd_pool<<<th * tw * 4, 256, sm1, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
+    } else {
+        constexpr int sm3 = (AT * QP + 64 * QP + 64 * WP) * 2 + 128 * 4;
+        static const cudaError_t a3 = cudaFuncSetAttribute(k_atd_pool16, cudaFuncAttributeMaxDynamicSharedMemorySize, sm3);
+        if (a3 != cudaSuccess) return a3;
+        k_atd_pool16<<<th * tw * 4, 256, sm3, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
+    }
     k_atd_atoms<<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
     k_atd_read<<<th * tw * 8, 256, sm2, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
     return cudaGetLastError();

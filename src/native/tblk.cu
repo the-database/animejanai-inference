@@ -68,7 +68,14 @@ __device__ __forceinline__ uint32_t comp(const uint4 &u, int q) { return q == 0 
 // is the physical column 8t + 2q + e, so a lane's values of 4 tiles are 16 contiguous bytes. tblk_mat
 // permutes the weights' rows and columns the same way, so the products are the model's.
 __device__ __forceinline__ uint32_t ld32(const half *p, bool ok) { return ok ? *reinterpret_cast<const uint32_t *>(p) : 0u; }
-__device__ __forceinline__ float gelu(float v) { return 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
+// exact GELU within 1e-7 (absolute) with one exp2 and no erff: x+ - (a/2) 2^(-a p(a)), a = min(|x|, 8)
+__device__ __forceinline__ float gelu(float x)
+{
+    const float a = fminf(fabsf(x), 8.f);
+    const float p = fmaf(a, fmaf(a, fmaf(a, fmaf(a, fmaf(a, -0.000029923910915f, 0.00073987222277f), -0.0079774577171f), 0.053238179535f), 0.45891568065f),
+                         1.1511471272f);
+    return fmaf(-0.5f * a, exp2f(-a * p), fmaxf(x, 0.f));
+}
 __device__ __forceinline__ float quad_sum(float v)
 {
     v += __shfl_xor_sync(0xffffffffu, v, 1);
@@ -372,6 +379,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);
     if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
+    if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
     return cudaErrorNotSupported;
 }
 

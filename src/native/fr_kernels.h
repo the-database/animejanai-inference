@@ -19,10 +19,10 @@ cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, c
 // The two pixel-unshuffled 19-channel streams, [h*w][80] fp16 (76 used): origin (0, 0) and origin (1, 1) (the LR
 // map shifted by one pixel, its last row / column reflected).
 cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaStream_t s);
-// ss (fp32 [M][128]) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
-cudaError_t fr_cross_add(const void *j, int sj, float *ss, void *g16, int w, int h, cudaStream_t s);
+// ss ([M][128], fp32 or fp16) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
+cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16, int w, int h, cudaStream_t s);
 // u16 = pixel-unshuffle of the origin-(1,1) stream ss moved onto the LR grid (top row and left column zero).
-cudaError_t fr_unpack_zero(const float *ss, void *u16, int w, int h, cudaStream_t s);
+cudaError_t fr_unpack_zero(const void *ss, bool ss_f32, void *u16, int w, int h, cudaStream_t s);
 // dst[Y][X][c] (LR, c < C) = depth-to-space(src) moved by (1, 1), the top row and left column from base[Y][X][c];
 // avg: 0.5 (base + that). src [h*w][ss] fp16 (4C channels), base and dst fp16.
 cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s);
@@ -30,12 +30,12 @@ cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int
 cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s);
 // o = 0.5 (a + b), C channels (fp16).
 cudaError_t fr_avg(const void *a, const void *b, int sab, void *o, int so, int M, int C, cudaStream_t s);
-// The exit tower's source (fp32 [h*w][128]): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
+// The exit tower's source ([h*w][128]; g and src fp32, or both fp16): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
 // [t_act 0..15 | p_bar 0..7 | full 0..7] (full: xf channels 16..23), LNs without affine (eps 1e-5).
-cudaError_t fr_src(const float *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, float *src,
-                   int w, int h, cudaStream_t s);
-// d16 = a - b (fp32 [M][C] in, fp16 out).
-cudaError_t fr_sub(const float *a, const float *b, void *d16, int M, int C, cudaStream_t s);
+cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, void *src,
+                   bool f32, int w, int h, cudaStream_t s);
+// d16 = a - b ([M][C], both fp32 or both fp16; fp16 out).
+cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int C, cudaStream_t s);
 // dst channels 0..31 = tact + 0.125 depth-to-space(dv) (LR).
 cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *dst, int sd, int w, int h, cudaStream_t s);
 // v = gelu(ab[..][c]) * sigmoid(dw3x3(bln)[c] + dwb[c]) for c < C (LR maps; dw [C][9]).
