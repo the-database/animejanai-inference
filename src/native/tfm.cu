@@ -1793,28 +1793,49 @@ __global__ void __launch_bounds__(512, 2) k_dwmm_fr2(DwmmP p)
     half *sA = reinterpret_cast<half *>(smw + 2 * CH);  // [128][FR2_AS]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const int xb = p.W / 64, y0 = (int)blockIdx.x / xb * 2, x0 = (int)blockIdx.x % xb * 64;
-    const int tbytes = p.dwc * 36, bbytes = p.dwc * 4;
+    // a chunk's pieces (weights, depthwise taps and bias, the halo, the gate half) are the same 16-byte slots for
+    // every chunk, at a fixed step per chunk: each thread's (at most 3) are set up once (dwc == 16 nh: no tails)
+    // slots tid and tid + 512 here; tid + 1024 (gate-half rows, tid < 56) computed per chunk
+    static_assert(CW + CT + CB + CHALO <= 2 * NT && CH <= 3 * NT, "the slots' regions");
+    const char *ls[2];
+    int lpk[2];  // the step per chunk | bytes << 16 (16, or 0: a zero fill)
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int i = tid + k * NT;
+        ls[k] = reinterpret_cast<const char *>(p.in);
+        lpk[k] = 0;
+        if (i < CW) {
+            ls[k] = reinterpret_cast<const char *>(p.w + i);
+            lpk[k] = 8 * 32 * 16 | 16 << 16;
+        } else if (i < CW + CT) {
+            ls[k] = reinterpret_cast<const char *>(p.dwt) + (i - CW) * 16;
+            lpk[k] = 576 | 16 << 16;
+        } else if (i < CW + CT + CB) {
+            ls[k] = reinterpret_cast<const char *>(p.dwb) + (i - CW - CT) * 16;
+            lpk[k] = 64 | 16 << 16;
+        } else if (i < CW + CT + CB + CHALO) {
+            const int e = i - CW - CT - CB, t = e >> 1, hf = e & 1, xx = x0 - 1 + t % 66, yy = y0 - 1 + t / 66;
+            if (yy >= 0 && yy < p.H && xx >= 0 && xx < p.W) {
+                ls[k] = reinterpret_cast<const char *>(p.in + ((size_t)yy * p.W + xx) * p.sin + hf * 8);
+                lpk[k] = 32 | 16 << 16;
+            }
+        } else {
+            const int e = i - CW - CT - CB - CHALO, t = e >> 1, hf = e & 1, yy = y0 + (t >> 6);
+            if (yy < p.H) {
+                ls[k] = reinterpret_cast<const char *>(p.mul + ((size_t)yy * p.W + x0 + (t & 63)) * p.smul + hf * 8);
+                lpk[k] = 32 | 16 << 16;
+            }
+        }
+    }
     auto load = [&](int c, int st) {
         if (c < p.nh) {
-            uint4 *base = smw + (size_t)st * CH;
-            for (int i = tid; i < CH; i += NT) {
-                if (i < CW) {
-                    cp16(base + i, p.w + (size_t)c * 8 * 32 + i, 16);
-                } else if (i < CW + CT) {
-                    const int off = c * 576 + (i - CW) * 16, n = min(16, max(0, tbytes - off));
-                    cp16(base + i, reinterpret_cast<const char *>(p.dwt) + (n ? off : 0), n);
-                } else if (i < CW + CT + CB) {
-                    const int off = c * 64 + (i - CW - CT) * 16, n = min(16, max(0, bbytes - off));
-                    cp16(base + i, n ? reinterpret_cast<const char *>(p.dwb) + off : reinterpret_cast<const char *>(p.dwt), n);
-                } else if (i < CW + CT + CB + CHALO) {
-                    const int e = i - CW - CT - CB, t = e >> 1, hf = e & 1, xx = x0 - 1 + t % 66, yy = y0 - 1 + t / 66;
-                    const bool ok = yy >= 0 && yy < p.H && xx >= 0 && xx < p.W;
-                    cp16(base + i, ok ? p.in + ((size_t)yy * p.W + xx) * p.sin + c * 16 + hf * 8 : p.in, ok ? 16 : 0);
-                } else {
-                    const int e = i - CW - CT - CB - CHALO, t = e >> 1, hf = e & 1, yy = y0 + (t >> 6);
-                    const bool ok = yy < p.H;
-                    cp16(base + i, ok ? p.mul + ((size_t)yy * p.W + x0 + (t & 63)) * p.smul + c * 16 + hf * 8 : p.mul, ok ? 16 : 0);
-                }
+            uint4 *base = smw + (size_t)st * CH + tid;
+#pragma unroll
+            for (int k = 0; k < 2; k++) cp16(base + k * NT, ls[k] + c * (lpk[k] & 0xffff), lpk[k] >> 16);
+            if (tid + 2 * NT < CH) {
+                const int e = tid + 2 * NT - (CW + CT + CB + CHALO), t = e >> 1, yy = y0 + (t >> 6);
+                const bool ok = yy < p.H;
+                cp16(base + 2 * NT, ok ? p.mul + ((size_t)yy * p.W + x0 + (t & 63)) * p.smul + c * 16 + (e & 1) * 8 : p.mul, ok ? 16 : 0);
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -2610,7 +2631,7 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
         if (attr != cudaSuccess) return attr;
         if ((g.add1 && g.add1_f32) || !g.dw_t || dwc % 16 || (uintptr_t)g.dw_t % 16) return cudaErrorNotSupported;
         static const bool old1 = std::getenv("AJI_FR_DWMM_OLD") != nullptr;
-        if (!a16 && !old1 && g.so % 8 == 0 && (uintptr_t)g.out % 16 == 0) {
+        if (!a16 && !old1 && g.so % 8 == 0 && (uintptr_t)g.out % 16 == 0 && dwc == w.Kpad && g.dwb) {
             constexpr int sm2 = 2 * FR_CH * 16 + 128 * FR2_AS * 2;
             static const cudaError_t attr2 = cudaFuncSetAttribute(k_dwmm_fr2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2);
             if (attr2 != cudaSuccess) return attr2;
