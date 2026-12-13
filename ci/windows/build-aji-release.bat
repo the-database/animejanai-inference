@@ -7,7 +7,7 @@ REM   AJI_GLSLC  glslc for aji_vk's shaders (default C:\msys64\ucrt64\bin\glslc.
 REM   AJI_VK_HEADERS  the Vulkan headers: a directory holding vulkan\ and vk_video\ (default %AJI_WIN%\vulkan-headers)
 REM Builds this checkout into build-win-release\ and prints AJI-RELEASE-BUILD-OK.
 setlocal
-if not defined AJI_BUILD_ANALYSIS set "AJI_BUILD_ANALYSIS=OFF"
+if not defined AJI_BUILD_ANALYSIS set "AJI_BUILD_ANALYSIS=ON"
 if not defined AJI_WIN set "AJI_WIN=%USERPROFILE%\aji-win"
 if not defined AJI_TRTRTX_ROOT set "AJI_TRTRTX_ROOT=%AJI_WIN%\trtrtx171"
 if not defined AJI_GLSLC set "AJI_GLSLC=C:\msys64\ucrt64\bin\glslc.exe"

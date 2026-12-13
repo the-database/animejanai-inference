@@ -12,11 +12,19 @@ with tempfile.TemporaryDirectory(prefix="aji-release-") as temporary:
     pins = json.loads((source / "ci/windows/dependencies.json").read_text())
     shutil.copy2(source / "ci/windows/dependencies.json", root)
     release_lines = (source / "ci/windows/build-aji-release.bat").read_text().splitlines()
+    batch = root / "parse.bat"
+    analysis = next(line for line in release_lines if line.startswith("if not defined AJI_BUILD_ANALYSIS "))
+    batch.write_text('@echo off\nsetlocal\n' + analysis + '\nif not "%AJI_BUILD_ANALYSIS%"=="%1" exit /b 1\n')
+    env = os.environ.copy()
+    env.pop("AJI_BUILD_ANALYSIS", None)
+    subprocess.run(["cmd.exe", "/d", "/c", str(batch), "ON"], env=env, check=True)
+    env["AJI_BUILD_ANALYSIS"] = "OFF"
+    subprocess.run(["cmd.exe", "/d", "/c", str(batch), "OFF"], env=env, check=True)
+    print("PASS release includes observers by default and honors an explicit opt-out")
     line = next(line for line in release_lines
                 if line.startswith('for /f "tokens=1,2'))
     guards = "\n".join(line for line in release_lines
                        if line.startswith(("if not defined CUDA_DIR", "if not defined TRT_DIR", "if not defined TRT_LIB")))
-    batch = root / "parse.bat"
     batch.write_text("@echo off\nsetlocal\n" + line + "\n" + guards + "\n" + "\n".join(
         f'if not "%{variable}%"=="{pins[key]}" exit /b 1'
         for variable, key in (("CUDA_DIR", "cudaDirectory"), ("TRT_DIR", "tensorRTDirectory"), ("TRT_LIB", "tensorRTLibrary"))) + "\n")

@@ -15,8 +15,14 @@
 #include <vector>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef AJI_NATIVE_ANALYSIS
+#include "analysis_trt.h"
+#include "core/env_switch.h"
+#include "native/isnet.h"
+#else
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
+#endif
 #include "aji_analysis.h"
 #include "aji_cuda_init.h"
 #include "analysis_kernels.h"
@@ -28,12 +34,14 @@
 #endif
 
 namespace {
+#ifndef AJI_NATIVE_ANALYSIS
 struct Logger : nvinfer1::ILogger {
     std::string error;
     void log(Severity severity, const char *message) noexcept override {
         if (severity <= Severity::kERROR) error = message;
     }
 };
+#endif
 struct Current {
     bool valid;
     explicit Current(CUcontext context) : valid(cuCtxPushCurrent(context) == CUDA_SUCCESS) {
@@ -74,6 +82,7 @@ std::filesystem::path native_path(std::filesystem::path path) {
     throw std::runtime_error(message);
 #endif
 }
+#ifndef AJI_NATIVE_ANALYSIS
 struct Progress : nvinfer1::IProgressMonitor {
     aji_observer_cancel_fn cancel; void *opaque;
     Progress(aji_observer_cancel_fn cancel, void *opaque) : cancel(cancel), opaque(opaque) {}
@@ -81,6 +90,7 @@ struct Progress : nvinfer1::IProgressMonitor {
     bool stepComplete(const char *, int32_t) noexcept override { return !cancel || !cancel(opaque); }
     void phaseFinish(const char *) noexcept override {}
 };
+#endif
 std::vector<char> read(const std::filesystem::path &path) {
     auto size = std::filesystem::file_size(path);
     require(size > 0 && size < 2ULL*1024*1024*1024, "Invalid analysis engine/model file size.");
@@ -88,7 +98,9 @@ std::vector<char> read(const std::filesystem::path &path) {
     if (!stream.read(bytes.data(), bytes.size())) file_error("Could not read analysis engine/model");
     return bytes;
 }
+#ifndef AJI_NATIVE_ANALYSIS
 bool shape(nvinfer1::Dims d, int c) { return d.nbDims == 4 && d.d[0] == 1 && d.d[1] == c && d.d[2] == 1024 && d.d[3] == 1024; }
+#endif
 std::string model_hash(const std::vector<char> &bytes) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     require(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0,
@@ -108,10 +120,15 @@ std::string model_hash(const std::vector<char> &bytes) {
 struct aji_observer {
     CUcontext context;
     int width, height;
+#ifdef AJI_NATIVE_ANALYSIS
+    aji_observer *trt = nullptr;
+    std::unique_ptr<ajinative::ISNet> execution;
+#else
     Logger logger;
     std::unique_ptr<nvinfer1::IRuntime> runtime;
     std::unique_ptr<nvinfer1::ICudaEngine> engine;
     std::unique_ptr<nvinfer1::IExecutionContext> execution;
+#endif
     cudaStream_t stream = nullptr;
     cudaEvent_t decoded = nullptr, start = nullptr, finish = nullptr;
     float *input = nullptr, *mask = nullptr;
@@ -120,12 +137,21 @@ struct aji_observer {
     void *download = nullptr;
     aji_observer(CUcontext context, int w, int h) : context(context), width(w), height(h) {}
     ~aji_observer() {
+#ifdef AJI_NATIVE_ANALYSIS
+        if (trt) {
+            trt_observer::destroy(trt);
+            return;
+        }
+#endif
         CUcontext previous;
         bool current = cuCtxPushCurrent(context) == CUDA_SUCCESS;
         if (current && stream) cudaStreamSynchronize(stream);
         // Even after context loss, release host/TRT objects and attempt all
         // resource teardown. A destroyed CUDA context already owns no buffers.
-        execution.reset(); engine.reset(); runtime.reset();
+        execution.reset();
+#ifndef AJI_NATIVE_ANALYSIS
+        engine.reset(); runtime.reset();
+#endif
         cudaFree(input); cudaFree(mask); cudaFree(color); cudaFree(small_mask);
         if (download) cudaFreeHost(download);
         if (decoded) cudaEventDestroy(decoded); if (start) cudaEventDestroy(start); if (finish) cudaEventDestroy(finish);
@@ -146,6 +172,18 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
             throw std::runtime_error("Could not initialize CUDA runtime (error " + std::to_string((int)initialized) + ").");
         Current current((CUcontext)context);
         auto p = std::make_unique<aji_observer>((CUcontext)context, width, height);
+#ifdef AJI_NATIVE_ANALYSIS
+        if (model) {
+            int device, major;
+            check(cudaGetDevice(&device));
+            check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+            if (major < 8 || ajicore::env_switch(std::getenv("AJI_NATIVE")) == ajicore::EnvSwitch::Off) {
+                p->trt = trt_observer::create(context, width, height, model, cancelled, state,
+                                              opaque, error, error_size);
+                return p->trt ? p.release() : nullptr;
+            }
+        }
+#endif
         check(cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&p->decoded, cudaEventDisableTiming));
         check(cudaEventCreate(&p->start)); check(cudaEventCreate(&p->finish));
@@ -154,9 +192,13 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
         if (model) {
             std::filesystem::path path = native_path(std::filesystem::u8path(model));
             require(std::filesystem::exists(path), "Approved isnetis.onnx is missing; provision it through the addon host.");
-            // Hash and parse the same bytes. Replacing a model at the same
-            // filename must not reuse an engine built for its previous content.
+            // Hash and parse the same bytes, even if the file changes on disk.
             auto model_bytes = read(path);
+#ifdef AJI_NATIVE_ANALYSIS
+            require(model_hash(model_bytes) == "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
+                    "Native masking requires the approved IS-Net model. Reinstall isnetis.onnx.");
+            p->execution = std::make_unique<ajinative::ISNet>(model_bytes, cancelled, opaque);
+#else
             int device, driver; check(cudaGetDevice(&device)); check(cudaDriverGetVersion(&driver));
             cudaDeviceProp gpu{}; check(cudaGetDeviceProperties(&gpu,device));
             std::string key = ".model-"+model_hash(model_bytes)+".trt-"+std::to_string(getInferLibVersion())+".driver-"+std::to_string(driver)+".gpu-";
@@ -280,9 +322,12 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
                 std::error_code error;
                 std::filesystem::remove(entry.path(), error);
             }
+#endif
             check(cudaMalloc(&p->input,3*1024*1024*sizeof(float)));check(cudaMalloc(&p->mask,1024*1024*sizeof(float)));
             check(cudaMalloc(&p->small_mask,width*height*2));
+#ifndef AJI_NATIVE_ANALYSIS
             require(p->execution->setTensorAddress("img",p->input)&&p->execution->setTensorAddress("mask",p->mask),"Could not bind character-mask tensors.");
+#endif
         }
         return p.release();
     } catch(const std::filesystem::filesystem_error &e) {
@@ -298,6 +343,10 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
 extern "C" AJI_EXPORT int aji_observer_run(aji_observer *p,const aji_frame *frame,const int crop[4],void *decode_stream,
     unsigned char *bgra,uint16_t *mask,double *gpu_ms)
 {
+#ifdef AJI_NATIVE_ANALYSIS
+    if (p && p->trt)
+        return trt_observer::run(p->trt, frame, crop, decode_stream, bgra, mask, gpu_ms);
+#endif
     if (!p || !frame || !crop || !bgra || !gpu_ms || (p->execution && !mask))
         return AJI_ERR;
     try {
@@ -311,7 +360,11 @@ extern "C" AJI_EXPORT int aji_observer_run(aji_observer *p,const aji_frame *fram
         else iw=std::max(1,(int)std::lround(1024.0*crop[2]/crop[3]));
         check((cudaError_t)aji_analysis_pre(frame,crop,p->width,p->height,iw,ih,p->input,p->color,p->stream));
         if(p->execution) {
+#ifdef AJI_NATIVE_ANALYSIS
+            p->execution->run(p->input,p->mask,p->stream);
+#else
             require(p->execution->enqueueV3(p->stream),"Character-mask inference failed.");
+#endif
             check((cudaError_t)aji_analysis_mask(p->mask,p->width,p->height,iw,ih,p->small_mask,p->stream));
         }
         check(cudaMemcpyAsync(p->download,p->color,p->width*p->height*4,cudaMemcpyDeviceToHost,p->stream));

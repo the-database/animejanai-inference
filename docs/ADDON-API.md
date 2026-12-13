@@ -8,15 +8,17 @@ This PR supplies the inference side of AJN addon API 1.12. The public guest API 
 | --- | --- | --- |
 | `aji_rife_scene_supported`, `aji_infer_rife_with_scene` | Optional cut/continuous decision supplied by the trusted player; preserves default detection when no override is supplied | `include/aji.h`, dispatcher and both backends |
 | `aji_stream_policy_version_for_config`, `async_build=2` | Cached-only streaming; fail on missing/incompatible engines instead of silently building or sending passthrough output | `include/aji.h`, dispatcher, `src/aji_trt.cpp`, `src/aji_dml.cpp` |
-| `aji_observer_*`, analysis ABI 1 | Optional worker-owned CUDA source reduction and fixed-model character masks | `include/aji_analysis.h`, `src/aji_analysis_loader.cpp`, `src/aji_analysis.cpp`, `src/analysis_kernels.*` |
+| `aji_observer_*`, analysis ABI 1 | Optional worker-owned CUDA source reduction and fixed-model character masks | `include/aji_analysis.h`, `src/aji_analysis_loader.cpp`, `src/aji_analysis.cpp`, `src/analysis_kernels.*`, `src/native/isnet.cu` |
 
 These are additive to AJI ABI 9. Old backend support is queried, not assumed. Invalid explicit scene decisions fail rather than silently changing semantics. The ordinary inference path does not call the observation API or import `aji_analysis.dll`.
 
 The analysis module borrows the CUDA context, retains work through its private stream, and returns only bounded BGRA8/unorm16 samples. The host verifies the approved model's digest; this API is not an arbitrary-model guest capability. `aji_observer_run` can wait on its optional worker, not the playback callback. Cancellation and destruction belong to the caller's lifetime protocol.
 
-Observer creation rejects a null CUDA context. After successfully opening the current analysis engine, cleanup removes unlocked older analysis variants for the same model and GPU; other models, GPUs and active caches are left alone.
+Observer creation rejects a null CUDA context. Color sampling uses CUDA directly. On compute capability 8.0 and newer, character masks use native CUDA by default. The observer verifies the SHA-256 of the exact bytes it parses against the approved IS-Net export before lowering that fixed graph. Weights and scratch memory belong to the observer. This path loads no TensorRT libraries and writes no engine cache.
 
-Windows model/cache/lock/temp paths are normalized consistently into extended-path form. Analysis caches use `.analysisengine`, independently from the upscaler's `.engine` cleanup. Their identity includes the SHA-256 of the bytes actually parsed, TensorRT version, driver and GPU UUID. Cache creation uses a lock and temporary file, checks completed writes, and reports Windows error codes. Lock acquisition is cancellable and limited to ten minutes even without a cancellation callback. Earlier mpv.net qualification covered paths beyond MAX_PATH; see the PR for checks of the current revision.
+Older supported GPUs and processes with `AJI_NATIVE=off` use `aji_analysis_trt.dll` for character masks. After successfully opening the current TensorRT analysis engine, cleanup removes unlocked older variants for the same model and GPU. Other models, GPUs and active caches are left alone.
+
+Windows model/cache/lock/temp paths are normalized consistently into extended-path form. TensorRT analysis caches use `.analysisengine`, independently from the upscaler's `.engine` cleanup. Their identity includes the SHA-256 of the bytes actually parsed, TensorRT version, driver and GPU UUID. Cache creation uses a lock and temporary file, checks completed writes, and reports Windows error codes. Lock acquisition is cancellable and limited to ten minutes even without a cancellation callback. Earlier mpv.net qualification covered paths beyond MAX_PATH; see the PR for checks of the current revision.
 
 ## Reconciliation with current upstream
 
@@ -28,7 +30,7 @@ This is not a new TensorRT-RTX addon feature. Source for the same scene hooks is
 
 ## Build and evidence
 
-`AJI_BUILD_ANALYSIS` defaults to `OFF`. Ordinary Windows and Linux builds do not need `NvOnnxParser.h` or the analysis runtime. Explicitly enabling it currently requires Windows. The optional release packaging adds `aji_analysis.dll` and `aji_analysis_trt.dll`. The loader `aji_analysis.dll` imports no CUDA or TensorRT library: it loads cudart, nvinfer and the ONNX parser from the shared runtime packs when `aji-runtime.json` names them (otherwise the observer's imports resolve beside it), then the observer, and points TensorRT's in-process builder at the GPU's builder pack. No TensorRT file is bundled; consumers supply them like they do for `aji_trt.dll`.
+The Windows x64 release script enables `AJI_BUILD_ANALYSIS` by default. Set it to `OFF` to omit both DLLs. Standalone CMake builds still default to `OFF`. When enabled, the Windows build needs `NvOnnxParser.h` for the TensorRT companion. Only that path resolves the runtime, parser and GPU builder from the shared packs named by `aji-runtime.json` or from files beside libaji. Consumers supply the TensorRT files as they do for `aji_trt.dll`.
 
 `tools/build-windows-test.ps1` explicitly enables analysis and builds dispatcher, classic TensorRT, DirectML and regression harnesses. It and `ci/windows/build-aji-release.bat` read SDK versions from `ci/windows/dependencies.json`; downloaded NuGet dependencies are SHA-256 pinned. The script records its producing commit in `build/build-info.json`. CI (`ci.yml`) runs it on pull requests and pushes to `main` and uploads those artifacts as `aji-windows-test`. It does not enable or certify TensorRT-RTX without its separate SDK.
 
@@ -42,4 +44,4 @@ Release packaging reads both SDK paths from `dependencies.json` and the current 
 
 `python tools/test-cached-only-files.py <runtime-dir> <small-model.onnx> <new-output-dir>` runs the focused GPU test for missing and zero-byte engine failures. It verifies that both requests leave the model/cache files unchanged and does not compile an engine.
 
-Downstream mpv must retain matching private headers and capability discovery; winbuild must package the produced native metadata; the host must preserve grants, worker ownership and resource limits. The optional analysis DLL is installed beside the other inference DLLs, with matching TensorRT/CUDA dependencies available on first use. No ordinary-playback sampling, model load or readback is added when there is no observer.
+Downstream mpv must retain matching private headers and capability discovery; winbuild must package the produced native metadata; the host must preserve grants, worker ownership and resource limits. Install `aji_analysis.dll` and `aji_analysis_trt.dll` together beside the other inference DLLs. No ordinary-playback sampling, model load or readback is added when there is no observer.
