@@ -198,7 +198,12 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
         fp8_product<CINP,COUTP>(acc, smraw, p, row0, lane);
     } else {
         [[maybe_unused]] const uint32_t *wv = reinterpret_cast<const uint32_t *>(p.w);  // pack_fragments8's layout
-#pragma unroll 1
+        // SM120 can issue independent tap loads earlier without changing the MMA order.
+        constexpr bool hd = __CUDA_ARCH__ == 1200 && IN == 0 && OUT == 0 && CINP == COUTP &&
+                            WARPS == 4 && !std::is_same_v<Params, GateProjectParams>;
+        constexpr int taps = hd && CINP == 48 && ACT == 1 && GATE == 0 && WR == 4 ? 9 :
+                             hd && CINP == 64 && ((ACT == 1 && GATE == 0 && WR == 4) || (GATE == 2 && WR == 2)) ? 3 : 1;
+#pragma unroll taps
         for (int t = 0; t < 9; t++) {
             const int dy = t / 3, dx = t % 3;
 #pragma unroll
