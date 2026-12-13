@@ -547,11 +547,17 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         t.qo = 0; t.ko = 24; t.vo = 48; t.go = 320; t.oo = 0; t.heads = b.nn; t.ws = 8; t.shift = b.nshift; t.qlane = b.nq; t.klane = b.nk;
         const int nf = 4 - b.nn;
         static const bool serial = std::getenv("AJI_FR_SERIAL") != nullptr;
+        // the near heads on the side stream, enqueued after the far heads (AJI_FR_NEAR_FIRST: before), so the far
+        // kernel takes the SMs first and the short near kernel fills its tail, as TensorRT orders them
+        static const bool near_first = std::getenv("AJI_FR_NEAR_FIRST") != nullptr;
+        const TLaneAttn tn = t;
         if (nf && !serial) {
             CK(cudaEventRecord(fork, s));
             CK(cudaStreamWaitEvent(side, fork, 0));
-            CK(tlaneattn(t, side));
-            CK(cudaEventRecord(join, side));
+            if (near_first) {
+                CK(tlaneattn(tn, side));
+                CK(cudaEventRecord(join, side));
+            }
         } else {
             CK(tlaneattn(t, s));
         }
@@ -588,7 +594,13 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
                 }
             }
             CK(tlaneattn(t, s));
-            if (!serial) CK(cudaStreamWaitEvent(s, join, 0));
+            if (!serial) {
+                if (!near_first) {
+                    CK(tlaneattn(tn, side));
+                    CK(cudaEventRecord(join, side));
+                }
+                CK(cudaStreamWaitEvent(s, join, 0));
+            }
         }
         pr.mark(P_WIN);
         {
