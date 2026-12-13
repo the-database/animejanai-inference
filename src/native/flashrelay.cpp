@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "native/fr_kernels.h"
 #include "native/imgnet.h"
 #include "native/lane_attn.h"
+#include "native/pack.h"
 #include "native/tblk.h"
 #include "native/netres.h"
 
@@ -212,6 +214,17 @@ struct Loader {
             for (int i = 0; i < I; i++)
                 for (int k = 0; k < 9; k++) t[((size_t)k * I + i) * Oo + o] = hb(ww[((size_t)o * I + i) * 9 + k]);
         op->w = r.gup(t, bb, I, ipad, Oo, opad);
+        if (op->w && I == 128 && Oo == 128 && ipad == 128 && opad == 128) {
+            // fr_conv128's weights: pack_fragments' [tap][k16][n16 pair][lane] reordered to [k16][tap][n16 pair][lane]
+            const std::vector<uint32_t> f = pack_fragments(t.data(), 9, 128, 128, 128, 128);
+            const size_t blk = (size_t)8 * 32 * 4;  // one tap's k16 slice: 8 pairs x 32 lanes x 4 words
+            std::vector<uint16_t> g(f.size() * 2);
+            for (int k = 0; k < 8; k++)
+                for (int tap = 0; tap < 9; tap++)
+                    std::memcpy(&g[((size_t)k * 9 + tap) * blk * 2], &f[((size_t)tap * 8 + k) * blk], blk * 4);
+            op->frag128 = upload16(g);
+            if (!op->frag128) return false;
+        }
         return op->w != nullptr;
     }
     bool dw(const std::string &n, int c, float **w, float **b)
@@ -492,8 +505,14 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         }
         return glaunch(*op.w, a, op.variant, s);
     };
+    // AJI_FR_GCONV=1: the 128 -> 128 convs on gconv too
+    static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
                       bool a32 = true) -> cudaError_t {
+        if (op.frag128 && !a32 && act == GAct::None && !no_c128 && !collect) {
+            const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, s);
+            if (e != cudaErrorNotSupported) return e;
+        }
         GConvArgs a = ga(src, ss, hh, ww, dst, ds, hh, ww);
         a.acc32 = a32;
         a.act = act;

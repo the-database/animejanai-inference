@@ -27,6 +27,7 @@ namespace ajinative {
 struct GOp {
     GWeights *w = nullptr;
     int variant = -1;
+    void *frag128 = nullptr;  // FlashRelay: the weights for fr_conv128 (128 -> 128 channels), or null
 };
 
 inline GConvArgs ga(const void *src, int ss, int IH, int IW, void *dst, int ds, int H, int W)

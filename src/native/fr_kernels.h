@@ -50,6 +50,10 @@ cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const floa
 // fp16, channel c * 4 + dy * 2 + dx.
 cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, int w, int h, void *out, bool out_f32, cudaStream_t s);
 
+// out = conv3x3(in) + bias (+ r1): 128 -> 128 channels, zero padding, fp16 sums; wfrag from fr_conv128_pack (device),
+// bias gconv's half2[64]. NHWC fp16, strides multiples of 8.
+cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, cudaStream_t s);
+
 }  // namespace ajinative
 
 #endif
