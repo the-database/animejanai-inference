@@ -90,6 +90,7 @@ struct TDwGemm {
     const void *in = nullptr;  // [H*W][sin] fp16, W's Kpad channels read
     int sin = 0, H = 0, W = 0;
     const float *dw = nullptr, *dwb = nullptr;
+    const float *dw_t = nullptr;  // dw tap-major per 16 channels, [dwc / 16][9][16] (FlashRelay's kernel needs it)
     int dwc = 0;  // channels of dw / dwb (0: W's K); those past it count as zero
     const void *mul = nullptr;  // [H*W][smul] fp16, or null
     int smul = 0;

@@ -10,12 +10,14 @@ namespace ajinative {
 namespace {
 
 __device__ __forceinline__ uint32_t h2u(half2 h) { return *reinterpret_cast<uint32_t *>(&h); }
+__device__ __forceinline__ half2 u2h(uint32_t u) { return *reinterpret_cast<half2 *>(&u); }
 // sigmoid of two gate logits in fp16 (exp2 and rcp in half2; the gated output is stored as fp16 anyway)
 __device__ __forceinline__ half2 sigm2(half2 g)
 {
-    return h2rcp(__hadd2(__float2half2_rn(1.f), h2exp2(__hmul2(g, __float2half2_rn(-1.4426950408889634f)))));
+    uint32_t e;
+    asm("ex2.approx.f16x2 %0, %1;" : "=r"(e) : "r"(h2u(__hmul2(g, __float2half2_rn(-1.4426950408889634f)))));
+    return h2rcp(__hadd2(__float2half2_rn(1.f), u2h(e)));
 }
-__device__ __forceinline__ half2 u2h(uint32_t u) { return *reinterpret_cast<half2 *>(&u); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define LANE_OK 1
@@ -64,6 +66,17 @@ __device__ __forceinline__ void cp16(void *s, const void *g)
     const uint32_t a = (uint32_t)__cvta_generic_to_shared(s);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g));
 }
+// the same on shared addresses already converted (k_far hoists them out of its loop)
+__device__ __forceinline__ uint32_t smem(const void *p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ void ldsm_x4a(uint32_t (&r)[4], uint32_t a)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm_x4_ta(uint32_t (&r)[4], uint32_t a)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void cp16a(uint32_t a, const void *g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g)); }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait()
@@ -462,7 +475,7 @@ template <bool TILE, int WSC = 0>
 __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
 {
 #if LANE_OK
-    __shared__ __align__(16) half sq[256][32], sk[2][64][32], sv[2][64][32];
+    __shared__ __align__(128) half sq[256][32], sk[2][64][32], sv[2][64][32];
     __shared__ int sy[TILE ? 5 : 1][32], sx[TILE ? 5 : 1][32];  // TILE: [key tile][16], query tile at [4]
     __shared__ __align__(16) float sloc[TILE ? 256 : 1][8];    // [cos, sin] x 4 of a position's angle
     __shared__ __align__(16) float srot[TILE ? 4 : 1][8];      // [cos, sin] x 4 of a key tile's offset angle
@@ -548,32 +561,54 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
         else
             cp16(&sv[buf][r][nswz(r, c - 4) * 8], row + vc + (c - 4) * 8);
     };
-    stage(0, 0);
+    // WSC (a divisor of 64): the thread's chunk of every stage is at a fixed shared address and a fixed column; only
+    // the key row's window row changes (its column is the same in every block), or with the lane dims a fixed step
+    constexpr bool FIX = !TILE && WSC > 0 && 64 % (WSC ? WSC : 1) == 0;
+    const int sr = tid >> 3, scn = tid & 7;
+    const uint32_t sdst = scn < 4 ? smem(&sk[0][sr][nswz(sr, scn) * 8]) : smem(&sv[0][sr][nswz(sr, scn - 4) * 8]);
+    const half *sbase = scn == 3 ? (FIX ? ktab + sr * 8 : nullptr) : p.qkv + (scn < 3 ? kc0 + scn * 8 : vc + (scn - 4) * 8);
+    const int sxc = FIX ? sx[0][sr % (WSC ? WSC : 1)] : 0;
+    auto stage_fix = [&](int kb, int buf) {
+        constexpr int RPB = 64 / (WSC ? WSC : 64);  // window rows a block
+        const size_t off = scn == 3 ? (size_t)kb * 512 : (size_t)(sy[0][kb * RPB + sr / (WSC ? WSC : 1)] + sxc) * p.sq;
+        cp16a(sdst + buf * 4096, sbase + off);
+    };
+    // the fragments' shared addresses: K's and V's 16-row steps are 1024 bytes, the second 16-dim step the chunk ^ 2
+    // (bit 5 of the address: the rows' swizzle depends on row bits 1-2 only)
+    const uint32_t qadr = smem(&sq[warp * 16 + (lane & 15)][nswz(warp * 16 + (lane & 15), lane >> 4) * 8]);
+    const int kr0 = (lane & 7) + (lane >> 4) * 8, vr0 = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const uint32_t kadr = smem(&sk[0][kr0][nswz(kr0, (lane >> 3) & 1) * 8]), vadr = smem(&sv[0][vr0][nswz(vr0, lane >> 4) * 8]);
+    if (FIX)
+        stage_fix(0, 0);
+    else
+        stage(0, 0);
     cp_commit();
+    cp_wait<0>();
+    __syncthreads();
     const int nkb = TILE ? 16 : p.T >> 6;
     const bool track = TILE && p.mass;
     uint32_t qa[2][4];
     float o[4][4] = {}, m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f, t0 = 0.f, t1 = 0.f;
     for (int kb = 0; kb < nkb; kb++) {
         const int buf = kb & 1;
-        if (kb + 1 < nkb) stage(kb + 1, buf ^ 1);
-        cp_commit();
-        cp_wait<1>();
-        __syncthreads();
-        {
-            const int r = warp * 16 + (lane & 15);
-#pragma unroll
-            for (int kc = 0; kc < 2; kc++) ldsm_x4(qa[kc], &sq[r][nswz(r, kc * 2 + (lane >> 4)) * 8]);
+        if (kb + 1 < nkb) {
+            if (FIX)
+                stage_fix(kb + 1, buf ^ 1);
+            else
+                stage(kb + 1, buf ^ 1);
         }
+        cp_commit();
+        ldsm_x4a(qa[0], qadr);
+        ldsm_x4a(qa[1], qadr ^ 32);
+        const uint32_t ka = kadr + buf * 4096, va = vadr + buf * 4096;
         uint32_t sc[8][2];
 #pragma unroll
         for (int np = 0; np < 4; np++) {
             uint32_t d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
-            const int kr = np * 16 + (lane & 7) + (lane >> 4) * 8;
 #pragma unroll
             for (int kc = 0; kc < 2; kc++) {
                 uint32_t b[4];
-                ldsm_x4(b, &sk[buf][kr][nswz(kr, kc * 2 + ((lane >> 3) & 1)) * 8]);
+                ldsm_x4a(b, (kc ? ka ^ 32 : ka) + np * 1024);
                 mma16(d0, qa[kc], b[0], b[1]);
                 mma16(d1, qa[kc], b[2], b[3]);
             }
@@ -612,8 +647,8 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
         const half2 hm0 = __float2half2_rn(mx0), hm1 = __float2half2_rn(mx1);
 #pragma unroll
         for (int n = 0; n < 8; n++) {
-            pa[n >> 1][(n & 1) * 2] = h2u(h2exp2(__hsub2(u2h(sc[n][0]), hm0)));
-            pa[n >> 1][(n & 1) * 2 + 1] = h2u(h2exp2(__hsub2(u2h(sc[n][1]), hm1)));
+            pa[n >> 1][(n & 1) * 2] = ex2h2(h2u(__hsub2(u2h(sc[n][0]), hm0)));
+            pa[n >> 1][(n & 1) * 2 + 1] = ex2h2(h2u(__hsub2(u2h(sc[n][1]), hm1)));
         }
         half2 s0 = __hadd2(u2h(pa[0][0]), u2h(pa[0][2])), s1 = __hadd2(u2h(pa[0][1]), u2h(pa[0][3]));
 #pragma unroll
@@ -647,8 +682,7 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
 #pragma unroll
             for (int dp = 0; dp < 2; dp++) {
                 uint32_t b[4];
-                const int vr = j * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                ldsm_x4_t(b, &sv[buf][vr][nswz(vr, dp * 2 + (lane >> 4)) * 8]);
+                ldsm_x4_ta(b, (dp ? va ^ 32 : va) + j * 1024);
                 mma16(pv[2 * dp], pa[j], b[0], b[1]);
                 mma16(pv[2 * dp + 1], pa[j], b[2], b[3]);
             }
@@ -660,7 +694,9 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
             o[n][2] = o[n][2] * al1 + v.x;
             o[n][3] = o[n][3] * al1 + v.y;
         }
-        __syncthreads();  // buf is free for the stage after next
+        // block kb + 1 is in for every thread, and every warp is done with buf (the next iteration stages into it)
+        cp_wait<0>();
+        __syncthreads();
     }
     if (p.gate) {
         cp_wait<0>();
@@ -712,10 +748,12 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
 // two units a CTA. K [64][32] and V [64][32] in shared memory with 16-byte chunks XOR-swizzled (no padding,
 // 8 KB a unit), the queries straight into A fragments, one 64-key softmax (no rescaling).
 
+// GS: the gate logits staged in shared memory too (16-byte aligned rows)
+template <bool GS>
 __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
 {
 #if LANE_OK
-    __shared__ __align__(16) half sk[2][64][32], sv[2][64][32];
+    __shared__ __align__(16) half sk[2][64][32], sv[2][64][32], sq[2][64][32], sg[GS ? 2 : 1][GS ? 64 : 1][32];
     __shared__ int spx[2][64];
     const int tid = threadIdx.x, un = tid >> 7, lt = tid & 127, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const int u0 = (int)blockIdx.x * 2 + un, u = min(u0, units - 1), win = u / p.heads, h = u % p.heads;
@@ -733,21 +771,24 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
         half *dst = c < 4 ? &sk[un][r][nswz(r, c) * 8] : &sv[un][r][nswz(r, c - 4) * 8];
         cp16(dst, src);
     }
-    cp_commit();
-    // the queries: rows 16 warp + g (+ 8), dims 2 tq (+ 8) of each 16-dim step
-    uint32_t qa[2][4];
+    // Q as K (3 content chunks + the lane chunk), and with GS the gate logits of the window's pixels (4 chunks;
+    // none for pixels outside the image, whose outputs aren't stored)
 #pragma unroll
-    for (int hh = 0; hh < 2; hh++) {
-        const int r = warp * 16 + g + hh * 8;
-        const half *q = p.qkv + (size_t)spx[un][r] * p.sq + qc + 2 * tq;
-        qa[0][hh] = __ldg(reinterpret_cast<const unsigned *>(q));
-        qa[0][2 + hh] = __ldg(reinterpret_cast<const unsigned *>(q + 8));
-        qa[1][hh] = __ldg(reinterpret_cast<const unsigned *>(q + 16));
-        qa[1][2 + hh] = __ldg(reinterpret_cast<const unsigned *>(qtab + r * 8 + 2 * tq));
+    for (int j = 0; j < (GS ? 4 : 2); j++) {
+        const int i = lt + j * 128, r = (i >> 2) & 63, c = i & 3;
+        if (i < 256) {
+            const half *row = p.qkv + (size_t)spx[un][r] * p.sq;
+            cp16(&sq[un][r][nswz(r, c) * 8], c < 3 ? row + qc + c * 8 : qtab + r * 8);
+        } else if (GS) {
+            const int y = y0 + (r >> 3), x = x0 + (r & 7);
+            if (y >= 0 && y < p.H && x >= 0 && x < p.W)
+                cp16(&sg[un][r][nswz(r, c) * 8], p.gate + ((size_t)y * p.W + x) * p.sg + p.go + h * p.ho + c * 8);
+        }
     }
+    cp_commit();
     // the gate logits of this lane's outputs, loaded now so their latency hides under the attention
     uint32_t gl[2][4] = {};
-    if (p.gate)
+    if (!GS && p.gate)
 #pragma unroll
         for (int hh = 0; hh < 2; hh++) {
             const int r = warp * 16 + g + hh * 8, y = y0 + (r >> 3), x = x0 + (r & 7);
@@ -758,6 +799,13 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
         }
     cp_wait<0>();
     __syncthreads();
+    // the queries: A fragments of rows 16 warp .. + 15
+    uint32_t qa[2][4];
+#pragma unroll
+    for (int kc = 0; kc < 2; kc++) {
+        const int r = warp * 16 + (lane & 15);
+        ldsm_x4(qa[kc], &sq[un][r][nswz(r, kc * 2 + (lane >> 4)) * 8]);
+    }
     // S = Q K^T (fp16 sums): s[n][0] rows g, s[n][1] rows g + 8, keys 8 n + 2 tq (+1)
     uint32_t sc[8][2];
 #pragma unroll
@@ -787,17 +835,18 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
     mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
     mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
     mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+    // P = exp2(s - max) in fp16, two at a time (as k_far)
     uint32_t pa[4][4];
-    float l0 = 0.f, l1 = 0.f;
+    const half2 hm0 = __float2half2_rn(mx0), hm1 = __float2half2_rn(mx1);
+    half2 hs0 = __float2half2_rn(0.f), hs1 = hs0;
 #pragma unroll
     for (int n = 0; n < 8; n++) {
-        const float2 a = u2f(sc[n][0]), b = u2f(sc[n][1]);
-        const float e0 = ex2f(a.x - mx0), e1 = ex2f(a.y - mx0), e2 = ex2f(b.x - mx1), e3 = ex2f(b.y - mx1);
-        l0 += e0 + e1;
-        l1 += e2 + e3;
-        pa[n >> 1][(n & 1) * 2] = h2u(__floats2half2_rn(e0, e1));
-        pa[n >> 1][(n & 1) * 2 + 1] = h2u(__floats2half2_rn(e2, e3));
+        pa[n >> 1][(n & 1) * 2] = ex2h2(h2u(__hsub2(u2h(sc[n][0]), hm0)));
+        pa[n >> 1][(n & 1) * 2 + 1] = ex2h2(h2u(__hsub2(u2h(sc[n][1]), hm1)));
+        hs0 = __hadd2(hs0, u2h(pa[n >> 1][(n & 1) * 2]));
+        hs1 = __hadd2(hs1, u2h(pa[n >> 1][(n & 1) * 2 + 1]));
     }
+    float l0 = __low2float(hs0) + __high2float(hs0), l1 = __low2float(hs1) + __high2float(hs1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
@@ -829,7 +878,8 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
             v.x *= iv;
             v.y *= iv;
             half2 ov = __floats2half2_rn(v.x, v.y);
-            if (p.gate) ov = __hmul2(ov, sigm2(u2h(gl[hh][n])));  // O * sigmoid(gate)
+            if (GS) ov = __hmul2(ov, sigm2(*reinterpret_cast<const half2 *>(&sg[un][r][nswz(r, n) * 8 + 2 * tq])));
+            else if (p.gate) ov = __hmul2(ov, sigm2(u2h(gl[hh][n])));  // O * sigmoid(gate)
             *reinterpret_cast<half2 *>(o + n * 8) = ov;
         }
     }
@@ -991,7 +1041,8 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
     };
     if (mode == 1 && a.cd == 24 && !std::getenv("AJI_LANE_OLDNEAR")) {
         const int units = p.nwin * a.heads;
-        k_near<<<(unsigned)((units + 1) / 2), 256, 0, s>>>(p, units);
+        const bool gs = a.gate && a.sg % 8 == 0 && a.go % 8 == 0 && p.ho % 8 == 0 && (uintptr_t)a.gate % 16 == 0;
+        (gs ? k_near<true> : k_near<false>)<<<(unsigned)((units + 1) / 2), 256, 0, s>>>(p, units);
         return cudaGetLastError();
     }
     // k_far copies the gate logits in 16-byte pieces

@@ -218,7 +218,13 @@ struct Loader {
     {
         std::vector<float> v, bb;
         if (!get(n + ".weight", {c, 1, 3, 3}, &v) || !get(n + ".bias", {c}, &bb)) return false;
-        *w = r.dfl(v, (size_t)c * 9);
+        // [c][9], then (c a multiple of 16) the same tap-major per 16 channels, [c / 16][9][16], for tdwgemm's dw_t
+        if (c % 16 == 0) {
+            v.resize((size_t)c * 18);
+            for (int k = 0; k < c; k++)
+                for (int t = 0; t < 9; t++) v[(size_t)c * 9 + (k / 16) * 144 + t * 16 + k % 16] = v[(size_t)k * 9 + t];
+        }
+        *w = r.dfl(v, v.size());
         *b = r.dfl(bb, c);
         return true;
     }
@@ -514,7 +520,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         f.oln_g = ng.g; f.oln_b = ng.b; f.oln_eps = ng.eps; f.oln_c0 = C; f.acc16 = acc16;
         CK(tblk(f, s));
         TDwGemm dg;
-        dg.in = (const uint16_t *)H1 + C; dg.sin = 2 * C; dg.H = h; dg.W = w; dg.dw = dw; dg.dwb = dwb; dg.dwc = C; dg.mul = H1; dg.smul = 2 * C;
+        dg.in = (const uint16_t *)H1 + C; dg.sin = 2 * C; dg.H = h; dg.W = w; dg.dw = dw; dg.dw_t = dw + (size_t)C * 9; dg.dwb = dwb; dg.dwc = C; dg.mul = H1; dg.smul = 2 * C;
         dg.out = x; dg.so = C; dg.add1 = x; dg.s1 = C;
         cudaError_t e = tdwgemm(fc2, dg, s);
         if (e == cudaErrorNotSupported) {
@@ -594,7 +600,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         pr.mark(P_PROJ);
         {
             TDwGemm dg;  // x += fc2((dw(g) + b) * a)
-            dg.in = (const uint16_t *)H1 + C; dg.sin = 2 * C; dg.H = h; dg.W = w; dg.dw = b.dw; dg.dwb = b.dwb; dg.dwc = C; dg.mul = H1; dg.smul = 2 * C;
+            dg.in = (const uint16_t *)H1 + C; dg.sin = 2 * C; dg.H = h; dg.W = w; dg.dw = b.dw; dg.dw_t = b.dw + (size_t)C * 9; dg.dwb = b.dwb; dg.dwc = C; dg.mul = H1; dg.smul = 2 * C;
             dg.out = x; dg.so = C; dg.add1 = x; dg.s1 = C;
             cudaError_t e = tdwgemm(*b.fc2, dg, s);
             if (e == cudaErrorNotSupported) {
