@@ -64,13 +64,16 @@ inline std::vector<float> run_plan(const Plan &plan, const std::vector<float> &i
         auto input = [&](int y, int x, int c) -> float {
             if (y < 0 || y >= H || x < 0 || x >= W) return 0.f;
             if (s.in == (int)Input::NHWC) return feat[s.src][((size_t)y * W + x) * cin + c];
-            if (s.in == (int)Input::NCHW3) return in[((size_t)c * h + y) * w + x];
-            const int cc = c / 4, ry = (c / 2) % 2, rx = c % 2;  // unshuffle: c*4 + ry*2 + rx
-            return in[((size_t)cc * h + 2 * y + ry) * w + 2 * x + rx];
+            if (s.in == (int)Input::NCHW3Unshuffle2) {
+                y = 2 * y + (c / 2) % 2;
+                x = 2 * x + c % 2;
+                c /= 4;
+            }
+            const float v = in[((size_t)c * h + y) * w + x];
+            return s.in_norm ? f16r((f16r(v) - f16r(s.in_mean[c])) * f16r(s.in_scale[c])) : v;
         };
         std::vector<float> nhwc;
         if (s.out == (int)Output::NHWC) nhwc.assign((size_t)W * H * cout, 0.f);
-        const int r = s.out == (int)Output::DepthToSpace2 ? 2 : 4;
         par_rows(H, [&](int y) {
             std::vector<double> acc(cout);
             std::vector<float> o(cout), ga(cout);
@@ -107,11 +110,11 @@ inline std::vector<float> run_plan(const Plan &plan, const std::vector<float> &i
                     }
                     if (s.out == (int)Output::NHWC) {
                         nhwc[p * cout + j] = f16r(v);
-                    } else if (j < 3 * r * r) {
-                        const int c = j / (r * r), ry = (j / r) % r, rx = j % r;
-                        float add = 0.f;
-                        if (s.resid == kModelInput) add = in[((size_t)c * h + y) * w + x];
-                        out[((size_t)c * OH + r * y + ry) * OW + r * x + rx] = f16r(v + add);
+                    } else if (j < 3 * R * R) {
+                        const int c = j / (R * R), ry = (j / R) % R, rx = j % R;
+                        if (s.resid == kModelInput) v += in[((size_t)c * h + y) * w + x];
+                        if (s.out_clamp) v = std::fmin(1.f, std::fmax(0.f, v));
+                        out[((size_t)c * OH + R * y + ry) * OW + R * x + rx] = f16r(v);
                     }
                 }
             }
