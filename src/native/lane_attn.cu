@@ -990,6 +990,51 @@ __global__ void __launch_bounds__(192) k_tile_desc24(const half *qkv, int sq, in
     }
 }
 
+// k_tile_desc24 for NH heads: a CTA per tile reads every head's q and k columns at once (each token's NH x 48
+// values in 16-byte chunks, a token row of the tile per 6 NH threads) instead of a CTA per head
+template <int NH>
+__global__ void __launch_bounds__(NH * 96) k_tile_desc24x4(const half *qkv, int sq, int qo, int ko, int hqk, int H, int W, int ntx, int nt, float *dq,
+                                                        float *dk)
+{
+    constexpr int cd = 24, NC = 2 * NH * cd / 8;  // 6 NH chunks of 8 a token: head c / 6, q (c % 6 < 3) or k
+    const int tile = (int)blockIdx.x, tid = threadIdx.x, c = tid % NC, tg = tid / NC;  // tg: the tile's row
+    const int hc = c / 6, jc = c % 6;
+    const int y0 = (tile / ntx) * 16, x0 = (tile % ntx) * 16, col0 = (jc < 3 ? qo + jc * 8 : ko + (jc - 3) * 8) + hc * hqk;
+    __shared__ float part[16][NC * 8 + 1];
+    __shared__ float sv[NC * 8];
+    float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const half *row = qkv + (size_t)mref(y0 + tg, H) * W * sq + col0;
+#pragma unroll 8
+    for (int j = 0; j < 16; j++) {
+        const uint4 u = __ldg(reinterpret_cast<const uint4 *>(row + (size_t)mref(x0 + j, W) * sq));
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const float2 f = __half22float2(*reinterpret_cast<const half2 *>(&w[q]));
+            a[2 * q] += f.x, a[2 * q + 1] += f.y;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 8; q++) part[tg][c * 8 + q] = a[q];
+    __syncthreads();
+    // value v: head v / 48, q (v % 48 < 24) or k, element v % 24; each run of 24 is normalised on its own
+    float m = 0.f;
+    if (tid < NC * 8) {
+        for (int g = 0; g < 16; g++) m += part[g][tid];
+        m *= 1.f / 256;
+        sv[tid] = m * m;
+    }
+    __syncthreads();
+    if (tid < NC * 8) {
+        float n = 0.f;
+        const int b = tid / cd * cd;
+        for (int j2 = 0; j2 < cd; j2++) n += sv[b + j2];
+        const float v = m / fmaxf(sqrtf(n), 1e-6f);
+        const int h = tid / (2 * cd), kk = tid % (2 * cd) >= cd;
+        (kk ? dk : dq)[((size_t)h * nt + tile) * cd + (tid % cd)] = v;
+    }
+}
+
 __constant__ int kSeedOff[16][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1},  {1, -1},  {1, 0},  {1, 1},
                                     {-2, 0},  {2, 0},  {0, -2}, {0, 2},  {-3, -3}, {-3, 3}, {3, -3}, {3, 3}};
 
@@ -1169,6 +1214,11 @@ cudaError_t tile_desc(const void *qkv, int sq, int qo, int ko, int hqk, int cd, 
 {
     if (cd < 1 || cd > 32) return cudaErrorInvalidValue;
     const int ntx = (W + 15) / 16, nt = ntx * ((H + 15) / 16);
+    static const bool desc_x4 = !std::getenv("AJI_FR_DESC1");
+    if (desc_x4 && cd == 24 && (heads == 2 || heads == 4) && sq % 8 == 0 && qo % 8 == 0 && ko % 8 == 0 && hqk % 8 == 0 && (uintptr_t)qkv % 16 == 0) {
+        (heads == 2 ? k_tile_desc24x4<2> : k_tile_desc24x4<4>)<<<(unsigned)nt, heads * 96, 0, s>>>((const half *)qkv, sq, qo, ko, hqk, H, W, ntx, nt, dq, dk);
+        return cudaGetLastError();
+    }
     if (cd == 24 && sq % 8 == 0 && qo % 8 == 0 && ko % 8 == 0 && hqk % 8 == 0 && (uintptr_t)qkv % 16 == 0)
         k_tile_desc24<<<(unsigned)(nt * heads), 192, 0, s>>>((const half *)qkv, sq, qo, ko, hqk, heads, H, W, ntx, nt, dq, dk);
     else
