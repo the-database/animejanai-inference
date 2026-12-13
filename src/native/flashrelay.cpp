@@ -509,8 +509,8 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
                       bool a32 = true) -> cudaError_t {
-        if (op.frag128 && !a32 && act == GAct::None && !no_c128 && !collect) {
-            const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, s);
+        if (op.frag128 && act == GAct::None && !no_c128 && !collect) {
+            const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s);
             if (e != cudaErrorNotSupported) return e;
         }
         GConvArgs a = ga(src, ss, hh, ww, dst, ds, hh, ww);
