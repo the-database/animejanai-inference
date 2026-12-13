@@ -719,8 +719,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             CK(conv16(side_tap, SS, C, Q2, 64, h, w, GAct::None, nullptr, 0, !acc16));
             CK(gemm_add16_unz(*rev2, SS, xs));
             CK(conv16(side_tap, xs, C, Q1, 64, h, w, GAct::None, nullptr, 0, !acc16));
-            K(fr_d2s(Q1, 64, 16, PB, 16, w, h, s));
-            K(fr_unpack_fill(Q2, 64, 16, PB, 16, PB, 16, true, w, h, s));
+            K(fr_unpack_fill(Q2, 64, 16, Q1, 64, true, PB, 16, true, w, h, s));
         }
         if (gi == 4) {
             CK(ffn(side_ffn.n2, side_ffn.ng, *side_ffn.fc1, *side_ffn.fc2, side_ffn.dw, side_ffn.dwb, SS));

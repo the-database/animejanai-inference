@@ -130,7 +130,7 @@ __global__ void k_cross_add(const half *j, int sj, T *ss, half *g16, int w, int 
     g16[i] = __float2half(gelu(v));
 }
 
-__global__ void k_d2s(const half *src, int ss, int C, half *dst, int sd, int w, int h)
+__global__ void k_unpack_fill(const half *src, int ss, int C, const half *base, int sb, bool pk, half *dst, int sd, bool avg, int w, int h)
 {
     const int Wp = 2 * w;
     const long long n = (long long)Wp * 2 * h * C, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -138,18 +138,8 @@ __global__ void k_d2s(const half *src, int ss, int C, half *dst, int sd, int w, 
     const int c = (int)(i % C);
     const long long px = i / C;
     const int Y = (int)(px / Wp), X = (int)(px % Wp);
-    dst[px * sd + c] = src[((size_t)(Y >> 1) * w + (X >> 1)) * ss + c * 4 + (Y & 1) * 2 + (X & 1)];
-}
-
-__global__ void k_unpack_fill(const half *src, int ss, int C, const half *base, int sb, half *dst, int sd, bool avg, int w, int h)
-{
-    const int Wp = 2 * w;
-    const long long n = (long long)Wp * 2 * h * C, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int c = (int)(i % C);
-    const long long px = i / C;
-    const int Y = (int)(px / Wp), X = (int)(px % Wp);
-    const float b = __half2float(base[px * sb + c]);
+    // base packed (pk): depth-to-space of a [h*w][sb] map (4C channels) read in place
+    const float b = __half2float(pk ? base[((size_t)(Y >> 1) * w + (X >> 1)) * sb + c * 4 + (Y & 1) * 2 + (X & 1)] : base[px * sb + c]);
     float v = b;
     if (Y >= 1 && X >= 1) {
         const int y = Y - 1, x = X - 1;
@@ -1001,15 +991,11 @@ cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16
     return cudaGetLastError();
 }
 
-cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s)
+cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, bool base_packed, void *dst, int sd, bool avg, int w, int h,
+                           cudaStream_t s)
 {
-    k_unpack_fill<<<blocks((long long)w * h * 4 * C, 256), 256, 0, s>>>((const half *)src, ss, C, (const half *)base, sb, (half *)dst, sd, avg, w, h);
-    return cudaGetLastError();
-}
-
-cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s)
-{
-    k_d2s<<<blocks((long long)w * h * 4 * C, 256), 256, 0, s>>>((const half *)src, ss, C, (half *)dst, sd, w, h);
+    k_unpack_fill<<<blocks((long long)w * h * 4 * C, 256), 256, 0, s>>>((const half *)src, ss, C, (const half *)base, sb, base_packed, (half *)dst, sd, avg, w,
+                                                                      h);
     return cudaGetLastError();
 }
 

@@ -23,10 +23,10 @@ cudaError_t fr_stem_pack(const void *in, bool in_f32, int w, int h, int Wp, int 
 // ss ([M][128], fp32 or fp16) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
 cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16, int w, int h, cudaStream_t s);
 // dst[Y][X][c] (LR, c < C) = depth-to-space(src) moved by (1, 1), the top row and left column from base[Y][X][c];
-// avg: 0.5 (base + that). src [h*w][ss] fp16 (4C channels), base and dst fp16.
-cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s);
-// dst[Y][X][c] (LR, c < C) = depth-to-space(src) (src [h*w][ss] fp16, 4C channels).
-cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s);
+// avg: 0.5 (base + that). src [h*w][ss] fp16 (4C channels), base and dst fp16; base_packed: base is depth-to-space of
+// a [h*w][sb] map (4C channels) like src, read in place.
+cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, bool base_packed, void *dst, int sd, bool avg, int w, int h,
+                           cudaStream_t s);
 // The exit tower's source ([h*w][128]; g and src fp32, or both fp16): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
 // [t_act 0..15 | p_bar 0..7 | full 0..7] (full: xf channels 16..23), LNs without affine (eps 1e-5).
 cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, void *src,
