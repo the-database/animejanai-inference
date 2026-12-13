@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <mutex>
+#include <set>
 #include <string>
 
 #ifdef _WIN32
@@ -175,6 +176,8 @@ ImgBackend *serving(int backend, int *served, std::string *err, std::string *fir
 struct aji_img_ctx {
     ImgBackend *be;
     aji_img_ctx *inner;
+    std::mutex mu;
+    std::set<aji_img_model *> models;
 };
 
 struct aji_img_model {
@@ -228,7 +231,7 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
     aji_img_ctx *inner = be->create(&cp, err, err_size);
     if (!inner)
         return nullptr;
-    return new aji_img_ctx{be, inner};
+    return new aji_img_ctx{be, inner, {}, {}};
 }
 
 extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
@@ -237,7 +240,12 @@ extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
     if (!c)
         return nullptr;
     aji_img_model *inner = c->be->load(c->inner, p);
-    return inner ? new aji_img_model{c, inner} : nullptr;
+    if (!inner)
+        return nullptr;
+    auto *m = new aji_img_model{c, inner};
+    std::lock_guard<std::mutex> lock(c->mu);
+    c->models.insert(m);
+    return m;
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_model_state(aji_img_model *m)
@@ -265,7 +273,12 @@ extern "C" AJI_IMG_EXPORT void aji_img_release(aji_img_model **pm)
 {
     if (!pm || !*pm)
         return;
-    (*pm)->c->be->release(&(*pm)->inner);
+    aji_img_ctx *c = (*pm)->c;
+    {
+        std::lock_guard<std::mutex> lock(c->mu);
+        c->models.erase(*pm);
+    }
+    c->be->release(&(*pm)->inner);
     delete *pm;
     *pm = nullptr;
 }
@@ -279,10 +292,10 @@ extern "C" AJI_IMG_EXPORT void aji_img_destroy(aji_img_ctx **pc)
 {
     if (!pc || !*pc)
         return;
-    // the backend releases any models still loaded; their dispatcher
-    // wrappers are the caller's to have released first (documented leak
-    // otherwise, same as forgetting aji_img_release)
+    // The backend destroys its models. Only their dispatcher handles remain.
     (*pc)->be->destroy(&(*pc)->inner);
+    for (auto *m : (*pc)->models)
+        delete m;
     delete *pc;
     *pc = nullptr;
 }

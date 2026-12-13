@@ -35,6 +35,15 @@ int main()
         planar.siting = AJI_SITING_CENTER;
         CHECK(ajigraph::frame_key(planar, out) == left);
     }
+    for (int format : {AJI_FMT_BGRA8, AJI_FMT_RGBA8}) {
+        aji_frame packed = in;
+        packed.format = format;
+        const auto key = ajigraph::frame_key(packed, out);
+        ++packed.matrix;
+        ++packed.range;
+        ++packed.siting;
+        CHECK(ajigraph::frame_key(packed, out) == key);
+    }
     int pixels[4]{};
     out.plane[1] = &pixels[0]; out.stride[1] = 128;
     out.plane[2] = &pixels[1]; out.stride[2] = 192;

@@ -27,6 +27,14 @@ struct Layout {
     std::vector<int> buffer;
     // Physical bytes per buffer, in the order buffers are first needed.
     std::vector<size_t> buffer_bytes;
+
+    // Can these two feature slots hold the input and output NCHW FP16 frames?
+    bool fits_rgb(int input, int output) const
+    {
+        return input >= 0 && output >= 0 && buffer[input] >= 0 && buffer[output] >= 0 &&
+               buffer_bytes[buffer[input]] >= size_t(3) * W * H * u * u * 2 &&
+               buffer_bytes[buffer[output]] >= size_t(3) * out_w * out_h * 2;
+    }
 };
 
 // Fails (false, *why says why) for an empty plan or a size the plan can't take.

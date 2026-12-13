@@ -198,15 +198,18 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
         fp8_product<CINP,COUTP>(acc, smraw, p, row0, lane);
     } else {
         [[maybe_unused]] const uint32_t *wv = reinterpret_cast<const uint32_t *>(p.w);  // pack_fragments8's layout
-#if defined(AJI_EXPERIMENTAL_HD_TMA) && __CUDA_ARCH__ == 1200
-        // The last 3x3 convolution expands a pixel into 4x4 RGB.
-        constexpr bool hd_tail = IN == 0 && OUT == 2 && COUTP == 48 && WR == 2 &&
-                                 ((CINP == 48 && WARPS == 4) || (CINP == 64 && WARPS == 8));
-        constexpr int taps = hd_tail ? 9 : 1;
-#pragma unroll taps
+        // SM120 can issue independent tap loads earlier without changing the MMA order.
+        constexpr bool hd = __CUDA_ARCH__ == 1200 && IN == 0 && OUT == 0 && CINP == COUTP &&
+                            WARPS == 4 && !std::is_same_v<Params, GateProjectParams>;
+#if defined(AJI_EXPERIMENTAL_HD_TMA)
+        constexpr bool hd_tail = __CUDA_ARCH__ == 1200 && IN == 0 && OUT == 2 && COUTP == 48 &&
+                                 WR == 2 && ((CINP == 48 && WARPS == 4) || (CINP == 64 && WARPS == 8));
 #else
-#pragma unroll 1
+        constexpr bool hd_tail = false;
 #endif
+        constexpr int taps = hd_tail || (hd && CINP == 48 && ACT == 1 && GATE == 0 && WR == 4) ? 9 :
+                             hd && CINP == 64 && ((ACT == 1 && GATE == 0 && WR == 4) || (GATE == 2 && WR == 2)) ? 3 : 1;
+#pragma unroll taps
         for (int t = 0; t < 9; t++) {
             const int dy = t / 3, dx = t % 3;
 #pragma unroll

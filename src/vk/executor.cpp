@@ -95,6 +95,7 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
 
     std::unique_ptr<Executor> e(new Executor(dev));
     e->u_ = L.u;
+    e->grid_ = plan.grid;
     e->W_ = L.W;
     e->H_ = L.H;
     e->out_w_ = L.out_w;
@@ -345,7 +346,7 @@ void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int
 
 bool Executor::record(VkCommandBuffer cb, int w, int h) const
 {
-    if (w < 1 || h < 1 || w % u_ || h % u_ || w / u_ > W_ || h / u_ > H_) return false;
+    if (w > in_w() || h > in_h() || grid_.mismatch(w, h, u_)) return false;
     for (const Step &st : steps_) record_step(cb, st, st.variant, w / u_, h / u_);
     return true;
 }

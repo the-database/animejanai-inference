@@ -78,7 +78,7 @@ class Device:
 
 
 class Backend:
-    def __init__(self, path, conf, model_dir, stack, slot=1, trtexec=None):
+    def __init__(self, path, conf, model_dir, stack, slot=1, trtexec=None, cached_only=False):
         lib = C.CDLL(str(path.resolve()))
         self.error = bind(lib, 'aji_last_error', C.c_char_p, P)
         self.log = bind(lib, 'aji_current_log', C.c_char_p, P)
@@ -93,7 +93,10 @@ class Backend:
         # absent from builds older than the frame-ID call; such a build still times every other case
         self.rife_ids = bind(lib, 'aji_infer_rife_ids', I, P, C.POINTER(Frame), C.c_int64, C.POINTER(Frame),
                              C.c_int64, C.c_double, C.POINTER(Frame), P, I) if hasattr(lib, 'aji_infer_rife_ids') else None
+        if cached_only and (not hasattr(lib, 'aji_stream_policy_version') or bind(lib, 'aji_stream_policy_version', I)() < 1):
+            raise RuntimeError(f'{path.name} lacks cached-only engine support')
         params = Params(version=9, conf=os.fsencode(conf) if conf else None, models=os.fsencode(model_dir), slot=slot,
+                        async_build=2 if cached_only else 0,
                         rife=os.fsencode(model_dir), trtexec=os.fsencode(trtexec) if trtexec else None)
         self.ctx = P(bind(lib, 'aji_create', P, C.POINTER(Params))(C.byref(params)))
         if not self.ctx:

@@ -10,6 +10,7 @@ Prints per-plane PSNR (dB, peak = format max), max abs error, and the
 fraction of samples differing. --crop N excludes an N-pixel border
 (diagnostic: separates boundary-handling deltas from interior math).
 """
+import os
 import sys
 
 import numpy as np
@@ -27,18 +28,27 @@ def crop(p, n):
     return p[..., n:p.shape[-2] - n, n:p.shape[-1] - n] if n else p
 
 
+def frames(path, dtype, size):
+    frame_bytes = np.dtype(dtype).itemsize * size
+    count, remainder = divmod(os.path.getsize(path), frame_bytes)
+    if remainder or not count:
+        raise SystemExit(f"{path}: expected whole nonempty frames of {frame_bytes} bytes")
+    return np.fromfile(path, dtype=dtype).reshape(count, size)
+
+
+def same_length(a, b):
+    if len(a) != len(b):
+        raise SystemExit(f"frame counts differ: {len(a)} vs {len(b)}")
+
+
 def load_rgbf16(path, w, h):
-    a = np.fromfile(path, dtype=np.float16)
-    n = a.size // (w * h * 3)
-    return a[: n * w * h * 3].reshape(n, 3, h, w).astype(np.float32)
+    return frames(path, np.float16, w * h * 3).reshape(-1, 3, h, w).astype(np.float32)
 
 
 def load_nv12(path, w, h, bits):
     dt = np.uint16 if bits > 8 else np.uint8
-    a = np.fromfile(path, dtype=dt)
-    fsz = w * h * 3 // 2
-    n = a.size // fsz
-    a = a[: n * fsz].reshape(n, fsz)
+    a = frames(path, dt, w * h * 3 // 2)
+    n = len(a)
     y = a[:, : w * h].reshape(n, h, w)
     uv = a[:, w * h:].reshape(n, h // 2, w // 2, 2)
     u, v = uv[..., 0], uv[..., 1]
@@ -49,10 +59,8 @@ def load_nv12(path, w, h, bits):
 
 def load_planar(path, w, h, bits):
     dt = np.uint16 if bits > 8 else np.uint8
-    a = np.fromfile(path, dtype=dt)
-    fsz = w * h + 2 * (w // 2) * (h // 2)
-    n = a.size // fsz
-    a = a[: n * fsz].reshape(n, fsz)
+    a = frames(path, dt, w * h + 2 * (w // 2) * (h // 2))
+    n = len(a)
     y = a[:, : w * h].reshape(n, h, w)
     u = a[:, w * h: w * h + (w // 2) * (h // 2)].reshape(n, h // 2, w // 2)
     v = a[:, w * h + (w // 2) * (h // 2):].reshape(n, h // 2, w // 2)
@@ -76,20 +84,20 @@ def main():
     rows = []
     if kind == "rgbf16":
         a, b = load_rgbf16(ours, w, h), load_rgbf16(golden, w, h)
-        nf = min(a.shape[0], b.shape[0])
-        a, b = crop(a[:nf], border), crop(b[:nf], border)
+        same_length(a, b)
+        a, b = crop(a, border), crop(b, border)
         for i, pl in enumerate("RGB"):
             rows.append((pl, *psnr(a[:, i], b[:, i], 1.0)))
     else:
         bits = 10 if kind == "yuv10" else 8
         ya, ua, va = load_nv12(ours, w, h, bits)
         yb, ub, vb = load_planar(golden, w, h, bits)
-        nf = min(ya.shape[0], yb.shape[0])
+        same_length(ya, yb)
         peak = (1 << bits) - 1
         cb = max(border // 2, 1) if border else 0
-        rows.append(("Y", *psnr(crop(ya[:nf], border), crop(yb[:nf], border), peak)))
-        rows.append(("U", *psnr(crop(ua[:nf], cb), crop(ub[:nf], cb), peak)))
-        rows.append(("V", *psnr(crop(va[:nf], cb), crop(vb[:nf], cb), peak)))
+        rows.append(("Y", *psnr(crop(ya, border), crop(yb, border), peak)))
+        rows.append(("U", *psnr(crop(ua, cb), crop(ub, cb), peak)))
+        rows.append(("V", *psnr(crop(va, cb), crop(vb, cb), peak)))
 
     worst = min(r[1] for r in rows)
     detail = "  ".join(f"{pl}:{p:7.2f}dB max:{m:g} diff:{fr * 100:.2f}%"

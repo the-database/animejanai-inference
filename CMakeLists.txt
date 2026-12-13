@@ -737,6 +737,13 @@ foreach(test IN LISTS _cpu_tests)
 endforeach()
 if(AJI_CUDA)
     if(TARGET CUDA::cupti)
+        add_executable(aji_native_frame_buffers_test sanity/native_frame_buffers_test.cpp)
+        target_include_directories(aji_native_frame_buffers_test PRIVATE src)
+        target_link_libraries(aji_native_frame_buffers_test PRIVATE aji_cuda CUDA::cudart CUDA::cupti)
+        add_test(NAME aji_native_frame_buffers_test COMMAND aji_native_frame_buffers_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/sanity/native_frame_buffers.conf")
+        set_tests_properties(aji_native_frame_buffers_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on")
+
         add_executable(aji_native_img_release_test sanity/native_img_release_test.cpp)
         target_include_directories(aji_native_img_release_test PRIVATE include)
         target_link_libraries(aji_native_img_release_test PRIVATE aji_trt CUDA::cudart CUDA::cupti)

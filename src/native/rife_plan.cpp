@@ -62,7 +62,10 @@ bool rife_plan(const OnnxGraph &g, int W, int H, RifePlan *p, std::string *why)
             if (!rd.conv(rp + "conv/Conv", &rc, why)) return false;
             const OnnxNode *mul = rd.node(rp + "Mul"), *add = rd.node(rp + "Add"), *act = rd.node(rp + "relu/LeakyRelu");
             std::vector<float> bt;
-            if (!mul || !add || !act || mul->in.size() != 2 || !rd.floats(mul->in[1], &bt) || (int)bt.size() != c || rc.cin != c ||
+            const OnnxAttr *alpha = act && act->op == "LeakyRelu" ? act->attr("alpha") : nullptr;
+            if (!alpha || !(std::fabs(alpha->f - 0.2f) <= 1e-6f))
+                return refuse(why, rp + ": residual LeakyReLU slope");
+            if (!mul || !add || mul->in.size() != 2 || !rd.floats(mul->in[1], &bt) || (int)bt.size() != c || rc.cin != c ||
                 rc.cout != c || rc.stride != 1 || rc.lrelu)
                 return refuse(why, rp + ": not conv * beta + x, LeakyReLU");
             bp.res.push_back(rc);

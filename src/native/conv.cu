@@ -334,6 +334,9 @@ int tile_variant(const Conv3x3 &op)
         return v && *v ? std::atoi(v) : -1;
     }();
     if (env >= 0 && env < kVariants) return env;
+    if (op.cin == 48 && op.cout == 48 && op.in == Input::NHWC && op.out == Output::NHWC &&
+        op.act == Act::Relu && op.gate == Gate::None && current_cuda_sm() == 120)
+        return 1;  // The unrolled SM120 ReLU amortizes input loads across a 16-row tile.
     const int gen = gpu_gen();
     for (const CPick &c : kCPick)
         if (c.cin == op.cin && c.cout == op.cout && c.in == (int)op.in && c.act == (int)op.act && c.gate == (int)op.gate && c.out == (int)op.out)

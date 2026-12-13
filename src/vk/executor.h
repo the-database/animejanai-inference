@@ -42,8 +42,8 @@ public:
     // in/out (handle only).
     void bind_io(VkBuffer in, VkBuffer out);
 
-    // Appends the model for an input of w x h (<= the created size, multiples of the pixel-
-    // unshuffle factor) to cb: the caller makes input() visible to compute shaders before, and
+    // Appends the model for an input of w x h (up to the created size, subject to the model's
+    // shape constraints) to cb: the caller makes input() visible to compute shaders before, and
     // waits for compute writes to output() after. False for a size it can't take.
     bool record(VkCommandBuffer cb, int w, int h) const;
     // record() on a one-shot command buffer, submitted and waited for.
@@ -77,6 +77,7 @@ private:
     std::vector<IoRef> io_refs_;  // descriptors that point at the model input / output
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     int H_ = 0, W_ = 0, out_w_ = 0, out_h_ = 0, u_ = 1;
+    ajinative::InputGrid grid_;
     size_t bytes_ = 0, weight_bytes_ = 0;
     std::string desc_;
 };
