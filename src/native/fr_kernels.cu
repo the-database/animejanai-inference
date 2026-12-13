@@ -751,6 +751,86 @@ __device__ __forceinline__ uint4 pack8(const float (&v)[8])
     return o;
 }
 
+// k_gate8 with the LayerNorm of its conv input made on the fly: a block's 16 x 16 pixels and their one-pixel halo
+// are LayerNormed (48 channels, k_ln8x's maths: 8 lanes a pixel) into shared memory, then gated as k_gate8.
+// b: the LayerNorm's input (the conv's), [Wp*Hp][sbn], channels 0..47.
+constexpr int GL_T = 16, GL_H = GL_T + 2, GL_C = 48;
+__global__ void __launch_bounds__(256) k_gate_ln(const half *ab, int sab, const half *bin, int sbn, const float *lg, const float *lb, float eps,
+                                                 const float *dw, const float *dwb, half *v, int sv, int Wp, int Hp)
+{
+    __shared__ uint4 sl[GL_H * GL_H * (GL_C / 8)];
+    __shared__ float sw[GL_C * 10];
+    for (int i = threadIdx.x; i < GL_C * 10; i += 256) {
+        const int k = i / GL_C, c = i % GL_C;
+        sw[i] = k < 9 ? dw[c * 9 + k] : dwb[c];
+    }
+    const int X0 = blockIdx.x * GL_T - 1, Y0 = blockIdx.y * GL_T - 1, sub = threadIdx.x & 7, c = sub * 8;
+    for (int base = 0; base < GL_H * GL_H; base += 32) {
+        const int pi = base + (int)threadIdx.x / 8, ly = pi / GL_H, lx = pi % GL_H, Y = Y0 + ly, X = X0 + lx;
+        const bool in = pi < GL_H * GL_H && Y >= 0 && Y < Hp && X >= 0 && X < Wp, live = in && c < GL_C;
+        float x[8] = {};
+        if (live) {
+            const uint4 q = __ldg(reinterpret_cast<const uint4 *>(bin + ((size_t)Y * Wp + X) * sbn + c));
+            const half2 *h = reinterpret_cast<const half2 *>(&q);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float2 f = __half22float2(h[j]);
+                x[2 * j] = f.x, x[2 * j + 1] = f.y;
+            }
+        }
+        float sm = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; j++) sm += x[j];
+#pragma unroll
+        for (int o = 4; o; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+        const float mean = sm / GL_C;
+        float q = 0.f;
+        if (c < GL_C)
+#pragma unroll
+            for (int j = 0; j < 8; j++) q += (x[j] - mean) * (x[j] - mean);
+#pragma unroll
+        for (int o = 4; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+        const float rs = rsqrtf(q / GL_C + eps);
+        if (pi >= GL_H * GL_H || c >= GL_C) continue;
+        float y[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) y[j] = in ? (x[j] - mean) * rs * lg[c + j] + lb[c + j] : 0.f;  // zero padding outside
+        sl[pi * (GL_C / 8) + sub] = pack8(y);
+    }
+    __syncthreads();
+    for (int it = threadIdx.x; it < GL_T * GL_T * (GL_C / 8); it += 256) {
+        const int g = it % (GL_C / 8), p = it / (GL_C / 8), ty = p / GL_T, tx = p % GL_T, Y = Y0 + 1 + ty, X = X0 + 1 + tx, c0 = g * 8;
+        if (Y >= Hp || X >= Wp) continue;
+        float a[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) a[j] = sw[9 * GL_C + c0 + j];
+#pragma unroll
+        for (int k = 0; k < 9; k++) {
+            const int y = Y + k / 3 - 1, x = X + k % 3 - 1;
+            if (y < 0 || y >= Hp || x < 0 || x >= Wp) continue;
+            const uint4 q = sl[((ty + k / 3) * GL_H + tx + k % 3) * (GL_C / 8) + g];
+            const half2 *h = reinterpret_cast<const half2 *>(&q);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float2 f = __half22float2(h[j]);
+                a[2 * j] = fmaf(sw[k * GL_C + c0 + 2 * j], f.x, a[2 * j]);
+                a[2 * j + 1] = fmaf(sw[k * GL_C + c0 + 2 * j + 1], f.y, a[2 * j + 1]);
+            }
+        }
+        const size_t px = (size_t)Y * Wp + X;
+        const uint4 q = __ldg(reinterpret_cast<const uint4 *>(ab + px * sab + c0));
+        const half2 *h = reinterpret_cast<const half2 *>(&q);
+        uint4 o;
+        half2 *oh = reinterpret_cast<half2 *>(&o);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 f = __half22float2(h[j]);
+            oh[j] = __floats2half2_rn(gelu(f.x) / (1.f + __expf(-a[2 * j])), gelu(f.y) / (1.f + __expf(-a[2 * j + 1])));
+        }
+        *reinterpret_cast<uint4 *>(v + px * sv + c0) = o;
+    }
+}
+
 // The tail's LR inputs, a thread per pixel and 8 channels. TM (48 channels): [0, 32) = d2s(o), or with r16 d2s(r16)
 // one pixel up and left (d2s(o) in the first row and column); [32, 48) = xf's [16, 32). PHIN (64): [0, 32) = tact +
 // d2s(dv) / 8, [32, 48) = xf's [16, 32), [48, 64) = pb.
@@ -952,6 +1032,15 @@ cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int
         k_sub<<<blocks(n, 256), 256, 0, s>>>((const float *)a, (const float *)b, (half *)d16, n);
     else
         k_sub<<<blocks(n, 256), 256, 0, s>>>((const half *)a, (const half *)b, (half *)d16, n);
+    return cudaGetLastError();
+}
+
+cudaError_t fr_gate_ln(const void *ab, int sab, const void *bin, int sbn, const float *lg, const float *lb, float eps, const float *dw, const float *dwb,
+                       void *v, int sv, int Wp, int Hp, cudaStream_t s)
+{
+    if (sab % 8 || sbn % 8 || sv % 8) return cudaErrorNotSupported;
+    const dim3 grid((unsigned)((Wp + GL_T - 1) / GL_T), (unsigned)((Hp + GL_T - 1) / GL_T));
+    k_gate_ln<<<grid, 256, 0, s>>>((const half *)ab, sab, (const half *)bin, sbn, lg, lb, eps, dw, dwb, (half *)v, sv, Wp, Hp);
     return cudaGetLastError();
 }
 

@@ -33,6 +33,9 @@ cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int 
                    bool f32, int w, int h, cudaStream_t s);
 // d16 = a - b ([M][C], both fp32 or both fp16; fp16 out).
 cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int C, cudaStream_t s);
+// fr_gate with C = 48 and bln = LN(bin) (gamma lg, beta lb; bin [Wp*Hp][sbn], channels 0..47) made in the kernel.
+cudaError_t fr_gate_ln(const void *ab, int sab, const void *bin, int sbn, const float *lg, const float *lb, float eps, const float *dw, const float *dwb,
+                       void *v, int sv, int Wp, int Hp, cudaStream_t s);
 // v = gelu(ab[..][c]) * sigmoid(dw3x3(bln)[c] + dwb[c]) for c < C (LR maps; dw [C][9]).
 cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
                     cudaStream_t s);

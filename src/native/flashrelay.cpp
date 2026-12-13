@@ -125,7 +125,7 @@ private:
     // buffers (see build's lifetimes)
     void *XA = nullptr, *XB = nullptr;
     void *XF = nullptr, *P00 = nullptr, *P11 = nullptr, *QKVG = nullptr, *O = nullptr, *H1 = nullptr, *PB = nullptr, *R16 = nullptr,
-         *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr, *BLN = nullptr,
+         *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr,
          *V = nullptr, *TO = nullptr, *DV = nullptr;
     // the side maps, fp16 as the streams: the first features, the (1,1) stream, the synthesis state and its taps' bases, ...
     void *FIRST = nullptr, *SS = nullptr, *X5 = nullptr, *Z0 = nullptr, *U = nullptr, *GS = nullptr, *BODY = nullptr, *SRC = nullptr;
@@ -431,7 +431,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     const size_t M = (size_t)w * h, LM = (size_t)Wp * Hp;
     // Steps (exec): 1 stem, 2 pack, 3 stem convs, 4 trunk (blocks, crossings, ATD), 5 y = x + conv, 6 z0, 7 synthesis
     // blocks, 8 g = x5 + conv, 9 cross g5, 10 body, 11 TM0, 12 T0, 13 TM1, 14 TACT, 15 SRC, 16 exit tower, 17 DV,
-    // 18 PHIN, 19 TL, 20 AB / BLN, 21 V, 22 TO, 23 out
+    // 18 PHIN, 19 TL, 20 AB, 21 V, 22 TO, 23 out
     Lifetimes lt;
     lt.add(&f->XF, LM * 64, {{1, 18}});
     lt.add(&f->P00, M * 160, {{2, 6}});  // also chart_e's input (z0)
@@ -460,7 +460,6 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     lt.add(&f->PHIN, LM * 128, {{18, 20}});
     lt.add(&f->TL, LM * 32, {{19, 22}});
     lt.add(&f->AB, LM * 192, {{20, 21}});
-    lt.add(&f->BLN, LM * 96, {{20, 21}});
     lt.add(&f->V, LM * 96, {{21, 22}});
     lt.add(&f->TO, LM * 32, {{22, 23}});
     if (!lt.assign(r)) return refuse(why, "out of GPU memory"), nullptr;
@@ -784,8 +783,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     K(fr_tail_phin(TACT, 32, DV, C, XF, PB, PHIN, w, h, s));
     CK(conv16(tail_last, TACT, 32, TL, 16, Hp, Wp, GAct::None));
     CK(conv16(in_conv, PHIN, 64, AB, 96, Hp, Wp, GAct::None));
-    K(tlayernorm2((const uint16_t *)AB + 48, false, 96, BLN, false, 48, LM, 48, 48, gate_norm.g, gate_norm.b, gate_norm.eps, s));
-    K(fr_gate(AB, 96, BLN, 48, gate_dw, gate_dwb, V, 48, Wp, Hp, 48, s));
+    K(fr_gate_ln(AB, 96, (const uint16_t *)AB + 48, 96, gate_norm.g, gate_norm.b, gate_norm.eps, gate_dw, gate_dwb, V, 48, Wp, Hp, s));
     CK(conv16(out_conv, V, 48, TO, 16, Hp, Wp, GAct::None, TL, 16));
     K(fr_out(TO, 16, Wp, in, in_f32, w_in, h_in, out, out_f32, s));
     pr.mark(P_UP);
