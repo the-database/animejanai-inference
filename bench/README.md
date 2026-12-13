@@ -71,8 +71,11 @@ A case fails when the candidate:
 - is slower than the reference by more than `--tolerance` (default 3% against a reference build,
   5% against the baseline) or the measured spread of either build, whichever is larger;
 - holds more than `--vram-tolerance` MB more (default 64);
-- errors, or doesn't run on the native kernels. TensorRT fallback is off unless `--trtexec` is
-  given, so a model the native path stops accepting fails to configure.
+- errors or uses TensorRT, including a cached engine. By default the benchmark requests
+  cached-only mode on both builds. Supplying `--trtexec` permits builds for diagnosis.
+
+A failed reference run also fails the case. Only a missing baseline entry counts as new.
+Failed runs still write the requested results JSON and leave the baseline unchanged.
 
 Note: native support has a memory budget (weights and buffers must fit the free memory less 1 GiB
 plus 10%). A GPU with less memory, or one shared with other work, can refuse the big models at

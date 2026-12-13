@@ -8,8 +8,8 @@ with CUDA events on its stream and with the wall clock, and reports medians. VRA
 memory the backend holds after warmup and while timing (free memory before aji_create minus the
 lowest free memory seen), so it excludes the CUDA context and the caller's frames.
 
-Native is required: every case must log the native kernels. Without --trtexec a model the
-native path refuses fails to configure, and the case is reported as an error, which is the point.
+Every case must log native execution. Without --trtexec, request cached-only mode so a
+native refusal cannot start a builder from PATH. Cached TensorRT fallbacks also fail.
 
 Typical release check (Windows, from the repo root):
   python bench/release_bench.py --reference <last release dir> --candidate build-win-release \
@@ -76,6 +76,15 @@ def conf_text(kind, stem):
 
 # ---------------------------------------------------------------- worker: one build, one case, one size
 
+def backend(build):
+    return build / ('aji_trt.dll' if os.name == 'nt' else 'libaji_trt.so')
+
+
+def ran_native(log):
+    detail = log.lower()
+    return 'native kernels: ' in detail and 'native kernels not used' not in detail
+
+
 def worker(a):
     kind, stem, scale = a.kind, a.stem, a.scale
     w, h = a.width, a.height
@@ -102,8 +111,8 @@ def worker(a):
 
         conf = Path(stack.enter_context(TemporaryDirectory())) / 'bench.conf'
         conf.write_text(conf_text(kind, stem), encoding='utf-8')
-        api = Backend(a.build / 'aji_trt.dll', conf, a.model_dir, stack, 1,
-                      a.trtexec if a.trtexec else None)
+        api = Backend(backend(a.build), conf, a.model_dir, stack, 1,
+                      a.trtexec, cached_only=a.trtexec is None)
         ow, oh = I(), I()
         t0 = time.perf_counter()
         rc = api.configure(api.ctx, w, h, 24000 / 1001, C.byref(ow), C.byref(oh))
@@ -113,6 +122,9 @@ def worker(a):
         if rc != want or (ow.value, oh.value) != (w * scale, h * scale):
             return {'error': f'configure returned {rc}, {ow.value}x{oh.value}: {api.error(api.ctx)!r}',
                     'log': log()}
+        text = log()
+        if not ran_native(text):
+            return {'error': 'native kernels not used', 'log': text}
         radius = api.radius(api.ctx)
 
         def issue(i):
@@ -164,15 +176,9 @@ def worker(a):
             check(elapsed(C.byref(ms), *events))
             gpu.append(ms.value / batch)
             sample()
-        text = log()
-        native = 'native kernels' in text.lower()
-        result = {'wall_ms': median(wall), 'gpu_ms': median(gpu), 'vram_mb': (initial - low) / 2**20,
-                  'native': native, 'batch': batch, 'batches': len(wall), 'configure_s': configure_s,
-                  'output': [w * scale, h * scale]}
-        if not native:
-            result['error'] = 'native kernels not used'
-            result['log'] = text
-        return result
+        return {'wall_ms': median(wall), 'gpu_ms': median(gpu), 'vram_mb': (initial - low) / 2**20,
+                'native': True, 'batch': batch, 'batches': len(wall), 'configure_s': configure_s,
+                'output': [w * scale, h * scale]}
 
 
 # ---------------------------------------------------------------- driver
@@ -207,10 +213,12 @@ def run_worker(a, build, case, size, model):
         cmd += ['--trtexec', str(a.trtexec)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     lines = p.stdout.strip().splitlines()
-    try:
-        return json.loads(lines[-1])
-    except (IndexError, json.JSONDecodeError):
-        return {'error': f'worker exited {p.returncode}: {(p.stderr or p.stdout).strip()[-600:]}'}
+    if not p.returncode and lines:
+        try:
+            return json.loads(lines[-1])
+        except json.JSONDecodeError:
+            pass
+    return {'error': f'worker exited {p.returncode}: {(p.stderr or p.stdout).strip()[-600:]}'}
 
 
 def combine(runs):
@@ -228,8 +236,10 @@ def verdict(ref, cand, tol, vram_tol):
     """Return (status, notes) for a candidate against a reference result."""
     if 'error' in cand:
         return 'FAIL', 'candidate: ' + cand['error']
+    if ref is None:
+        return 'new', 'reference: not in baseline'
     if 'error' in ref:
-        return 'new', 'reference: ' + ref['error']
+        return 'FAIL', 'reference: ' + ref['error']
     limit = max(tol, ref.get('spread_pct', 0), cand.get('spread_pct', 0))
     dt = 100 * (cand['ms'] / ref['ms'] - 1)
     dv = cand['vram_mb'] - ref['vram_mb']
@@ -245,12 +255,12 @@ def fmt_row(name, size, ref, cand, status='', note=''):
     def cell(r, key, f):
         return '-' if not r or 'error' in r else f.format(r[key])
     size_text = f'{size[0]}x{size[1]}'
-    if ref is None:
+    if not status:
         return (f'| {name} | {size_text} | {cell(cand, "ms", "{:.2f}")} | {cell(cand, "fps", "{:.1f}")} | '
                 f'{cell(cand, "vram_mb", "{:.0f}")} | {cell(cand, "spread_pct", "{:.1f}%")} | '
                 f'{cand.get("error", "") if cand else ""} |')
     dt = dv = '-'
-    if 'error' not in ref and 'error' not in cand:
+    if ref is not None and 'error' not in ref and 'error' not in cand:
         dt = f'{100 * (cand["ms"] / ref["ms"] - 1):+.1f}%'
         dv = f'{cand["vram_mb"] - ref["vram_mb"]:+.0f}'
     return (f'| {name} | {size_text} | {cell(ref, "ms", "{:.2f}")} | {cell(cand, "ms", "{:.2f}")} | {dt} | '
@@ -266,12 +276,12 @@ def header(paired):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--candidate', type=Path, help='build dir (or unpacked release) holding aji_trt.dll')
+    p.add_argument('--candidate', type=Path, help='build dir (or unpacked release) holding aji_trt.dll or libaji_trt.so')
     p.add_argument('--reference', type=Path, help='build to compare against, normally the last release')
     p.add_argument('--models', type=Path, nargs='+', help='folders searched (recursively) for the model files')
     p.add_argument('--cuda-runtime', type=Path, required=True, help='cudart64_13.dll (or libcudart.so.13)')
     p.add_argument('--dll-dir', type=Path, action='append', default=[], help='extra DLL folder (TensorRT)')
-    p.add_argument('--trtexec', type=Path, help='allow TensorRT fallback (off by default: native is required)')
+    p.add_argument('--trtexec', type=Path, help='allow building a fallback engine for diagnosis (fallback still fails the case)')
     p.add_argument('--sizes', default=DEFAULT_SIZES, help=f'input sizes, default {DEFAULT_SIZES}')
     p.add_argument('--cases', help='comma-separated case names (default all): ' + ', '.join(c[0] for c in CASES))
     p.add_argument('--runs', type=int, default=3, help='processes per build per case (default 3)')
@@ -309,7 +319,7 @@ def main():
     if a.reference:
         builds = {'reference': a.reference.resolve(strict=True), **builds}
     for b in builds.values():
-        if not (b / 'aji_trt.dll').exists() and not (b / 'libaji_trt.so').exists():
+        if not backend(b).is_file():
             p.error(f'{b} has no aji_trt')
     sizes = [tuple(int(v) for v in s.lower().split('x')) for s in a.sizes.split(',')]
     wanted = a.cases.split(',') if a.cases else [c[0] for c in CASES]
@@ -327,27 +337,25 @@ def main():
     paired = a.reference is not None or baseline is not None
     print(header(paired), flush=True)
     results, failed = {}, False
+
     for size in sizes:
         for case in cases:
             name, kind, stem, scale = case
             key = f'{name}@{size[0]}x{size[1]}'
             model = models.get(stem)
             if model is None:
-                results[key] = {'candidate': {'error': f'model {stem}.onnx not found under --models'}}
-                failed = True
-                print(fmt_row(name, size, {'error': ''} if paired else None, results[key]['candidate'],
-                              'FAIL', results[key]['candidate']['error']), flush=True)
-                continue
-            runs = {k: [] for k in builds}
-            for i in range(a.runs):
-                order = list(builds) if i % 2 == 0 else list(builds)[::-1]
-                for k in order:
-                    runs[k].append(run_worker(a, builds[k], case, size, model))
-            entry = {k: combine(v) for k, v in runs.items()}
+                entry = {'candidate': {'error': f'model {stem}.onnx not found under --models'}}
+            else:
+                runs = {k: [] for k in builds}
+                for i in range(a.runs):
+                    order = list(builds) if i % 2 == 0 else list(builds)[::-1]
+                    for k in order:
+                        runs[k].append(run_worker(a, builds[k], case, size, model))
+                entry = {k: combine(v) for k, v in runs.items()}
             ref = entry.get('reference')
-            if ref is None and baseline is not None:
-                ref = baseline['cases'].get(key, {'error': 'not in baseline'})
-            if ref is not None:
+            if baseline is not None:
+                ref = baseline['cases'].get(key)
+            if paired:
                 status, note = verdict(ref, entry['candidate'], a.tolerance, a.vram_tolerance)
                 entry['status'] = status
                 failed |= status == 'FAIL'
@@ -359,7 +367,7 @@ def main():
             if a.output:
                 a.output.write_text(json.dumps({'gpu': info, 'builds': {k: str(v) for k, v in builds.items()},
                                                 'results': results}, indent=2), encoding='utf-8')
-    if a.write_baseline:
+    if a.write_baseline and not failed:
         cases_out = {}
         if a.write_baseline.exists():
             # Runs of the same label add to one baseline (e.g. one size at a time).
