@@ -367,7 +367,9 @@ def main():
             if a.output:
                 a.output.write_text(json.dumps({'gpu': info, 'builds': {k: str(v) for k, v in builds.items()},
                                                 'results': results}, indent=2), encoding='utf-8')
-    if a.write_baseline and not failed:
+    if a.write_baseline and failed:
+        print(f'Baseline {a.write_baseline} was not written because one or more cases failed.', file=sys.stderr)
+    elif a.write_baseline:
         cases_out = {}
         if a.write_baseline.exists():
             # Runs of the same label add to one baseline (e.g. one size at a time).

@@ -75,7 +75,9 @@ A case fails when the candidate:
   cached-only mode on both builds. Supplying `--trtexec` permits builds for diagnosis.
 
 A failed reference run also fails the case. Only a missing baseline entry counts as new.
-Failed runs still write the requested results JSON and leave the baseline unchanged.
+By default both backends must report `aji_stream_policy_version() >= 1`. Older builds
+without cached-only support fail the comparison. Failed runs still write the requested
+results JSON. If you asked for `--write-baseline`, the benchmark warns that it skipped the write.
 
 Note: native support has a memory budget (weights and buffers must fit the free memory less 1 GiB
 plus 10%). A GPU with less memory, or one shared with other work, can refuse the big models at
