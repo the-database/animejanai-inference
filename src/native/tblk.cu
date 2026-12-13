@@ -36,7 +36,8 @@ struct BlkP {
     int oc0;
     const half *asub, *add1;
     int s1;
-    half *xo;  // where the pre-GEMM's z goes (x, or another map)
+    half *xo;
+    int uw;  // the unpack-and-shift A's map width (UNZ)  // where the pre-GEMM's z goes (x, or another map)
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -161,7 +162,7 @@ struct Acc<true> {
 // KT: the stream's padded width / 16. PRE: the pre-GEMM. NC2: w2's 64-column chunks; NH of them (the
 // last) LayerNormed. A16: fp16 accumulation (full tensor rate on GeForce; fp32 sums run at half).
 // 8 warps, 16 tokens each.
-template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false>
 __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(BlkP p)
 {
 #if TBLK_OK
@@ -192,9 +193,26 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
         const half *src = PRE ? p.a1 : p.x;
         const int ss = PRE ? p.sa1 : p.sx;
         const half *q0 = src + (size_t)(v0 ? r0 : 0) * ss + 8 * t, *q1 = src + (size_t)(v1 ? r1 : 0) * ss + 8 * t;
+        // UNZ: element 4 c + p of a token from token (i + sy - 1, k + sx - 1)'s element 4 c + 3 - p (p = 2 sy + sx)
+        auto unz = [&](int r, bool ok, int col) -> uint4 {
+            const int ti = r / p.uw, tk = r % p.uw;
+            uint32_t o[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (int ph = 0; ph < 4; ph++) {
+                const int sy = ph >> 1, sx = ph & 1, yi = ti + sy - 1, xk = tk + sx - 1;
+                const bool in = ok && yi >= 0 && xk >= 0;
+                const uint4 u = ld128(src + (size_t)(in ? yi * p.uw + xk : 0) * ss + col, in);
+                const half *e = reinterpret_cast<const half *>(&u);
+                // elements ph and 4 + ph of the chunk: e[3 - ph], e[7 - ph]
+                half *oh = reinterpret_cast<half *>(o);
+                oh[ph] = e[3 - ph];
+                oh[4 + ph] = e[7 - ph];
+            }
+            return make_uint4(o[0], o[1], o[2], o[3]);
+        };
 #pragma unroll
         for (int m = 0; m < KT / 2; m++) {
-            const uint4 u0 = ld128(q0 + 32 * m, v0), u1 = ld128(q1 + 32 * m, v1);
+            const uint4 u0 = UNZ ? unz(r0, v0, 32 * m + 8 * t) : ld128(q0 + 32 * m, v0), u1 = UNZ ? unz(r1, v1, 32 * m + 8 * t) : ld128(q1 + 32 * m, v1);
             a[2 * m][0] = u0.x, a[2 * m][2] = u0.y, a[2 * m + 1][0] = u0.z, a[2 * m + 1][2] = u0.w;
             a[2 * m][1] = u1.x, a[2 * m][3] = u1.y, a[2 * m + 1][1] = u1.z, a[2 * m + 1][3] = u1.w;
         }
@@ -345,13 +363,13 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 #endif
 }
 
-template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false>
 cudaError_t launch(const BlkP &p, cudaStream_t s)
 {
     constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64 + 2 * KT * 16) * 4;
-    static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     if (attr != cudaSuccess) return attr;
-    k_blk<KT, PRE, NC2, NH, ACT, A16><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
+    k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
     return cudaGetLastError();
 }
 template <int KT, bool PRE, int NC2, int NH, int ACT>
@@ -396,8 +414,12 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
-           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x)};
+           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w};
     const bool pre = b.w1 != nullptr;
+    if (b.unz_w) {
+        if (!plain || b.asub || kt != 8 || nc2 != 2 || nh || act || b.unz_w < 1 || b.M % b.unz_w) return cudaErrorNotSupported;
+        return b.acc16 ? launch<8, false, 2, 0, 0, true, true>(p, s) : launch<8, false, 2, 0, 0, false, true>(p, s);
+    }
     // FlashRelay's (128 channels): qkvg (448), the crossing's projection (128), projection + FFN up (256, gate half normalised)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);

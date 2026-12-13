@@ -117,21 +117,6 @@ __global__ void k_cross_add(const half *j, int sj, T *ss, half *g16, int w, int 
     g16[i] = __float2half(gelu(v));
 }
 
-template <typename T>
-__global__ void k_unpack_zero(const T *ss, half *u, int w, int h)
-{
-    const long long n = (long long)w * h * 128, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int cp = (int)(i & 127), t = (int)(i >> 7), ti = t / w, tk = t % w;
-    const int c = cp >> 2, Y = 2 * ti + ((cp >> 1) & 1), X = 2 * tk + (cp & 1);
-    float v = 0.f;
-    if (Y >= 1 && X >= 1) {
-        const int y = Y - 1, x = X - 1;
-        v = ldv(ss, ((size_t)(y >> 1) * w + (x >> 1)) * 128 + c * 4 + (y & 1) * 2 + (x & 1));
-    }
-    u[i] = __float2half(v);
-}
-
 __global__ void k_d2s(const half *src, int ss, int C, half *dst, int sd, int w, int h)
 {
     const int Wp = 2 * w;
@@ -914,15 +899,6 @@ cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16
         k_cross_add<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)j, sj, (float *)ss, (half *)g16, w, h);
     else
         k_cross_add<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)j, sj, (half *)ss, (half *)g16, w, h);
-    return cudaGetLastError();
-}
-
-cudaError_t fr_unpack_zero(const void *ss, bool ss_f32, void *u16, int w, int h, cudaStream_t s)
-{
-    if (ss_f32)
-        k_unpack_zero<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const float *)ss, (half *)u16, w, h);
-    else
-        k_unpack_zero<<<blocks((long long)w * h * 128, 256), 256, 0, s>>>((const half *)ss, (half *)u16, w, h);
     return cudaGetLastError();
 }
 

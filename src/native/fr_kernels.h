@@ -21,8 +21,6 @@ cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, c
 cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaStream_t s);
 // ss ([M][128], fp32 or fp16) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
 cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16, int w, int h, cudaStream_t s);
-// u16 = pixel-unshuffle of the origin-(1,1) stream ss moved onto the LR grid (top row and left column zero).
-cudaError_t fr_unpack_zero(const void *ss, bool ss_f32, void *u16, int w, int h, cudaStream_t s);
 // dst[Y][X][c] (LR, c < C) = depth-to-space(src) moved by (1, 1), the top row and left column from base[Y][X][c];
 // avg: 0.5 (base + that). src [h*w][ss] fp16 (4C channels), base and dst fp16.
 cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s);

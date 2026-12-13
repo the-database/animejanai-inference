@@ -40,6 +40,10 @@ struct TBlk {
     // [M][s1] fp16 or null (may be out)
     const void *asub = nullptr, *add1 = nullptr;
     int s1 = 0;
+    // a plain GEMM's A as FlashRelay's unpack-and-shift of a packed (1, 1) stream x (unz_w: the map's width):
+    // channel 4 c + 2 sy + sx of token (i, k) is channel 4 c + 2 (1 - sy) + (1 - sx) of token (i + sy - 1,
+    // k + sx - 1), zero outside the map; 0: x as it is
+    int unz_w = 0;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.

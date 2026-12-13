@@ -671,8 +671,13 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         q.x = const_cast<void *>(a); q.sx = C; q.M = M; q.C = C; q.w2 = &m; q.out = out; q.so = C; q.asub = sub; q.add1 = add; q.s1 = C;
         return tblk(q, s);
     };
-    // x (fp16, in place) += A W
-    auto gemm_add16 = [&](const TMat &m, const void *a, void *x) -> cudaError_t { return lin16(m, a, nullptr, x, x); };
+    // x += unpack_shift(ss) W: the packed (1, 1) stream unpacked and shifted in the GEMM's loads (fr_unpack_zero's map)
+    auto gemm_add16_unz = [&](const TMat &m, const void *ss, void *x) -> cudaError_t {
+        if (collect) return cudaSuccess;
+        TBlk q;
+        q.x = const_cast<void *>(ss); q.sx = C; q.M = M; q.C = C; q.w2 = &m; q.out = x; q.so = C; q.add1 = x; q.s1 = C; q.unz_w = w;
+        return tblk(q, s);
+    };
     // x += (a - b) W
     auto gemm_subadd16 = [&](const TMat &m, const void *a, const void *b, void *x) -> cudaError_t { return lin16(m, a, b, x, x); };
 
@@ -701,8 +706,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             // the side tap of the (1,1) stream now, of the trunk after the feedback below
             void *Q1 = H1, *Q2 = (uint16_t *)H1 + (size_t)M * 64;
             CK(conv16(side_tap, SS, C, Q2, 64, h, w, GAct::None, nullptr, 0, !acc16));
-            K(fr_unpack_zero(SS, false, O, w, h, s));
-            CK(gemm_add16(*rev2, O, xs));
+            CK(gemm_add16_unz(*rev2, SS, xs));
             CK(conv16(side_tap, xs, C, Q1, 64, h, w, GAct::None, nullptr, 0, !acc16));
             K(fr_d2s(Q1, 64, 16, PB, 16, w, h, s));
             K(fr_unpack_fill(Q2, 64, 16, PB, 16, PB, 16, true, w, h, s));
@@ -710,8 +714,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         if (gi == 4) {
             CK(ffn(side_ffn.n2, side_ffn.ng, *side_ffn.fc1, *side_ffn.fc2, side_ffn.dw, side_ffn.dwb, SS));
             CK(crossing(cross[2], xs));
-            K(fr_unpack_zero(SS, false, O, w, h, s));
-            CK(gemm_add16(*rev4, O, xs));
+            CK(gemm_add16_unz(*rev4, SS, xs));
             const size_t tiles = (size_t)((w + 31) / 32) * ((h + 31) / 32);
             float *num = (float *)QKVG, *atoms = num + tiles * 64 * C, *den = atoms + tiles * 64 * C, *cs = den + tiles * 64;
             K(fr_atd(xs, C, w, h, atd_dk, atd_dv, spool, sread, atd_g, num, den, atoms, cs, s));
