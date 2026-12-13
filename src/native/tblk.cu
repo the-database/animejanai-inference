@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 constexpr int XJ_S = 136;  // J tile row stride (halfs)
 constexpr int XC_SMEM = 160 * XJ_S * 2 + 3 * 128 * 4;
 template <bool A16>
-__global__ void __launch_bounds__(320, 2) k_cross(BlkP p, half *ss, half *g16, int w, int h)
+__global__ void __launch_bounds__(320, 2) k_cross(BlkP p, const half *ss, half *sso, half *g16, int w, int h)
 {
 #if TBLK_OK
     constexpr int KT = 8;
@@ -450,10 +450,10 @@ __global__ void __launch_bounds__(320, 2) k_cross(BlkP p, half *ss, half *g16, i
         for (int q = 0; q < 4; q++) {
             const float v0 = __half2float(sh[2 * q]) + __half2float(o[2 * q]), v1 = __half2float(sh[2 * q + 1]) + __half2float(o[2 * q + 1]);
             so[q] = pack2(v0, v1);
-            go[q] = pack2(gelu(v0), gelu(v1));
+            if (g16) go[q] = pack2(gelu(v0), gelu(v1));
         }
-        st128(ss + off, so[0], so[1], so[2], so[3]);
-        st128(g16 + off, go[0], go[1], go[2], go[3]);
+        st128(sso + off, so[0], so[1], so[2], so[3]);
+        if (g16) st128(g16 + off, go[0], go[1], go[2], go[3]);
     }
 #endif
 }
@@ -523,10 +523,10 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     return cudaErrorNotSupported;
 }
 
-cudaError_t tblk_cross(const TBlk &b, void *ss, void *g16, int w, int h, cudaStream_t s)
+cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s)
 {
     if (!b.w2 || !b.x || !b.ln_g || !b.ln_b || b.w1 || b.oln_g || b.asub || b.add1 || b.unz_w || b.act != TAct::None || b.w2->Kpad != 128 || b.w2->Npad != 128 ||
-        b.w2->K != 128 || b.sx != 128 || b.C > 128 || b.M != w * h || ((uintptr_t)b.x | (uintptr_t)ss | (uintptr_t)g16) % 16)
+        b.w2->K != 128 || b.sx != 128 || b.C > 128 || b.M != w * h || ((uintptr_t)b.x | (uintptr_t)ss | (uintptr_t)sso | (uintptr_t)g16) % 16)
         return cudaErrorNotSupported;
     const TMat &w2 = *b.w2;
     BlkP p{nullptr, 0, nullptr, nullptr, (half *)b.x, b.sx, b.M, b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16,
@@ -538,7 +538,7 @@ cudaError_t tblk_cross(const TBlk &b, void *ss, void *g16, int w, int h, cudaStr
         return e == cudaSuccess ? cudaFuncSetAttribute(k_cross<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, XC_SMEM) : e;
     }();
     if (attr != cudaSuccess) return attr;
-    k<<<grid, 320, XC_SMEM, s>>>(p, (half *)ss, (half *)g16, w, h);
+    k<<<grid, 320, XC_SMEM, s>>>(p, (const half *)ss, (half *)sso, (half *)g16, w, h);
     return cudaGetLastError();
 }
 

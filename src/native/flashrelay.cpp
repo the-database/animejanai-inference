@@ -660,7 +660,16 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             q.x = x; q.sx = C; q.M = M; q.ln_g = c.n.g; q.ln_b = c.n.b; q.ln_eps = c.n.eps; q.C = C; q.w2 = c.proj; q.out = J; q.so = C; q.acc16 = acc16;
             // AJI_FR_CROSS1=0: the projection and the add apart
             static const bool one = [] { const char *e = std::getenv("AJI_FR_CROSS1"); return !e || std::atoi(e) != 0; }();
-            cudaError_t e = one ? tblk_cross(q, SS, G16, w, h, s) : cudaErrorNotSupported;
+            // with conv128: ss' = ss + ... into G16's buffer, then ss = ss' + conv(gelu(ss')), the GELU on the conv's loads
+            if (one && c.conv.frag128 && !no_c128) {
+                const cudaError_t e = tblk_cross(q, SS, G16, nullptr, w, h, s);
+                if (e == cudaSuccess) {
+                    CK(fr_conv128(c.conv.frag128, c.conv.w->bias, G16, C, SS, C, G16, C, w, h, !acc16, s, true));
+                    return cudaSuccess;
+                }
+                if (e != cudaErrorNotSupported) return e;
+            }
+            cudaError_t e = one ? tblk_cross(q, SS, SS, G16, w, h, s) : cudaErrorNotSupported;
             if (e == cudaErrorNotSupported) {
                 CK(tblk(q, s));
                 e = fr_cross_add(J, C, SS, false, G16, w, h, s);

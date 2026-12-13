@@ -49,7 +49,7 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 // out = conv3x3(in) + bias (+ r1): 128 -> 128 channels, zero padding, fp16 sums (acc32: fp32, bias and r1 added in fp32); wfrag from fr_conv128_pack (device),
 // bias gconv's half2[64]. NHWC fp16, strides multiples of 8.
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
-                       cudaStream_t s);
+                       cudaStream_t s, bool gelu_in = false);
 
 // The tail's LR inputs (strides multiples of 8). TM [Hp*Wp][48]: [0, 32) = d2s(o), or with r16 d2s(r16) one pixel up and
 // left (d2s(o) in the first row and column); [32, 48) = xf's channels [16, 32) (xf [Hp*Wp][32]). o, r16: [h*w][ss].
