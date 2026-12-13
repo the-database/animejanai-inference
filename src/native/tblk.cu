@@ -36,8 +36,8 @@ struct BlkP {
     int oc0;
     const half *asub, *add1;
     int s1;
-    half *xo;
-    int uw;  // the unpack-and-shift A's map width (UNZ)  // where the pre-GEMM's z goes (x, or another map)
+    half *xo;  // where the pre-GEMM's z goes (x, or another map)
+    int uw;    // the unpack-and-shift A's map width (UNZ)
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -363,6 +363,101 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 #endif
 }
 
+// The PhaseCrossing's update in one kernel: J = LN(x) W + b on a 17 x 9 token tile (a 16 x 8 tile of the result
+// and the column and row after it) into shared memory, then ss += pack11(d2s(J)) and g16 = gelu(ss) on the
+// 16 x 8 tile, fr_cross_add's map: channel 4c + 2dy + dx of token (i, k) adds J's channel 4c + 2(Y & 1) + (X & 1)
+// of the LR pixel (Y, X) = (2i + dy + 1, 2k + dx + 1), past the end reflected to 2h - 2 (2w - 2). 10 warps, one
+// for 16 J tokens; the weights' fragments read through L1 (two CTAs an SM).
+constexpr int XJ_S = 136;  // J tile row stride (halfs)
+constexpr int XC_SMEM = 160 * XJ_S * 2 + 3 * 128 * 4;
+template <bool A16>
+__global__ void __launch_bounds__(320, 2) k_cross(BlkP p, half *ss, half *g16, int w, int h)
+{
+#if TBLK_OK
+    constexpr int KT = 8;
+    extern __shared__ __align__(16) uint4 smb[];
+    half *sJ = reinterpret_cast<half *>(smb);  // [160][XJ_S]
+    float *sb2 = reinterpret_cast<float *>(sJ + 160 * XJ_S), *slg = sb2 + 128, *slb = slg + 128;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int ntx = (w + 15) / 16, ty0 = (int)blockIdx.x / ntx * 8, tx0 = (int)blockIdx.x % ntx * 16;
+    for (int i = tid; i < 128; i += 320) {
+        sb2[i] = p.b2 ? p.b2[i] : 0.f;
+        slg[i] = i < p.C ? p.lg[i] : 0.f;
+        slb[i] = i < p.C ? p.lb[i] : 0.f;
+    }
+    auto jtok = [&](int jt) { return min(ty0 + min(jt / 17, 8), h - 1) * w + min(tx0 + jt % 17, w - 1); };
+    const int j0 = warp * 16 + g, j1 = j0 + 8, r0 = jtok(j0), r1 = jtok(j1);
+    uint32_t a[KT][4];
+    {
+        const half *q0 = p.x + (size_t)r0 * p.sx + 8 * t, *q1 = p.x + (size_t)r1 * p.sx + 8 * t;
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = *reinterpret_cast<const uint4 *>(q0 + 32 * m), u1 = *reinterpret_cast<const uint4 *>(q1 + 32 * m);
+            a[2 * m][0] = u0.x, a[2 * m][2] = u0.y, a[2 * m + 1][0] = u0.z, a[2 * m + 1][2] = u0.w;
+            a[2 * m][1] = u1.x, a[2 * m][3] = u1.y, a[2 * m + 1][1] = u1.z, a[2 * m + 1][3] = u1.w;
+        }
+    }
+    __syncthreads();  // slg, slb, sb2
+    ln_frag<KT>(a, p.C, slg, slb, p.eps, t);
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        Acc<A16> acc[8];
+#pragma unroll
+        for (int n = 0; n < 8; n++) acc[n].zero();
+#pragma unroll
+        for (int k = 0; k < KT; k++)
+#pragma unroll
+            for (int n = 0; n < 4; n++) {
+                const uint4 b = __ldg(p.w2 + ((size_t)(k * p.np16 + j * 4 + n) * 32 + lane));
+                acc[2 * n].mma(a[k], b.x, b.y);
+                acc[2 * n + 1].mma(a[k], b.z, b.w);
+            }
+        uint32_t st[8][2];
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const int col = j * 64 + n * 8 + 2 * t;
+            float e[4];
+            acc[n].get(e);
+            st[n][0] = pack2(e[0] + sb2[col], e[1] + sb2[col + 1]);
+            st[n][1] = pack2(e[2] + sb2[col], e[3] + sb2[col + 1]);
+        }
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            st128(sJ + j0 * XJ_S + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+            st128(sJ + j1 * XJ_S + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 128 * 16; i += 320) {
+        const int tk = i >> 4, ch = (i & 15) * 8, ti = ty0 + (tk >> 4), tx = tx0 + (tk & 15);
+        if (ti >= h || tx >= w) continue;
+        half o[8];
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            int Y = 2 * ti + (q >> 1) + 1, X = 2 * tx + (q & 1) + 1;
+            if (Y >= 2 * h) Y = 2 * h - 2;
+            if (X >= 2 * w) X = 2 * w - 2;
+            const half *src = sJ + (((Y >> 1) - ty0) * 17 + (X >> 1) - tx0) * XJ_S + ch;
+            const int ph = (Y & 1) * 2 + (X & 1);
+            o[q] = src[ph];
+            o[4 + q] = src[4 + ph];
+        }
+        const size_t off = ((size_t)ti * w + tx) * 128 + ch;
+        const uint4 sv = *reinterpret_cast<const uint4 *>(ss + off);
+        const half *sh = reinterpret_cast<const half *>(&sv);
+        uint32_t so[4], go[4];
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const float v0 = __half2float(sh[2 * q]) + __half2float(o[2 * q]), v1 = __half2float(sh[2 * q + 1]) + __half2float(o[2 * q + 1]);
+            so[q] = pack2(v0, v1);
+            go[q] = pack2(gelu(v0), gelu(v1));
+        }
+        st128(ss + off, so[0], so[1], so[2], so[3]);
+        st128(g16 + off, go[0], go[1], go[2], go[3]);
+    }
+#endif
+}
+
 template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false>
 cudaError_t launch(const BlkP &p, cudaStream_t s)
 {
@@ -426,6 +521,25 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
     return cudaErrorNotSupported;
+}
+
+cudaError_t tblk_cross(const TBlk &b, void *ss, void *g16, int w, int h, cudaStream_t s)
+{
+    if (!b.w2 || !b.x || !b.ln_g || !b.ln_b || b.w1 || b.oln_g || b.asub || b.add1 || b.unz_w || b.act != TAct::None || b.w2->Kpad != 128 || b.w2->Npad != 128 ||
+        b.w2->K != 128 || b.sx != 128 || b.C > 128 || b.M != w * h || ((uintptr_t)b.x | (uintptr_t)ss | (uintptr_t)g16) % 16)
+        return cudaErrorNotSupported;
+    const TMat &w2 = *b.w2;
+    BlkP p{nullptr, 0, nullptr, nullptr, (half *)b.x, b.sx, b.M, b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16,
+           nullptr, 0, nullptr, nullptr, 0.f, 0, nullptr, nullptr, 0, nullptr, 0};
+    const unsigned grid = (unsigned)(((w + 15) / 16) * ((h + 7) / 8));
+    auto k = b.acc16 ? k_cross<true> : k_cross<false>;
+    static const cudaError_t attr = [] {
+        cudaError_t e = cudaFuncSetAttribute(k_cross<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, XC_SMEM);
+        return e == cudaSuccess ? cudaFuncSetAttribute(k_cross<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, XC_SMEM) : e;
+    }();
+    if (attr != cudaSuccess) return attr;
+    k<<<grid, 320, XC_SMEM, s>>>(p, (half *)ss, (half *)g16, w, h);
+    return cudaGetLastError();
 }
 
 }  // namespace ajinative

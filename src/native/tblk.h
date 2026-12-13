@@ -48,6 +48,9 @@ struct TBlk {
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.
 cudaError_t tblk(const TBlk &b, cudaStream_t s);
+// FlashRelay's PhaseCrossing update in one kernel: J = LN(x) W2 + b2 (b: ln_g, ln_b, w2 128 -> 128, x [w * h][128]),
+// then ss (fp16 [w * h][128]) += pack11(depth-to-space(J)) and g16 = gelu(ss), as tblk then fr_cross_add.
+cudaError_t tblk_cross(const TBlk &b, void *ss, void *g16, int w, int h, cudaStream_t s);
 // A tblk weight before its upload, in place: w [K][N] floats (host), bias N floats or null; K and N multiples
 // of 32 (false otherwise). The rows and columns are permuted for tblk's 16-byte fragment I/O.
 bool tblk_permute(float *w, float *bias, int K, int N);
