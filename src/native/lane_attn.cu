@@ -458,7 +458,7 @@ __device__ __forceinline__ int nswz(int r, int c8) { return c8 ^ ((r >> 1) & 3);
 // TILE true: a 16 x 16 query tile against its 4 routed key tiles; the keys' lane dims are [cos, sin] of the phase at
 // their offset from the query tile's centre, by angle addition (the tile offset's and the position's angles), and with
 // p.mass each key tile's share of the softmax mass is added up per query tile.
-template <bool TILE>
+template <bool TILE, int WSC = 0>
 __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
 {
 #if LANE_OK
@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
             sincosf(a, &sloc[t][4 + j], &sloc[t][j]);
         }
     } else {
-        ws = p.ws;
+        ws = WSC ? WSC : p.ws;
         const int nqb = p.T >> 8, wh = (int)(blockIdx.x / nqb);
         qb = (int)(blockIdx.x % nqb);
         h = wh % p.heads;
@@ -997,7 +997,8 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
     // k_far copies the gate logits in 16-byte pieces
     const bool g16 = !a.gate || (a.sg % 8 == 0 && a.go % 8 == 0 && p.ho % 8 == 0 && (uintptr_t)a.gate % 16 == 0);
     if (mode == 0 && a.cd == 24 && a.ws <= 32 && p.T % 256 == 0 && g16 && !std::getenv("AJI_LANE_OLDFAR")) {
-        k_far<false><<<(unsigned)p.nwin * a.heads * (p.T / 256), 512, 0, s>>>(p);
+        if (a.ws == 32) k_far<false, 32><<<(unsigned)p.nwin * a.heads * (p.T / 256), 512, 0, s>>>(p);
+        else k_far<false><<<(unsigned)p.nwin * a.heads * (p.T / 256), 512, 0, s>>>(p);
         return cudaGetLastError();
     }
     if (mode == 2 && a.cd == 24 && g16 && !std::getenv("AJI_LANE_OLDFAR")) {
