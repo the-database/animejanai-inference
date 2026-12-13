@@ -281,9 +281,19 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
             }
             ln_frag<KT>(a, p.C, slg, slb, p.eps, t);
         }
+        // BI: the fp16 sums start from the bias (as TensorRT's), so a plain output needs no epilogue arithmetic
+        constexpr bool BI = A16 && !PRE && ACT == 0 && NH == 0;
         Acc<A16> acc[8];
 #pragma unroll
-        for (int n = 0; n < 8; n++) acc[n].zero();
+        for (int n = 0; n < 8; n++) {
+            if constexpr (BI) {
+                const int col = (c - N1) * 64 + n * 8 + 2 * t;
+                const uint32_t bh = pack2(sb2[col], sb2[col + 1]);
+                reinterpret_cast<uint32_t *>(&acc[n])[0] = reinterpret_cast<uint32_t *>(&acc[n])[1] = bh;
+            } else {
+                acc[n].zero();
+            }
+        }
         const uint4 *B = smb + (c & 1) * CH;
 #pragma unroll
         for (int k = 0; k < KT; k++)
@@ -309,8 +319,15 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
             }
 #pragma unroll
         for (int n = 0; n < 8; n++) {
+            if constexpr (BI) {
+                if (!p.add1) {
+                    st[n][0] = reinterpret_cast<const uint32_t *>(&acc[n])[0];
+                    st[n][1] = reinterpret_cast<const uint32_t *>(&acc[n])[1];
+                    continue;
+                }
+            }
             const int col = j * 64 + n * 8 + 2 * t;
-            const float bb0 = sb2[col], bb1 = sb2[col + 1];
+            const float bb0 = BI ? 0.f : sb2[col], bb1 = BI ? 0.f : sb2[col + 1];
             float e[4];
             acc[n].get(e);
             e[0] += bb0, e[1] += bb1, e[2] += bb0, e[3] += bb1;
