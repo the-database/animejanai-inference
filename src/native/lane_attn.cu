@@ -61,10 +61,16 @@ __device__ __forceinline__ void ldsm_x2_t(uint32_t (&r)[2], const void *p)
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
 }
 __device__ __forceinline__ float2 u2f(uint32_t u) { return __half22float2(*reinterpret_cast<const half2 *>(&u)); }
+// through L1 (cp.async.ca): the near kernel's rows share lines (Q and K of a pixel) and every window reads the same lane tables
+__device__ __forceinline__ void cp16ca(void *dst, const void *src)
+{
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+}
 __device__ __forceinline__ void cp16(void *s, const void *g)
 {
     const uint32_t a = (uint32_t)__cvta_generic_to_shared(s);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g));
 }
 // the same on shared addresses already converted (k_far hoists them out of its loop)
 __device__ __forceinline__ uint32_t smem(const void *p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -76,7 +82,7 @@ __device__ __forceinline__ void ldsm_x4_ta(uint32_t (&r)[4], uint32_t a)
 {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
-__device__ __forceinline__ void cp16a(uint32_t a, const void *g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g)); }
+__device__ __forceinline__ void cp16a(uint32_t a, const void *g) { asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(a), "l"(g)); }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait()
@@ -768,35 +774,37 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
 {
 #if LANE_OK
     __shared__ __align__(16) half sk[2][64][32], sv[2][64][32], sq[2][64][32], sg[GS ? 2 : 1][GS ? 64 : 1][32];
-    __shared__ int spx[2][64];
     const int tid = threadIdx.x, un = tid >> 7, lt = tid & 127, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const int u0 = (int)blockIdx.x * 2 + un, u = min(u0, units - 1), win = u / p.heads, h = u % p.heads;
     const int y0 = (win / p.nwx) * 8 - p.shift, x0 = (win % p.nwx) * 8 - p.shift;
-    if (lt < 64) spx[un][lt] = mref(y0 + (lt >> 3), p.H) * p.W + mref(x0 + (lt & 7), p.W);
-    __syncthreads();
+    // the window's pixel of row r (reflected at the image's edges; no table in shared memory: 32 KB a CTA keeps 3 on an SM)
+    auto pix = [&](int r) { return mref(y0 + (r >> 3), p.H) * p.W + mref(x0 + (r & 7), p.W); };
+    const int px0 = pix(lt >> 2), px1 = pix((lt + 128) >> 2);
     const int qc = p.qo + h * p.hqk, kc0 = p.ko + h * p.hqk, vc = p.vo + h * p.hv;
     const half *ktab = p.klane + (size_t)h * 64 * 8, *qtab = p.qlane + (size_t)h * 64 * 8;
-    // K: 3 content chunks + the lane chunk; V: 4 chunks. 512 copies a unit, 4 a thread.
+    // group 0: K and Q (3 content chunks + the lane chunk each); group 1: V (4 chunks) and with GS the gate logits
+    // of the window's pixels (4 chunks; none for pixels outside the image, whose outputs aren't stored), waited
+    // for only before P V. 256 copies a unit and group, 2 a thread.
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-        const int i = lt + j * 128, r = i >> 3, c = i & 7;
-        const half *row = p.qkv + (size_t)spx[un][r] * p.sq;
-        const half *src = c < 3 ? row + kc0 + c * 8 : c == 3 ? ktab + r * 8 : row + vc + (c - 4) * 8;
-        half *dst = c < 4 ? &sk[un][r][nswz(r, c) * 8] : &sv[un][r][nswz(r, c - 4) * 8];
-        cp16(dst, src);
+        const int i = lt + (j & 1) * 128, r = i >> 2, c = i & 3;
+        const half *row = p.qkv + (size_t)(j & 1 ? px1 : px0) * p.sq;
+        if (j < 2) {
+            cp16ca(&sk[un][r][nswz(r, c) * 8], c < 3 ? row + kc0 + c * 8 : ktab + r * 8);
+        } else {
+            cp16ca(&sq[un][r][nswz(r, c) * 8], c < 3 ? row + qc + c * 8 : qtab + r * 8);
+        }
     }
-    // Q as K (3 content chunks + the lane chunk), and with GS the gate logits of the window's pixels (4 chunks;
-    // none for pixels outside the image, whose outputs aren't stored)
+    cp_commit();
 #pragma unroll
     for (int j = 0; j < (GS ? 4 : 2); j++) {
-        const int i = lt + j * 128, r = (i >> 2) & 63, c = i & 3;
-        if (i < 256) {
-            const half *row = p.qkv + (size_t)spx[un][r] * p.sq;
-            cp16(&sq[un][r][nswz(r, c) * 8], c < 3 ? row + qc + c * 8 : qtab + r * 8);
+        const int i = lt + (j & 1) * 128, r = i >> 2, c = i & 3;
+        if (j < 2) {
+            cp16ca(&sv[un][r][nswz(r, c) * 8], p.qkv + (size_t)(j & 1 ? px1 : px0) * p.sq + vc + c * 8);
         } else if (GS) {
             const int y = y0 + (r >> 3), x = x0 + (r & 7);
             if (y >= 0 && y < p.H && x >= 0 && x < p.W)
-                cp16(&sg[un][r][nswz(r, c) * 8], p.gate + ((size_t)y * p.W + x) * p.sg + p.go + h * p.ho + c * 8);
+                cp16ca(&sg[un][r][nswz(r, c) * 8], p.gate + ((size_t)y * p.W + x) * p.sg + p.go + h * p.ho + c * 8);
         }
     }
     cp_commit();
@@ -811,7 +819,7 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
 #pragma unroll
             for (int n = 0; n < 4; n++) gl[hh][n] = __ldg(reinterpret_cast<const unsigned *>(gt + n * 8));
         }
-    cp_wait<0>();
+    cp_wait<1>();
     __syncthreads();
     // the queries: A fragments of rows 16 warp .. + 15
     uint32_t qa[2][4];
@@ -865,6 +873,8 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    cp_wait<0>();
+    __syncthreads();
     // O = P V (fp16 sums over the 64 keys)
     uint32_t pv[4][2] = {};
 #pragma unroll
