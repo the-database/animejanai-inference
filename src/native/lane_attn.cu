@@ -950,22 +950,37 @@ __global__ void k_tile_desc(const half *qkv, int sq, int qo, int ko, int hqk, in
 __constant__ int kSeedOff[16][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1},  {1, -1},  {1, 0},  {1, 1},
                                     {-2, 0},  {2, 0},  {0, -2}, {0, 2},  {-3, -3}, {-3, 3}, {3, -3}, {3, 3}};
 
-__global__ void k_tile_route(const float *dq, const float *dk, int cd, int heads, int ntx, int nty, bool explore, const int *seed_ids,
-                             const float *seed_mass, float lambda, int *ids)
+// a candidate tile's routing score: the descriptors' dot product less the distance penalty and the index
+// tie-break, every operation rounded on its own (no contraction)
+__device__ __forceinline__ float route_score(const float *vq, const float *vk, int cd, int cand, int ntx, int qy, int qx, float lambda, int nt)
 {
-    const int nt = ntx * nty, i = blockIdx.x * blockDim.x + threadIdx.x;
+    float d = 0.f;
+    for (int e = 0; e < cd; e++) d = __fadd_rn(d, __fmul_rn(vq[e], vk[e]));
+    const float ddy = (float)(cand / ntx - qy), ddx = (float)(cand % ntx - qx);
+    const float dist = __fsqrt_rn(__fadd_rn(__fadd_rn(__fmul_rn(ddy, ddy), __fmul_rn(ddx, ddx)), 1e-12f));
+    return __fsub_rn(__fsub_rn(d, __fmul_rn(__fmul_rn(lambda, dist), 1.f / 16)), __fmul_rn((float)cand, 1e-6f / nt));
+}
+
+// A warp per (head, tile): lane j scores candidate j (deduplicated: the query's own tile and repeats score -1e9),
+// then three warp-wide picks of the best unused one, ties to the lower index. (A thread per query left most SMs
+// idle.)
+__global__ void __launch_bounds__(256) k_tile_route(const float *dq, const float *dk, int cd, int heads, int ntx, int nty, bool explore,
+                                                      const int *seed_ids, const float *seed_mass, float lambda, int *ids)
+{
+    const int nt = ntx * nty, i = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
     if (i >= heads * nt) return;
     const int h = i / nt, q = i % nt, qy = q / ntx, qx = q % ntx;
-    int cand[16], n = 0;
+    int n, cand = q;
     if (!explore) {
-        for (int j = 0; j < 16; j++) {
-            const int cy = min(max(qy + kSeedOff[j][0], 0), nty - 1), cx = min(max(qx + kSeedOff[j][1], 0), ntx - 1);
-            cand[n++] = cy * ntx + cx;
+        n = 16;
+        if (lane < 16) {
+            const int cy = min(max(qy + kSeedOff[lane][0], 0), nty - 1), cx = min(max(qx + kSeedOff[lane][1], 0), ntx - 1);
+            cand = cy * ntx + cx;
         }
     } else {
+        n = 11;
         const int *sid = seed_ids + (size_t)i * 4;
         const float *sm = seed_mass + (size_t)i * 4;
-        // the two non-self slots with the largest mass (minus the tie-break by tile index), larger first
         float m[3];
         for (int j = 0; j < 3; j++) m[j] = sm[j + 1] - (float)sid[j + 1] * (1e-6f / nt);
         int a = 0;
@@ -974,36 +989,39 @@ __global__ void k_tile_route(const float *dq, const float *dk, int cd, int heads
         int b = a == 0 ? 1 : 0;
         for (int j = 0; j < 3; j++)
             if (j != a && m[j] > m[b]) b = j;
-        for (int j = 1; j < 4; j++) cand[n++] = sid[j];
-        const int *l1 = seed_ids + ((size_t)h * nt + sid[a + 1]) * 4, *l2 = seed_ids + ((size_t)h * nt + sid[b + 1]) * 4;
-        for (int j = 0; j < 4; j++) cand[n++] = l1[j];
-        for (int j = 0; j < 4; j++) cand[n++] = l2[j];
+        if (lane < 3) cand = sid[lane + 1];
+        else if (lane < 7) cand = seed_ids[((size_t)h * nt + sid[a + 1]) * 4 + lane - 3];
+        else if (lane < 11) cand = seed_ids[((size_t)h * nt + sid[b + 1]) * 4 + lane - 7];
     }
-    const float *vq = dq + (size_t)i * cd;
-    float sc[16];
-    for (int j = 0; j < n; j++) {
-        bool ok = cand[j] != q;
-        for (int k = 0; k < j && ok; k++)
-            if (cand[k] == cand[j]) ok = false;
-        if (!ok) {
-            sc[j] = -1e9f;
-            continue;
-        }
-        const float *vk = dk + ((size_t)h * nt + cand[j]) * cd;
-        float d = 0.f;
-        for (int e = 0; e < cd; e++) d += vq[e] * vk[e];
-        const float ddy = (float)(cand[j] / ntx - qy), ddx = (float)(cand[j] % ntx - qx);
-        sc[j] = d - lambda * sqrtf(ddy * ddy + ddx * ddx + 1e-12f) * (1.f / 16) - (float)cand[j] * (1e-6f / nt);
+    bool ok = lane < n && cand != q;
+    for (int k = 0; k < 16; k++) {
+        const int ck = __shfl_sync(0xffffffffu, cand, k);
+        if (k < lane && ck == cand) ok = false;
     }
-    int *o = ids + (size_t)i * 4;
-    o[0] = q;
-    unsigned used = 0;
+    float sc = -1e9f;
+    if (ok) {
+        sc = route_score(dq + (size_t)i * cd, dk + ((size_t)h * nt + cand) * cd, cd, cand, ntx, qy, qx, lambda, nt);
+    }
+    bool used = lane >= n;
+    int out[3];
     for (int k = 0; k < 3; k++) {
-        int best = -1;
-        for (int j = 0; j < n; j++)
-            if (!(used >> j & 1) && (best < 0 || sc[j] > sc[best])) best = j;
-        used |= 1u << best;
-        o[k + 1] = sc[best] > -1e8f ? cand[best] : q;
+        float bv = used ? -INFINITY : sc;
+        int bj = used ? 64 : lane;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oj = __shfl_xor_sync(0xffffffffu, bj, o);
+            if (ov > bv || (ov == bv && oj < bj)) bv = ov, bj = oj;
+        }
+        const int cb = __shfl_sync(0xffffffffu, cand, bj & 31);
+        if (lane == bj) used = true;
+        out[k] = bv > -1e8f ? cb : q;
+    }
+    if (lane == 0) {
+        int *o = ids + (size_t)i * 4;
+        o[0] = q;
+        o[1] = out[0];
+        o[2] = out[1];
+        o[3] = out[2];
     }
 }
 
@@ -1117,7 +1135,7 @@ cudaError_t tile_route(const float *dq, const float *dk, int cd, int heads, int 
 {
     const int ntx = (W + 15) / 16, nty = (H + 15) / 16, n = ntx * nty * heads;
     if (explore && (!seed_ids || !seed_mass)) return cudaErrorInvalidValue;
-    k_tile_route<<<(unsigned)((n + 127) / 128), 128, 0, s>>>(dq, dk, cd, heads, ntx, nty, explore, seed_ids, seed_mass, lambda, ids);
+    k_tile_route<<<(unsigned)((n + 7) / 8), 256, 0, s>>>(dq, dk, cd, heads, ntx, nty, explore, seed_ids, seed_mass, lambda, ids);
     return cudaGetLastError();
 }
 
