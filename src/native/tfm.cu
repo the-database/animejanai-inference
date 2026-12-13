@@ -1618,6 +1618,148 @@ __global__ void __launch_bounds__(128) k_dwmm(DwmmP p)
 #endif
 }
 
+// FlashRelay's SpatialFFN + fc2 (k_dwmm<8, false, true> on an fp16 stream, N = 128): 8 warps, two per 16-token
+// row group, each warp half of the 128 output columns; A16: fp16 sums (mma .f16 accumulators).
+__device__ __forceinline__ void mma16x(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+#if TFM_OK
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// A CTA: 2 image rows of 64 tokens (the halo 4 x 66 tokens, the weights once for 128 tokens), a warp per 16
+// tokens and all 128 columns; 16-channel K chunks in 2 stages.
+constexpr int FR_CW = 256, FR_CT = 36, FR_CB = 4, FR_CHALO = 4 * 66 * 2, FR_CM = 128 * 2, FR_CH = FR_CW + FR_CT + FR_CB + FR_CHALO + FR_CM;
+template <bool A16>
+__global__ void __launch_bounds__(256, 2) k_dwmm_fr(DwmmP p)
+{
+#if TFM_OK
+    constexpr int NJ2 = 8, CW = FR_CW, CT = FR_CT, CB = FR_CB, CHALO = FR_CHALO, CH = FR_CH, NT = 256;
+    extern __shared__ __align__(16) uint4 smw[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const int xb = p.W / 64, y0 = (int)blockIdx.x / xb * 2, x0 = (int)blockIdx.x % xb * 64;
+    const int wy = y0 + (warp >> 2), wx = x0 + (warp & 3) * 16 + g;  // the warp's row; lane's first token column
+    const bool rowok = wy < p.H;
+    const int tbytes = p.dwc * 36, bbytes = p.dwc * 4;
+    auto load = [&](int c, int st) {
+        if (c < p.nh) {
+            uint4 *base = smw + (size_t)st * CH;
+            for (int i = tid; i < CH; i += NT) {
+                if (i < CW) {
+                    cp16(base + i, p.w + (size_t)c * NJ2 * 32 + i, 16);
+                } else if (i < CW + CT) {
+                    const int off = c * 576 + (i - CW) * 16, n = min(16, max(0, tbytes - off));
+                    cp16(base + i, reinterpret_cast<const char *>(p.dw) + (n ? off : 0), n);
+                } else if (i < CW + CT + CB) {
+                    const int off = c * 64 + (i - CW - CT) * 16, n = min(16, max(0, bbytes - off));
+                    cp16(base + i, n ? reinterpret_cast<const char *>(p.dwb) + off : reinterpret_cast<const char *>(p.dw), n);
+                } else if (i < CW + CT + CB + CHALO) {
+                    const int e = i - CW - CT - CB, t = e >> 1, hf = e & 1, xx = x0 - 1 + t % 66, yy = y0 - 1 + t / 66;
+                    const bool ok = yy >= 0 && yy < p.H && xx >= 0 && xx < p.W;
+                    cp16(base + i, ok ? p.in + ((size_t)yy * p.W + xx) * p.sin + c * 16 + hf * 8 : p.in, ok ? 16 : 0);
+                } else {
+                    const int e = i - CW - CT - CB - CHALO, t = e >> 1, hf = e & 1, yy = y0 + (t >> 6);
+                    const bool ok = yy < p.H;
+                    cp16(base + i, ok ? p.mul + ((size_t)yy * p.W + x0 + (t & 63)) * p.smul + c * 16 + hf * 8 : p.mul, ok ? 16 : 0);
+                }
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    load(0, 0);
+    float acc[2 * NJ2][4];
+    uint32_t a16[2 * NJ2][2];
+#pragma unroll
+    for (int n = 0; n < 2 * NJ2; n++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) acc[n][e] = 0.f;
+        a16[n][0] = a16[n][1] = 0u;
+    }
+    const int ry = warp >> 2, lx = (warp & 3) * 16 + g;  // the warp's row in the CTA; lane's halo column - 1
+    for (int c = 0; c < p.nh; c++) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();  // chunk c is in for every thread, and every warp is done with chunk c - 1's stage
+        load(c + 1, (c + 1) & 1);
+        const uint4 *sw = smw + (size_t)(c & 1) * CH;
+        const float *tw = reinterpret_cast<const float *>(sw + CW);
+        const float *tb = reinterpret_cast<const float *>(sw + CW + CT);
+        const half *halo = reinterpret_cast<const half *>(sw + CW + CT + CB);   // [4][66][16]
+        const half *gate = reinterpret_cast<const half *>(sw + CW + CT + CB + CHALO);  // [128][16]
+        uint32_t pa[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int lt = lx + (j & 1) * 8, cl = 2 * tq + (j >> 1) * 8;
+            float a0 = tb[cl], a1 = tb[cl + 1];
+#pragma unroll
+            for (int dx = 0; dx < 3; dx++)
+#pragma unroll
+                for (int dy = 0; dy < 3; dy++) {
+                    const float2 v = __half22float2(*reinterpret_cast<const half2 *>(halo + ((ry + dy) * 66 + lt + dx) * 16 + cl));
+                    a0 += v.x * tw[cl * 9 + dy * 3 + dx];
+                    a1 += v.y * tw[(cl + 1) * 9 + dy * 3 + dx];
+                }
+            const float2 m = __half22float2(*reinterpret_cast<const half2 *>(gate + (ry * 64 + lt) * 16 + cl));
+            pa[j] = h2u(__floats2half2_rn(a0 * m.x, a1 * m.y));
+        }
+#pragma unroll
+        for (int n = 0; n < NJ2; n++) {
+            const uint4 b = sw[n * 32 + lane];
+            if (A16) {
+                mma16x(a16[2 * n], pa, b.x, b.y);
+                mma16x(a16[2 * n + 1], pa, b.z, b.w);
+            } else {
+                mma32(acc[2 * n], pa, b.x, b.y);
+                mma32(acc[2 * n + 1], pa, b.z, b.w);
+            }
+        }
+    }
+    if (A16)
+#pragma unroll
+        for (int n = 0; n < 2 * NJ2; n++) {
+            const float2 u = __half22float2(*reinterpret_cast<half2 *>(&a16[n][0])), v = __half22float2(*reinterpret_cast<half2 *>(&a16[n][1]));
+            acc[n][0] = u.x;
+            acc[n][1] = u.y;
+            acc[n][2] = v.x;
+            acc[n][3] = v.y;
+        }
+    constexpr int cpr = NJ2 * 2;  // 16-byte chunks per fp16 row
+    const unsigned char *sres = reinterpret_cast<const unsigned char *>(smw);
+    if (p.add1) {
+        __syncthreads();  // every warp is done with the stages
+        for (int i = tid; i < 128 * cpr; i += NT) {
+            const int lr = i / cpr, chn = i % cpr, yy = y0 + (lr >> 6);
+            if (yy < p.H)
+                cp16(reinterpret_cast<unsigned char *>(smw) + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16),
+                     reinterpret_cast<const char *>(p.add1) + ((size_t)yy * p.W + x0 + (lr & 63)) * p.s1 * 2 + chn * 16, 16);
+        }
+        cp_wait();
+        __syncthreads();
+    }
+    if (!rowok) return;
+#pragma unroll
+    for (int n = 0; n < 2 * NJ2; n++) {
+        const int c = n * 8 + tq * 2;
+        const float2 bb = p.bias ? __ldg(reinterpret_cast<const float2 *>(p.bias + c)) : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int lr = warp * 16 + g + hh * 8;
+            float v0 = acc[n][2 * hh] + bb.x, v1 = acc[n][2 * hh + 1] + bb.y;
+            if (p.add1) {
+                const float2 f = __half22float2(*reinterpret_cast<const half2 *>(sres + lr * cpr * 16 + ((n ^ g) * 16) + tq * 4));
+                v0 += f.x;
+                v1 += f.y;
+            }
+            const size_t r = (size_t)wy * p.W + wx + hh * 8;
+            *reinterpret_cast<half2 *>(reinterpret_cast<half *>(p.out) + r * p.so + c) = __floats2half2_rn(v0, v1);
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
 // k_dwmm with its input LayerNorm'd per token as it is read (ln.st's statistics, rounded to fp16 as a stored
 // LayerNorm would be), zero outside the map and past ln.c channels. A kernel of its own, with its parameters
 // apart (more code or fields in k_dwmm change how every one of them compiles).
@@ -2304,7 +2446,18 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
     if (!g.out_f32 && !gate) return nj2 == 8 ? launch_dwmm<8, false, false>(p, s) : launch_dwmm<12, false, false>(p, s);
     if (g.out_f32 && gate && g.mul && g.dwb) return nj2 == 12 ? launch_dwmm<12, true, true>(p, s) : launch_dwmm<8, true, true>(p, s);
     // fp16 stream with the gate (FlashRelay)
-    if (!g.out_f32 && gate && g.mul && g.dwb && nj2 == 8) return launch_dwmm<8, false, true>(p, s);
+    if (!g.out_f32 && gate && g.mul && g.dwb && nj2 == 8) {
+        // fp32 sums: fp16 ones save ~4% here and cost 0.6 dB
+        static const bool a16 = std::getenv("AJI_FR_DWMM16") != nullptr;
+        constexpr int sm = 2 * FR_CH * 16;
+        static_assert(sm >= 128 * 16 * 16, "the residual tile fits in the stages");
+        auto k = a16 ? k_dwmm_fr<true> : k_dwmm_fr<false>;
+        static const cudaError_t attr = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+        if (attr != cudaSuccess) return attr;
+        if (g.add1 && g.add1_f32) return cudaErrorNotSupported;
+        k<<<(unsigned)((g.H + 1) / 2 * (g.W / 64)), 256, sm, s>>>(p);
+        return cudaGetLastError();
+    }
     return cudaErrorNotSupported;
 }
 

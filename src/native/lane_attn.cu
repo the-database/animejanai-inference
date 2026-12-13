@@ -34,6 +34,23 @@ __device__ __forceinline__ void mma16(uint32_t (&d)[2], const uint32_t (&a)[4], 
                  : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ uint32_t ex2h2(uint32_t x)
+{
+    uint32_t r;
+    asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(x));
+    return r;
+}
+__device__ __forceinline__ float ex2f(float x)
+{
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void ldsm_x2_t(uint32_t (&r)[2], const void *p)
+{
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+}
 __device__ __forceinline__ float2 u2f(uint32_t u) { return __half22float2(*reinterpret_cast<const half2 *>(&u)); }
 __device__ __forceinline__ void cp16(void *s, const void *g)
 {
@@ -54,7 +71,7 @@ constexpr int BQ = 128, BK = 64, VP = 40;  // queries per CTA (4 warps x 32 rows
 
 struct LaneP {
     const half *qkv;
-    int sq, qo, ko, vo, hqk, hv;
+    int sq, qo, ko, vo, hqk, hv, ho;
     int H, W, heads, ws, shift, nwx, nwin, nqb, T;
     const half *qlane, *klane;
     const int *tiles;
@@ -81,8 +98,10 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
     extern __shared__ __align__(16) unsigned char smraw[];
     half *sk = reinterpret_cast<half *>(smraw);  // [2][BK][KP]
     half *sv = sk + 2 * BK * KP;                 // [2][BK][VP]
-    half *sq = sv + 2 * BK * VP;                 // [BQ][KP]
-    int *spx = reinterpret_cast<int *>(sq + BQ * KP);  // [2][BK]: pixel of each key row of a block
+    // QAL: the queries sit in the V buffers until they are in registers (one CTA more per SM)
+    constexpr bool QAL = MODE != 1 && BQ * KP <= 2 * BK * VP;
+    half *sq = QAL ? sv : sv + 2 * BK * VP;      // [BQ][KP]
+    int *spx = reinterpret_cast<int *>(sv + 2 * BK * VP + (QAL ? 0 : BQ * KP));  // [2][BK]: pixel of each key row of a block
     __shared__ int stile[4];
     __shared__ float sred[4][4];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -158,11 +177,12 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
         return mref(y0 + t / ws, p.H) * p.W + mref(x0 + t % ws, p.W);
     };
     const int nkb = MODE == 0 ? p.T / BK : MODE == 1 ? 2 : 16;
-    auto load_kv = [&](int kb, int buf) {
+    auto load_kv = [&](int kb, int buf, int part = 0) {  // part 0: K and V, 1: K, 2: V
         half *dk = sk + buf * BK * KP, *dv = sv + buf * BK * VP;
         const int *px = spx + buf * BK;
-        for (int i = tid; i < BK * (QCH + 4); i += 128) {
-            const int r = i / (QCH + 4), c = i % (QCH + 4);
+        const int c0 = part == 2 ? QCH : 0, nc = part == 0 ? QCH + 4 : part == 1 ? QCH : 4;
+        for (int i = tid; i < BK * nc; i += 128) {
+            const int r = i / nc, c = c0 + i % nc;
             const half *row = p.qkv + (size_t)px[r] * p.sq;
             if (c < CC) {
                 cp16(dk + r * KP + c * 8, row + kc0 + c * 8);
@@ -190,12 +210,36 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
             }
         }
     };
-    if (tid < BK) {
+    // V's pad columns 32..39 hold ones: the PV product's extra n8 tile is P's row sums (the queries, aliased
+    // there, take columns 0..KP-1: set after they are in registers)
+    auto ones = [&] {
+        for (int i = tid; i < 2 * BK; i += 128) *reinterpret_cast<uint4 *>(sv + i * VP + 32) = make_uint4(0x3c003c00u, 0x3c003c00u, 0x3c003c00u, 0x3c003c00u);
+    };
+    if (!QAL) ones();
+    if (MODE == 1) {
+        spx[tid] = kpix(tid >> 6, tid & 63);
+    } else if (tid < BK) {
         spx[tid] = kpix(0, tid);
         if (nkb > 1) spx[BK + tid] = kpix(1, tid);
     }
     __syncthreads();  // spx
-    // the queries and the first key block (both of MODE 1's) in one wait
+    if (MODE == 1) {
+        // both windows' tokens are the queries and the keys: per token, q, its lane, k, its lane, v (12 chunks)
+        constexpr int NC = CC + 1 + CC + 1 + 4;
+        for (int i = tid; i < BQ * NC; i += 128) {
+            const int r = i / NC, c = i % NC;
+            const half *row = p.qkv + (size_t)spx[r] * p.sq;
+            // one copy, its ends picked without branches
+            const bool isq = c <= CC, isv = c >= 2 * CC + 2, lanec = c == CC || c == 2 * CC + 1;
+            const int cc = isq ? c : isv ? c - 2 * CC - 2 : c - CC - 1;  // chunk within its part
+            const half *src = lanec ? (isq ? qtab : ktab) + (size_t)(r & 63) * 8 : row + (isq ? qc : isv ? vc : kc0) + cc * 8;
+            half *dst = (isv ? sv + r * VP : (isq ? sq : sk) + r * KP) + cc * 8;
+            cp16(dst, src);
+        }
+        cp_commit();
+    }
+    // the queries and the first key block in one wait
+    if (MODE != 1)
     for (int i = tid; i < BQ * QCH; i += 128) {
         const int r = i / QCH, c = i % QCH;
         int t, y, x;
@@ -203,13 +247,24 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
         const size_t px = (size_t)mref(y, p.H) * p.W + mref(x, p.W);
         cp16(sq + r * KP + c * 8, c < CC ? p.qkv + px * p.sq + qc + c * 8 : qtab + (size_t)t * 8);
     }
-    load_kv(0, 0);
-    cp_commit();
-    if (MODE == 1) {  // both windows' keys at once: each warp pair works on its own
-        load_kv(1, 1);
+    uint32_t qa[2][KC][4];
+    if (QAL) {
+        load_kv(0, 0, 1);
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int kc = 0; kc < KC; kc++) ldsm_x4(qa[mt][kc], sq + (warp * 32 + mt * 16 + (lane & 15)) * KP + kc * 16 + (lane >> 4) * 8);
+        __syncthreads();  // every warp has its queries: the V buffers take values now
+        ones();
+        load_kv(0, 0, 2);
+        cp_commit();
+    } else if (MODE != 1) {
+        load_kv(0, 0);
         cp_commit();
     }
-    uint32_t qa[2][KC][4];
     float o[2][4][4], mrow[2][2], lrow[2][2], lsl[2][2][4];
 #pragma unroll
     for (int mt = 0; mt < 2; mt++) {
@@ -233,7 +288,7 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
             cp_wait<1>();
         __syncthreads();
         if (MODE != 1 && tid < BK && kbi + 2 < nkb) spx[buf * BK + tid] = kpix(kbi + 2, tid);
-        if (kbi == 0)
+        if (!QAL && kbi == 0)
 #pragma unroll
             for (int mt = 0; mt < 2; mt++)
 #pragma unroll
@@ -258,60 +313,47 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
                         mma16(s16[mt][2 * np + 1], qa[mt][kc], b[2], b[3]);
                     }
                 }
-            const int slot = kbi >> 2;
             uint32_t pa[2][4][4];  // P (fp16) as the A fragments of the PV product, by 16-key step
+            float al[2][2];
 #pragma unroll
             for (int mt = 0; mt < 2; mt++) {
-                float mx[2] = {mrow[mt][0], mrow[mt][1]};
+                // row maxima in half2 (rows g, g + 8 of the m-tile), then exp2(s - max) two at a time in fp16
+                half2 m0 = *reinterpret_cast<const half2 *>(&s16[mt][0][0]), m1 = *reinterpret_cast<const half2 *>(&s16[mt][0][1]);
 #pragma unroll
-                for (int n = 0; n < 8; n++) {
-                    const float2 u = u2f(s16[mt][n][0]), v = u2f(s16[mt][n][1]);
-                    mx[0] = fmaxf(mx[0], fmaxf(u.x, u.y));
-                    mx[1] = fmaxf(mx[1], fmaxf(v.x, v.y));
+                for (int n = 1; n < 8; n++) {
+                    m0 = __hmax2(m0, *reinterpret_cast<const half2 *>(&s16[mt][n][0]));
+                    m1 = __hmax2(m1, *reinterpret_cast<const half2 *>(&s16[mt][n][1]));
                 }
+                float mx[2] = {fmaxf(__low2float(m0), __high2float(m0)), fmaxf(__low2float(m1), __high2float(m1))};
 #pragma unroll
                 for (int i = 0; i < 2; i++) {
                     mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
-                    mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                    mx[i] = fmaxf(fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2)), mrow[mt][i]);
+                    al[mt][i] = ex2f(mrow[mt][i] - mx[i]);
+                    mrow[mt][i] = mx[i];
                 }
-                const float al0 = exp2f(mrow[mt][0] - mx[0]), al1 = exp2f(mrow[mt][1] - mx[1]);
-                mrow[mt][0] = mx[0];
-                mrow[mt][1] = mx[1];
-                float ls0 = 0.f, ls1 = 0.f;
 #pragma unroll
                 for (int n = 0; n < 8; n++) {
                     const float2 u = u2f(s16[mt][n][0]), v = u2f(s16[mt][n][1]);
-                    const float e0 = exp2f(u.x - mx[0]), e1 = exp2f(u.y - mx[0]), e2 = exp2f(v.x - mx[1]), e3 = exp2f(v.y - mx[1]);
-                    ls0 += e0 + e1;
-                    ls1 += e2 + e3;
-                    pa[mt][n >> 1][(n & 1) * 2] = h2u(__floats2half2_rn(e0, e1));
-                    pa[mt][n >> 1][(n & 1) * 2 + 1] = h2u(__floats2half2_rn(e2, e3));
-                }
-                lrow[mt][0] = lrow[mt][0] * al0 + ls0;
-                lrow[mt][1] = lrow[mt][1] * al1 + ls1;
-                if (track) {
-#pragma unroll
-                    for (int sl = 0; sl < 4; sl++) {
-                        lsl[mt][0][sl] = lsl[mt][0][sl] * al0 + (sl == slot ? ls0 : 0.f);
-                        lsl[mt][1][sl] = lsl[mt][1][sl] * al1 + (sl == slot ? ls1 : 0.f);
-                    }
+                    pa[mt][n >> 1][(n & 1) * 2] = h2u(__floats2half2_rn(ex2f(u.x - mx[0]), ex2f(u.y - mx[0])));
+                    pa[mt][n >> 1][(n & 1) * 2 + 1] = h2u(__floats2half2_rn(ex2f(v.x - mx[1]), ex2f(v.y - mx[1])));
                 }
 #pragma unroll
                 for (int n = 0; n < 4; n++) {
-                    o[mt][n][0] *= al0;
-                    o[mt][n][1] *= al0;
-                    o[mt][n][2] *= al1;
-                    o[mt][n][3] *= al1;
+                    o[mt][n][0] *= al[mt][0];
+                    o[mt][n][1] *= al[mt][0];
+                    o[mt][n][2] *= al[mt][1];
+                    o[mt][n][3] *= al[mt][1];
                 }
             }
-            // O += P V: the block's 64 keys summed in fp16, added to the fp32 output
-            uint32_t pv[2][4][2];
+            // O += P V and the row sums (V's ones tile): the block's 64 keys summed in fp16, added in fp32
+            uint32_t pv[2][5][2];
 #pragma unroll
             for (int mt = 0; mt < 2; mt++)
 #pragma unroll
-                for (int n = 0; n < 4; n++) pv[mt][n][0] = pv[mt][n][1] = 0u;
+                for (int n = 0; n < 5; n++) pv[mt][n][0] = pv[mt][n][1] = 0u;
 #pragma unroll
-            for (int j = 0; j < 4; j++)
+            for (int j = 0; j < 4; j++) {
 #pragma unroll
                 for (int dp = 0; dp < 2; dp++) {
                     uint32_t b[4];
@@ -322,8 +364,14 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
                         mma16(pv[mt][2 * dp + 1], pa[mt][j], b[2], b[3]);
                     }
                 }
+                uint32_t b1[2];
+                ldsm_x2_t(b1, cv + (j * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * VP + 32);
 #pragma unroll
-            for (int mt = 0; mt < 2; mt++)
+                for (int mt = 0; mt < 2; mt++) mma16(pv[mt][4], pa[mt][j], b1[0], b1[1]);
+            }
+            const int slot = kbi >> 2;
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
 #pragma unroll
                 for (int n = 0; n < 4; n++) {
                     const float2 u = u2f(pv[mt][n][0]), v = u2f(pv[mt][n][1]);
@@ -332,6 +380,19 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
                     o[mt][n][2] += v.x;
                     o[mt][n][3] += v.y;
                 }
+                // the row sums, every lane (all 8 ones columns hold them); quad-reduced later, so a quarter each
+                const float ls0 = __low2float(*reinterpret_cast<const half2 *>(&pv[mt][4][0])) * 0.25f;
+                const float ls1 = __low2float(*reinterpret_cast<const half2 *>(&pv[mt][4][1])) * 0.25f;
+                lrow[mt][0] = lrow[mt][0] * al[mt][0] + ls0;
+                lrow[mt][1] = lrow[mt][1] * al[mt][1] + ls1;
+                if (track) {
+#pragma unroll
+                    for (int sl = 0; sl < 4; sl++) {
+                        lsl[mt][0][sl] = lsl[mt][0][sl] * al[mt][0] + (sl == slot ? ls0 : 0.f);
+                        lsl[mt][1][sl] = lsl[mt][1][sl] * al[mt][1] + (sl == slot ? ls1 : 0.f);
+                    }
+                }
+            }
         }
         __syncthreads();  // every warp is done with buf before the next iteration loads into it
     }
@@ -364,11 +425,11 @@ __global__ void __launch_bounds__(128) k_laneattn(LaneP p)
                 const int d = n * 8 + tq * 2;
                 float v0 = o[mt][n][2 * hh] * inv, v1 = o[mt][n][2 * hh + 1] * inv;
                 if (p.gate) {
-                    const float2 gl = __half22float2(*reinterpret_cast<const half2 *>(p.gate + px * p.sg + p.go + h * p.hv + d));
+                    const float2 gl = __half22float2(*reinterpret_cast<const half2 *>(p.gate + px * p.sg + p.go + h * p.ho + d));
                     v0 *= 1.f / (1.f + __expf(-gl.x));
                     v1 *= 1.f / (1.f + __expf(-gl.y));
                 }
-                *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.hv + d) = __floats2half2_rn(v0, v1);
+                *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.ho + d) = __floats2half2_rn(v0, v1);
             }
         }
     if (track) {
@@ -477,7 +538,7 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
 {
     const bool tile = a.tiles != nullptr;
     if ((a.cd != 8 && a.cd != 24) || a.heads < 1 || a.H < 1 || a.W < 1 || a.sq % 8 || a.qo % 8 || a.ko % 8 || a.vo % 8 || a.hqk % 8 ||
-        a.hv % 8 || a.so % 2 || a.oo % 2 || (a.gate && (a.sg % 2 || a.go % 2)) || (uintptr_t)a.qkv % 16 || (uintptr_t)a.qlane % 16 || !a.out)
+        a.hv % 8 || a.ho % 2 || a.so % 2 || a.oo % 2 || (a.gate && (a.sg % 2 || a.go % 2)) || (uintptr_t)a.qkv % 16 || (uintptr_t)a.qlane % 16 || !a.out)
         return cudaErrorInvalidValue;
     LaneP p{};
     p.qkv = (const half *)a.qkv;
@@ -487,6 +548,7 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
     p.vo = a.vo;
     p.hqk = a.hqk;
     p.hv = a.hv;
+    p.ho = a.ho ? a.ho : a.hv;
     p.H = a.H;
     p.W = a.W;
     p.heads = a.heads;
@@ -534,7 +596,8 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
         }
     }
     auto launch = [&](auto kern, int kp) -> cudaError_t {
-        const int smem = (2 * BK * kp + 2 * BK * VP + BQ * kp) * 2 + 2 * BK * 4;
+        const bool qal = mode != 1 && BQ * kp <= 2 * BK * VP;
+        const int smem = (2 * BK * kp + 2 * BK * VP + (qal ? 0 : BQ * kp)) * 2 + 2 * BK * 4;
         kern<<<grid, 128, smem, s>>>(p);
         return cudaGetLastError();
     };

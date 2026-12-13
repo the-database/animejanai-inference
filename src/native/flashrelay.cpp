@@ -161,15 +161,19 @@ struct Loader {
     }
     // nn.Linear [N][K] (+ bias) as GEMM weights [K][N]; colscale per output column
     // tb: a tblk operand (permuted for its fragment I/O)
-    TMat *lin(const std::string &n, int K, int N, bool bias, const std::vector<float> *colscale = nullptr, float scale = 1.f, bool tb = false)
+    // omap: output column order (new -> old), or the model's
+    TMat *lin(const std::string &n, int K, int N, bool bias, const std::vector<float> *colscale = nullptr, float scale = 1.f, bool tb = false,
+              const std::vector<int> *omap = nullptr)
     {
-        std::vector<float> w, b;
-        if (!get(n + ".weight", {N, K}, &w) || (bias && !get(n + ".bias", {N}, &b))) return nullptr;
+        std::vector<float> w, b0, b;
+        if (!get(n + ".weight", {N, K}, &w) || (bias && !get(n + ".bias", {N}, &b0))) return nullptr;
         std::vector<float> t((size_t)K * N);
+        if (bias) b.resize(N);
         for (int o = 0; o < N; o++) {
-            const float sc = (colscale ? (*colscale)[o] : 1.f) * scale;
-            for (int k = 0; k < K; k++) t[(size_t)k * N + o] = w[(size_t)o * K + k] * sc;
-            if (bias) b[o] *= sc;
+            const int src = omap ? (*omap)[o] : o;
+            const float sc = (colscale ? (*colscale)[src] : 1.f) * scale;
+            for (int k = 0; k < K; k++) t[(size_t)k * N + o] = w[(size_t)src * K + k] * sc;
+            if (bias) b[o] = b0[src] * sc;
         }
         if (tb && !tblk_permute(t.data(), bias ? b.data() : nullptr, K, N)) return nullptr;
         return r.mat(t, bias ? &b : nullptr, K, N);
@@ -254,7 +258,13 @@ struct Loader {
         std::vector<float> cs(QS, 1.f);
         const float qs = kLog2e / std::sqrt(24.f);
         for (int i = 0; i < 96; i++) cs[i] = qs;
-        if (!ln(P + "norm1", &b->n1) || !ln(P + "norm2", &b->n2) || !ln(P + "ffn.norm_g", &b->ng) || !(b->qkvg = lin(P + "qkvg", C, QS, true, &cs, 1.f, true)) ||
+        // qkvg's columns by head, [q 24 | k 24 | v 32] at 80 h (each head's run sector-aligned for the
+        // attention's loads), then the gates as the model has them
+        std::vector<int> om(QS);
+        for (int hh = 0; hh < 4; hh++)
+            for (int i = 0; i < 80; i++) om[80 * hh + i] = i < 24 ? 24 * hh + i : i < 48 ? 96 + 24 * hh + i - 24 : 192 + 32 * hh + i - 48;
+        for (int i = 320; i < QS; i++) om[i] = i;
+        if (!ln(P + "norm1", &b->n1) || !ln(P + "norm2", &b->n2) || !ln(P + "ffn.norm_g", &b->ng) || !(b->qkvg = lin(P + "qkvg", C, QS, true, &cs, 1.f, true, &om)) ||
             !(b->proj = lin(P + "proj", C, C, true, nullptr, 1.f, true)) || !(b->fc1 = lin(P + "ffn.fc1", C, 2 * C, true, nullptr, 1.f, true)) || !(b->fc2 = lin(P + "ffn.fc2", C, C, true)) ||
             !dw(P + "ffn.dw", C, &b->dw, &b->dwb) || !lanes(P + "near_pos", sp.nn, 8, &b->nq, &b->nk, nullptr))
             return false;
@@ -543,19 +553,19 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         }
         pr.mark(P_QKV);
         TLaneAttn t;
-        t.qkv = QKVG; t.sq = QS; t.hqk = 24; t.hv = 32; t.cd = 24; t.H = h; t.W = w; t.out = O; t.so = C;
-        t.qo = 0; t.ko = 96; t.vo = 192; t.go = 320; t.oo = 0; t.heads = b.nn; t.ws = 8; t.shift = b.nshift; t.qlane = b.nq; t.klane = b.nk;
+        t.qkv = QKVG; t.sq = QS; t.hqk = 80; t.hv = 80; t.ho = 32; t.cd = 24; t.H = h; t.W = w; t.out = O; t.so = C;
+        t.qo = 0; t.ko = 24; t.vo = 48; t.go = 320; t.oo = 0; t.heads = b.nn; t.ws = 8; t.shift = b.nshift; t.qlane = b.nq; t.klane = b.nk;
         CK(tlaneattn(t, s));
         const int nf = 4 - b.nn;
         if (nf) {
-            t.qo = b.nn * 24; t.ko = 96 + b.nn * 24; t.vo = 192 + b.nn * 32; t.go = 320 + b.nn * 32; t.oo = b.nn * 32; t.heads = nf;
+            t.qo = b.nn * 80; t.ko = b.nn * 80 + 24; t.vo = b.nn * 80 + 48; t.go = 320 + b.nn * 32; t.oo = b.nn * 32; t.heads = nf;
             t.qlane = b.fq;
             if (b.role == STD) {
                 t.ws = 32; t.shift = b.fshift; t.klane = b.fk;
             } else {
                 t.klane = nullptr; t.kfreq = b.ffreq;
                 if (b.role == SEED || b.role == EXPLORE) {
-                    CK(tile_desc(QKVG, QS, t.qo, t.ko, 24, 24, nf, h, w, DQ, DK, s));
+                    CK(tile_desc(QKVG, QS, t.qo, t.ko, 80, 24, nf, h, w, DQ, DK, s));
                     int *ids = b.role == SEED ? IDS_SEED : IDS_EXP;
                     CK(tile_route(DQ, DK, 24, nf, h, w, b.role == EXPLORE, IDS_SEED, MASS, b.role == SEED ? 0.12f : 0.04f, ids, s));
                     cur_ids = ids;

@@ -30,7 +30,8 @@ struct TLaneAttn {
     const void *qkv = nullptr;  // tokens [H][W][sq] fp16
     int sq = 0;
     int qo = 0, ko = 0, vo = 0;  // columns of the launch's first head: q content, k content, v (16-byte aligned)
-    int hqk = 0, hv = 0;         // column step per head: q / k, and v / gate / out
+    int hqk = 0, hv = 0;         // column step per head: q / k, and v
+    int ho = 0;                  // column step per head of the gate and the output (0: hv)
     int cd = 0;                  // content dims per head: 8 or 24
     int heads = 0, H = 0, W = 0;
     // window mode (tiles == null)
@@ -41,9 +42,9 @@ struct TLaneAttn {
     const int *tiles = nullptr;    // [heads][nt][4] tile indices (row-major over the ceil(H/16) x ceil(W/16) grid)
     const float *kfreq = nullptr;  // [heads][4][2] (fy, fx)
     float *mass = nullptr;         // [heads][nt][4], accumulated into (zeroed by the caller), or null
-    const void *gate = nullptr;    // gate logits [H][W][sg] fp16 at column go + h * hv, or null
+    const void *gate = nullptr;    // gate logits [H][W][sg] fp16 at column go + h * ho, or null
     int sg = 0, go = 0;
-    void *out = nullptr;  // [H][W][so] fp16 at column oo + h * hv
+    void *out = nullptr;  // [H][W][so] fp16 at column oo + h * ho
     int so = 0, oo = 0;
 };
 cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s);
