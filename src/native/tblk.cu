@@ -94,7 +94,7 @@ __device__ __forceinline__ float quad_sum(float v)
 // LayerNorm of rows g (a[.][0], a[.][2]) and g + 8 (a[.][1], a[.][3]) over the first C of KT * 16 channels,
 // in place in the fragments.
 template <int KT>
-__device__ __forceinline__ void ln_frag(uint32_t (&a)[KT][4], int C, const float *lg, const float *lb, float eps, int t)
+__device__ __forceinline__ void ln_frag(uint32_t (&a)[KT][4], int C, const float *lg, const float *lb, float eps, int t)  // lg, lb: shared, KT * 16 (zero past C)
 {
     float s0 = 0.f, s1 = 0.f;
 #pragma unroll
@@ -122,11 +122,10 @@ __device__ __forceinline__ void ln_frag(uint32_t (&a)[KT][4], int C, const float
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             const int c = 32 * (k >> 1) + 8 * t + 2 * ((k & 1) * 2 + h);
-            const float g0 = c < C ? lg[c] : 0.f, g1 = c + 1 < C ? lg[c + 1] : 0.f;
-            const float b0 = c < C ? lb[c] : 0.f, b1 = c + 1 < C ? lb[c + 1] : 0.f;
+            const float2 gg = *reinterpret_cast<const float2 *>(lg + c), bb = *reinterpret_cast<const float2 *>(lb + c);
             const float2 p = unpack2(a[k][h * 2]), r = unpack2(a[k][h * 2 + 1]);
-            a[k][h * 2] = pack2((p.x - m0) * i0 * g0 + b0, (p.y - m0) * i0 * g1 + b1);
-            a[k][h * 2 + 1] = pack2((r.x - m1) * i1 * g0 + b0, (r.y - m1) * i1 * g1 + b1);
+            a[k][h * 2] = pack2((p.x - m0) * i0 * gg.x + bb.x, (p.y - m0) * i0 * gg.y + bb.y);
+            a[k][h * 2 + 1] = pack2((r.x - m1) * i1 * gg.x + bb.x, (r.y - m1) * i1 * gg.y + bb.y);
         }
 }
 
@@ -169,7 +168,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
     constexpr int CH = KT * 128, N1 = PRE ? KT / 4 : 0, NCH = N1 + NC2;  // uint4 per chunk; chunks
     constexpr int NB2 = NC2 * 64, NB1 = PRE ? KT * 16 : 0, NOL = NH * 64;
     extern __shared__ __align__(16) uint4 smb[];
-    float *sb2 = reinterpret_cast<float *>(smb + 2 * CH), *sb1 = sb2 + NB2, *sog = sb1 + NB1, *sob = sog + NOL;
+    float *sb2 = reinterpret_cast<float *>(smb + 2 * CH), *sb1 = sb2 + NB2, *sog = sb1 + NB1, *sob = sog + NOL, *slg = sob + NOL, *slb = slg + KT * 16;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
     const bool v0 = r0 < p.M, v1 = r1 < p.M;
@@ -186,6 +185,8 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
         for (int i = tid; i < NB1; i += 256) sb1[i] = p.b1[i];
     if (NH)
         for (int i = tid; i < NOL; i += 256) sog[i] = p.og[i], sob[i] = p.ob[i];
+    if (p.lg)
+        for (int i = tid; i < KT * 16; i += 256) slg[i] = i < p.C ? p.lg[i] : 0.f, slb[i] = i < p.C ? p.lb[i] : 0.f;
     uint32_t a[KT][4];
     {
         const half *src = PRE ? p.a1 : p.x;
@@ -221,7 +222,10 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
                 xr[(4 * m + q) % (PRE ? KT * 2 : 1)][1] = comp(u1, q);
             }
         }
-    if (!PRE && p.lg) ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
+    if (!PRE && p.lg) {
+        __syncthreads();  // slg, slb
+        ln_frag<KT>(a, p.C, slg, slb, p.eps, t);
+    }
     Acc<A16> z[PRE ? KT * 2 : 1];  // the pre-GEMM's output, n8 tile by n8 tile
     uint32_t h[NH ? NH * 8 : 1][2];  // the held output chunks (fp16 pairs, rows g and g + 8)
 #pragma unroll
@@ -247,7 +251,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
                 if (v0) st128(p.xo + (size_t)r0 * p.sx + 32 * m + 8 * t, a[2 * m][0], a[2 * m][2], a[2 * m + 1][0], a[2 * m + 1][2]);
                 if (v1) st128(p.xo + (size_t)r1 * p.sx + 32 * m + 8 * t, a[2 * m][1], a[2 * m][3], a[2 * m + 1][1], a[2 * m + 1][3]);
             }
-            ln_frag<KT>(a, p.C, p.lg, p.lb, p.eps, t);
+            ln_frag<KT>(a, p.C, slg, slb, p.eps, t);
         }
         Acc<A16> acc[8];
 #pragma unroll
@@ -344,7 +348,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16>
 cudaError_t launch(const BlkP &p, cudaStream_t s)
 {
-    constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64) * 4;
+    constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64 + 2 * KT * 16) * 4;
     static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     if (attr != cudaSuccess) return attr;
     k_blk<KT, PRE, NC2, NH, ACT, A16><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
