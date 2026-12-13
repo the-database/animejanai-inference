@@ -1931,6 +1931,153 @@ __global__ void __launch_bounds__(512, 2) k_dwmm_fr2(DwmmP p)
 }
 
 
+// k_dwmm_fr2 on a tile of TH rows by 128 / TH columns (less halo than 2 x 64): the gate rows in the two slots too
+// k_dwmm_fr with 512 threads (two CTAs an SM, 64 registers): per 16-channel chunk the 16 warps first compute
+// the depthwise conv of the CTA's 128 tokens into a shared A tile (a thread: a token, 4 channels), then each
+// warp multiplies 16 tokens by half of the 128 output columns (32 fp32 sums instead of 64).
+template <int TH>
+__global__ void __launch_bounds__(512, 2) k_dwmm_fr4(DwmmP p)
+{
+#if TFM_OK
+    constexpr int TW = 128 / TH, CW = FR_CW, CT = FR_CT, CB = FR_CB, CHALO = (TH + 2) * (TW + 2) * 2, CM = FR_CM, CH = CW + CT + CB + CHALO + CM, NT = 512;
+    extern __shared__ __align__(16) uint4 smw[];
+    half *sA = reinterpret_cast<half *>(smw + 2 * CH);  // [128][FR2_AS]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const int xb = p.W / TW, y0 = (int)blockIdx.x / xb * TH, x0 = (int)blockIdx.x % xb * TW;
+    // a chunk's pieces (weights, depthwise taps and bias, the halo, the gate half) are the same 16-byte slots for
+    // every chunk, at a fixed step per chunk: each thread's (at most 3) are set up once (dwc == 16 nh: no tails)
+    // slots tid and tid + 512 here; tid + 1024 (gate-half rows, tid < 56) computed per chunk
+    static_assert(CH <= 2 * NT, "the slots' regions");
+    const char *ls[2];
+    int lpk[2];  // the step per chunk | bytes << 16 (16, or 0: a zero fill)
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int i = tid + k * NT;
+        ls[k] = reinterpret_cast<const char *>(p.in);
+        lpk[k] = 0;
+        if (i < CW) {
+            ls[k] = reinterpret_cast<const char *>(p.w + i);
+            lpk[k] = 8 * 32 * 16 | 16 << 16;
+        } else if (i < CW + CT) {
+            ls[k] = reinterpret_cast<const char *>(p.dwt) + (i - CW) * 16;
+            lpk[k] = 576 | 16 << 16;
+        } else if (i < CW + CT + CB) {
+            ls[k] = reinterpret_cast<const char *>(p.dwb) + (i - CW - CT) * 16;
+            lpk[k] = 64 | 16 << 16;
+        } else if (i < CW + CT + CB + CHALO) {
+            const int e = i - CW - CT - CB, t = e >> 1, hf = e & 1, xx = x0 - 1 + t % (TW + 2), yy = y0 - 1 + t / (TW + 2);
+            if (yy >= 0 && yy < p.H && xx >= 0 && xx < p.W) {
+                ls[k] = reinterpret_cast<const char *>(p.in + ((size_t)yy * p.W + xx) * p.sin + hf * 8);
+                lpk[k] = 32 | 16 << 16;
+            }
+        } else if (i < CH) {
+            const int e = i - CW - CT - CB - CHALO, t = e >> 1, hf = e & 1, yy = y0 + t / TW;
+            if (yy < p.H) {
+                ls[k] = reinterpret_cast<const char *>(p.mul + ((size_t)yy * p.W + x0 + t % TW) * p.smul + hf * 8);
+                lpk[k] = 32 | 16 << 16;
+            }
+        }
+    }
+    auto load = [&](int c, int st) {
+        if (c < p.nh) {
+            uint4 *base = smw + (size_t)st * CH + tid;
+#pragma unroll
+            for (int k = 0; k < 2; k++)
+                if (tid + k * NT < CH) cp16(base + k * NT, ls[k] + c * (lpk[k] & 0xffff), lpk[k] >> 16);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    load(0, 0);
+    float acc[8][4];
+#pragma unroll
+    for (int n = 0; n < 8; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) acc[n][e] = 0.f;
+    const int tg = warp >> 1, chh = warp & 1;            // the warp's 16 tokens and 64 columns
+    const int dt = tid >> 2, dq = (tid & 3) * 4, dry = dt / TW, dlt = dt % TW;  // the thread's dwconv token, channels
+    for (int c = 0; c < p.nh; c++) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();  // chunk c is in, and every warp is done with chunk c - 1's stage and A tile
+        load(c + 1, (c + 1) & 1);
+        const uint4 *sw = smw + (size_t)(c & 1) * CH;
+        const float *tw = reinterpret_cast<const float *>(sw + CW);
+        const float *tb = reinterpret_cast<const float *>(sw + CW + CT);
+        const half *halo = reinterpret_cast<const half *>(sw + CW + CT + CB);          // [TH + 2][TW + 2][16]
+        const half *gate = reinterpret_cast<const half *>(sw + CW + CT + CB + CHALO);  // [128][16]
+        {
+            // the depthwise conv in fp32 (fp16 pairs cost 0.5-1.5 dB), then times the gate half
+            float4 a = *reinterpret_cast<const float4 *>(tb + dq);
+#pragma unroll
+            for (int dy = 0; dy < 3; dy++)
+#pragma unroll
+                for (int dx = 0; dx < 3; dx++) {
+                    const uint2 v = *reinterpret_cast<const uint2 *>(halo + ((dry + dy) * (TW + 2) + dlt + dx) * 16 + dq);
+                    const float4 wt = *reinterpret_cast<const float4 *>(tw + (dy * 3 + dx) * 16 + dq);
+                    const float2 v0 = __half22float2(u2h(v.x)), v1 = __half22float2(u2h(v.y));
+                    a.x = fmaf(v0.x, wt.x, a.x);
+                    a.y = fmaf(v0.y, wt.y, a.y);
+                    a.z = fmaf(v1.x, wt.z, a.z);
+                    a.w = fmaf(v1.y, wt.w, a.w);
+                }
+            const uint2 m = *reinterpret_cast<const uint2 *>(gate + dt * 16 + dq);
+            const float2 m0 = __half22float2(u2h(m.x)), m1 = __half22float2(u2h(m.y));
+            *reinterpret_cast<uint2 *>(sA + dt * FR2_AS + dq) = make_uint2(h2u(__floats2half2_rn(a.x * m0.x, a.y * m0.y)), h2u(__floats2half2_rn(a.z * m1.x, a.w * m1.y)));
+        }
+        __syncthreads();
+        uint32_t pa[4];
+        ldsm_x4(pa, sA + (tg * 16 + (lane & 15)) * FR2_AS + (lane >> 4) * 8);
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const uint4 b = sw[(chh * 4 + n) * 32 + lane];
+            mma32(acc[2 * n], pa, b.x, b.y);
+            mma32(acc[2 * n + 1], pa, b.z, b.w);
+        }
+    }
+    // the output tile [128][128] fp16 in shared memory (16-byte chunks swizzled by row), the residual read from and
+    // the sums written to the same places, then stored in whole 16-byte chunks
+    constexpr int cpr = 16;  // 16-byte chunks per fp16 row of 128 columns
+    unsigned char *sres = reinterpret_cast<unsigned char *>(smw);
+    __syncthreads();  // every warp is done with the stages
+    if (p.add1) {
+        for (int i = tid; i < 128 * cpr; i += NT) {
+            const int lr = i / cpr, chn = i % cpr, yy = y0 + lr / TW;
+            if (yy < p.H)
+                cp16(sres + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16),
+                     reinterpret_cast<const char *>(p.add1) + ((size_t)yy * p.W + x0 + lr % TW) * p.s1 * 2 + chn * 16, 16);
+        }
+        cp_wait();
+        __syncthreads();
+    }
+#pragma unroll
+    for (int nn = 0; nn < 8; nn++) {
+        const int N = chh * 8 + nn, c = N * 8 + tq * 2;
+        const float2 bb = p.bias ? __ldg(reinterpret_cast<const float2 *>(p.bias + c)) : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int lr = tg * 16 + g + hh * 8;
+            half2 *e = reinterpret_cast<half2 *>(sres + lr * cpr * 16 + ((N ^ g) * 16) + tq * 4);
+            float v0 = acc[nn][2 * hh] + bb.x, v1 = acc[nn][2 * hh + 1] + bb.y;
+            if (p.add1) {
+                const float2 f = __half22float2(*e);
+                v0 += f.x;
+                v1 += f.y;
+            }
+            *e = __floats2half2_rn(v0, v1);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 128 * cpr; i += NT) {
+        const int lr = i / cpr, chn = i % cpr, yy = y0 + lr / TW;
+        if (yy < p.H)
+            *reinterpret_cast<uint4 *>(reinterpret_cast<half *>(p.out) + ((size_t)yy * p.W + x0 + lr % TW) * p.so + chn * 8) =
+                *reinterpret_cast<const uint4 *>(sres + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16));
+    }
+#else
+    __trap();
+#endif
+}
+
+
 // k_dwmm with its input LayerNorm'd per token as it is read (ln.st's statistics, rounded to fp16 as a stored
 // LayerNorm would be), zero outside the map and past ln.c channels. A kernel of its own, with its parameters
 // apart (more code or fields in k_dwmm change how every one of them compiles).
@@ -2635,7 +2782,23 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
             constexpr int sm2 = 2 * FR_CH * 16 + 128 * FR2_AS * 2;
             static const cudaError_t attr2 = cudaFuncSetAttribute(k_dwmm_fr2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2);
             if (attr2 != cudaSuccess) return attr2;
-            k_dwmm_fr2<<<(unsigned)((g.H + 1) / 2 * (g.W / 64)), 512, sm2, s>>>(p);
+            // AJI_FR_DWMM_T=2|4|8|16: the tile's rows (2: the 2 x 64 tile); default 16 x 8, a third less halo
+            static const int th = [] { const char *e = std::getenv("AJI_FR_DWMM_T"); return e ? std::atoi(e) : 16; }();
+            if (th == 2) {
+                k_dwmm_fr2<<<(unsigned)((g.H + 1) / 2 * (g.W / 64)), 512, sm2, s>>>(p);
+                return cudaGetLastError();
+            }
+            auto k4 = th == 4 ? k_dwmm_fr4<4> : th == 16 ? k_dwmm_fr4<16> : k_dwmm_fr4<8>;
+            const int tw = 128 / (th == 4 || th == 16 ? th : 8), tr = 128 / tw;
+            if (g.W % tw) return cudaErrorNotSupported;
+            static const cudaError_t attr4 = [&] {
+                cudaError_t e = cudaSuccess;
+                for (auto kk : {k_dwmm_fr4<4>, k_dwmm_fr4<8>, k_dwmm_fr4<16>})
+                    if (e == cudaSuccess) e = cudaFuncSetAttribute(kk, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2);
+                return e;
+            }();
+            if (attr4 != cudaSuccess) return attr4;
+            k4<<<(unsigned)((g.H + tr - 1) / tr * (g.W / tw)), 512, sm2, s>>>(p);
             return cudaGetLastError();
         }
         k<<<(unsigned)((g.H + 1) / 2 * (g.W / 64)), 256, sm, s>>>(p);
