@@ -133,26 +133,23 @@ static bool check_body_launches(const std::vector<cudaKernelNodeParams> &launche
     return true;
 }
 
-static bool check_gate_launches(const Plan &plan, const std::vector<cudaKernelNodeParams> &video,
-                                const std::vector<cudaKernelNodeParams> &plain, bool fused, bool expect_read_only)
+static bool check_hd_launches(const Plan &plan, const std::vector<cudaKernelNodeParams> &video,
+                                const std::vector<cudaKernelNodeParams> &plain, bool fused, bool expect_read_only, bool tma)
 {
     const size_t expected = plan.steps.size() - size_t(fused);
     if (video.size() != expected || plain.size() != expected) {
-        std::fprintf(stderr, "HD gate capture: expected %zu launches, got %zu video and %zu plain\n",
+        std::fprintf(stderr, "HD body capture: expected %zu launches, got %zu video and %zu plain\n",
                      expected, video.size(), plain.size());
         return false;
     }
-    // Each body step has one launch. Fusion replaces the last gate and the following projection
-    // with one kernel at the gate's index. The plain control has the same row order and fusion.
+    // Both runs use the same row order and fusion. Only video selects TMA, which
+    // replaces every body convolution, including the fused gate at the last index.
     for (size_t i = 1; i + 2 < plan.steps.size(); ++i) {
-        if (plan.steps[i].gate != int(Gate::Tanh1x1)) continue;
-        const bool differs_from_plain = video[i].func != plain[i].func;
-        if (differs_from_plain != expect_read_only) {
-            const bool fused_gate = fused && i + 3 == plan.steps.size();
-            std::fprintf(stderr, "HD 64-channel %s at step %zu: expected %s, %s the plain kernel\n",
-                         fused_gate ? "fused gate/projection" : "gate", i,
-                         expect_read_only ? "read-only residual" : "plain residual",
-                         differs_from_plain ? "differed from" : "matched");
+        const bool gate = plan.steps[i].gate == int(Gate::Tanh1x1);
+        const bool different = tma || (gate && expect_read_only);
+        if ((video[i].func != plain[i].func) != different) {
+            std::fprintf(stderr, "HD body step %zu: expected %s kernel relative to the plain control\n",
+                         i, different ? "a different" : "the same");
             return false;
         }
     }
@@ -286,8 +283,21 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
     if (hd) {
         const auto launches = capture_launches(*video, in, out);
         passed = check_body_launches(launches, h / plan.unshuffle, fp8, expect_tuning);
-        if (channels == 64 && !check_gate_launches(plan, launches, capture_launches(*candidate, in, out),
-                                                  fuse, separate_video && !fp8))
+        // The 961x541 feature map ends in partial rows and columns, including
+        // the 48-channel output with a 96-byte store box in 128-byte shared rows.
+        const char *tile = std::getenv("AJI_NATIVE_CONV_VARIANT");
+        bool tma = false;
+        if (!fp8 && current_cuda_sm() == 120 && !(tile && *tile) && !launches.empty()) {
+            cudaFuncAttributes attr{};
+            check_cuda(cudaFuncGetAttributes(&attr, launches.front().func));
+            tma = attr.ptxVersion == 120;  // A forced compute_80 PTX image uses the plain path.
+        }
+        if ((label.find("FP16 TMA") != std::string::npos) != tma) {
+            std::fprintf(stderr, "%s [%s]: unexpected TMA selection: %s\n", path, mode.c_str(), label.c_str());
+            passed = false;
+        }
+        if (!check_hd_launches(plan, launches, capture_launches(*candidate, in, out),
+                               fuse, separate_video && !fp8, tma))
             passed = false;
     }
     const int frames = fp8 ? 3 : 2;

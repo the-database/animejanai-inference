@@ -133,7 +133,7 @@ set_target_properties(aji_trt_common PROPERTIES
 
 # Native tensor-core kernels and their ONNX lowering/executor (src/native), linked into both
 # TensorRT backends (used with [global] native=on) and the native tests.
-add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
+add_library(aji_native OBJECT src/native/span_bulk.cu src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
     ${AJI_NATIVE_HOST_SOURCES} src/native/executor.cpp src/native/framenet.cpp)
 target_include_directories(aji_native PRIVATE src)
 target_link_libraries(aji_native PRIVATE CUDA::cudart)
@@ -143,14 +143,6 @@ target_link_libraries(aji_native PRIVATE CUDA::cudart)
 # full copy of every kernel (~1.3 MB).
 set(AJI_NATIVE_CUDA_ARCHITECTURES 80-real 86-real 89-real 120-real 80-virtual
     CACHE STRING "CUDA architectures for the native kernels (src/native)")
-option(AJI_EXPERIMENTAL_HD_TMA "Enable experimental SM120 FP16 HD tensor-map copies" OFF)
-if(AJI_EXPERIMENTAL_HD_TMA)
-    if(NOT "120-real" IN_LIST AJI_NATIVE_CUDA_ARCHITECTURES AND NOT "120" IN_LIST AJI_NATIVE_CUDA_ARCHITECTURES)
-        message(FATAL_ERROR "AJI_EXPERIMENTAL_HD_TMA requires native kernels built for SM120")
-    endif()
-    target_sources(aji_native PRIVATE src/native/span_bulk.cu)
-    target_compile_definitions(aji_native PRIVATE AJI_EXPERIMENTAL_HD_TMA)
-endif()
 set_target_properties(aji_native PROPERTIES
     CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}"
     POSITION_INDEPENDENT_CODE ON

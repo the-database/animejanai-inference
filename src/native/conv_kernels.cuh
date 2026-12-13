@@ -201,12 +201,8 @@ __global__ void __launch_bounds__(WARPS * 32) k_conv3x3(Params p)
         // SM120 can issue independent tap loads earlier without changing the MMA order.
         constexpr bool hd = __CUDA_ARCH__ == 1200 && IN == 0 && OUT == 0 && CINP == COUTP &&
                             WARPS == 4 && !std::is_same_v<Params, GateProjectParams>;
-#if defined(AJI_EXPERIMENTAL_HD_TMA)
         constexpr bool hd_tail = __CUDA_ARCH__ == 1200 && IN == 0 && OUT == 2 && COUTP == 48 &&
                                  WR == 2 && ((CINP == 48 && WARPS == 4) || (CINP == 64 && WARPS == 8));
-#else
-        constexpr bool hd_tail = false;
-#endif
         constexpr int taps = hd_tail || (hd && CINP == 48 && ACT == 1 && GATE == 0 && WR == 4) ? 9 :
                              hd && CINP == 64 && ((ACT == 1 && GATE == 0 && WR == 4) || (GATE == 2 && WR == 2)) ? 3 : 1;
 #pragma unroll taps

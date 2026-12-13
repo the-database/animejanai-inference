@@ -1,22 +1,19 @@
-// Optional SM120 HD frame path. Tensor maps move the FP16 halo, residual,
+// SM120 HD frame path. Tensor maps move the FP16 halo, residual,
 // projection inputs and output. The same FP16 MMA and activation helpers as
 // k_conv3x3 preserve the tap, channel and source accumulation order.
-#include "native/conv.h"
+#include "native/span_bulk.h"
+#include "native/device.h"
 #include "native/conv_kernels.cuh"
 
 #include <cuda.h>
+#include <cstdlib>
 #include <cstring>
 
 namespace ajinative {
 namespace {
 using namespace dev;
 
-// Passing the descriptor array first keeps their positions
-// aligned in the kernel parameter bank. MSVC cannot pass over-aligned structs
-// by value, so encode into aligned CUtensorMap objects and pass their bytes.
-struct SpanMap { uint64_t words[16]; };
-template<int N> struct MapSet { SpanMap item[N]; };
-static_assert(sizeof(SpanMap) == sizeof(CUtensorMap));
+static_assert(sizeof(SpanMaps::item[0]) == sizeof(CUtensorMap));
 
 #if __CUDA_ARCH__ == 1200
 // FP16 HD tiles only. A 128-byte swizzle permutes the eight channel groups
@@ -73,7 +70,7 @@ __device__ __forceinline__ void store_span_tile(half *tile, const void *map, int
 
 template<int C, int WR, bool GATED, bool REVERSE, bool PROJECT>
 __global__ void __launch_bounds__(128) k_span_bulk(
-    const __grid_constant__ MapSet<PROJECT ? 6 : GATED ? 3 : 2> maps, ConvParams p,
+    const __grid_constant__ SpanMaps maps, ConvParams p,
     const uint4 *project_w, const half2 *project_bias)
 {
 #if __CUDA_ARCH__ == 1200
@@ -221,57 +218,32 @@ __global__ void __launch_bounds__(128) k_span_bulk(
 #endif
 }
 
-cudaError_t encode_span_map(SpanMap &map, const half *data, int w, int h, int c, int width, int rows,
-                            int channels)
+// Resolve once through cudart so standalone tests do not need to link the driver.
+auto span_encoder()
 {
-    // Use the runtime's driver entry point so that standalone tests still link with cudart alone.
     static const auto encode = [] {
         void *fn = nullptr;
         if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault) != cudaSuccess)
             return decltype(&cuTensorMapEncodeTiled)(nullptr);
         return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(fn);
     }();
-    if (!encode) return cudaErrorNotSupported;
-    const cuuint64_t dim[] = {unsigned(c), unsigned(w), unsigned(h)};
-    const cuuint64_t strides[] = {2ull * c, 2ull * c * w};
-    const cuuint32_t box[] = {unsigned(channels), unsigned(width), unsigned(rows)}, step[] = {1, 1, 1};
-    alignas(128) CUtensorMap desc{};
-    const CUresult rc = encode(&desc, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half *>(data),
-                               dim, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                               CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    if (rc != CUDA_SUCCESS) return cudaErrorInvalidValue;
-    std::memcpy(&map, &desc, sizeof(map));
-    return cudaSuccess;
+    return encode;
 }
 
-template<int C, int WR, bool GATED, bool PROJECT = false>
-cudaError_t run_span_bulk(const dev::ConvParams &p, const Conv3x3 &op, cudaStream_t s,
-                          const ConcatConv1x1 *project = nullptr, const void *const *features = nullptr)
+constexpr int rows_per_warp(int channels, bool gated) { return channels == 48 && !gated ? 4 : 3; }
+
+template<int C, bool GATED, bool PROJECT = false>
+cudaError_t run_span_bulk(const SpanMaps &maps, const dev::ConvParams &p, const Conv3x3 &op, cudaStream_t s,
+                          const ConcatConv1x1 *project = nullptr)
 {
-    constexpr int rows = 4 * WR;
-    // Use one 128-byte shared row per pixel. Hardware zero-fills the halo
-    // and channels 48..63 for C == 48. Only C channels are stored.
+    constexpr int WR = rows_per_warp(C, GATED), rows = 4 * WR;
     constexpr int bytes = (rows + 2) * 18 * 64 * 2;
     static_assert(bytes >= rows * 16 * 64 * 2 && bytes <= 48 * 1024);
-    MapSet<PROJECT ? 6 : GATED ? 3 : 2> maps;
-    cudaError_t err = encode_span_map(maps.item[0], p.src, p.W, p.H, C, 18, rows + 2, 64);
-    if (err != cudaSuccess) return err;
-    err = encode_span_map(maps.item[1], p.dst, p.W, p.H, C, 16, rows, C);
-    if (err != cudaSuccess) return err;
-    if constexpr (GATED) {
-        err = encode_span_map(maps.item[2], p.resid, p.W, p.H, C, 16, rows, 64);
-        if (err != cudaSuccess) return err;
-    }
     const uint4 *weights = nullptr;
     const half2 *bias = nullptr;
     if constexpr (PROJECT) {
         weights = static_cast<const uint4 *>(project->w->frag);
         bias = static_cast<const half2 *>(project->w->bias);
-        for (int k = 0; k < 3; ++k) {
-            const half *src = static_cast<const half *>(features[k == 0 ? 0 : k + 1]);
-            err = encode_span_map(maps.item[3 + k], src, p.W, p.H, C, 16, rows, 64);
-            if (err != cudaSuccess) return err;
-        }
     }
     const dim3 grid((p.W + 15) / 16, (p.H + rows - 1) / rows);
     if (op.reverse_tile_rows)
@@ -283,38 +255,67 @@ cudaError_t run_span_bulk(const dev::ConvParams &p, const Conv3x3 &op, cudaStrea
 
 }  // namespace
 
-// A multi-arch build also contains compute_80 PTX. If the driver is
-// using that image on an SM120 device, the bulk kernels are unavailable.
 bool span_bulk_available()
 {
+    const char *tile = std::getenv("AJI_NATIVE_CONV_VARIANT");
+    if ((tile && *tile) || current_cuda_sm() != 120 || !span_encoder()) return false;
+    // A multi-arch build may be using its compute_80 PTX even on an SM120 device.
     cudaFuncAttributes attr{};
     return cudaFuncGetAttributes(&attr, k_span_bulk<64, 3, false, false, false>) == cudaSuccess &&
            attr.ptxVersion == 120;
 }
 
-cudaError_t span_bulk(const Conv3x3 &op, const Tensors &t, int h, int w, cudaStream_t stream,
-                      const ConcatConv1x1 *project, const void *const *maps)
+bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int h, int w,
+                       const void *const *features)
+{
+    const int c = op.cin;
+    const bool gated = op.gate == Gate::Tanh1x1;
+    const int rows = 4 * rows_per_warp(c, gated);
+    const cuuint64_t dim[] = {unsigned(c), unsigned(w), unsigned(h)};
+    const cuuint64_t strides[] = {2ull * c, 2ull * c * w};
+    const cuuint32_t step[] = {1, 1, 1};
+    const auto encode = span_encoder();
+    auto map = [&](int index, const void *base, int channels, int width, int height) {
+        const cuuint32_t box[] = {unsigned(channels), unsigned(width), unsigned(height)};
+        alignas(128) CUtensorMap desc{};
+        if (encode(&desc, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<void *>(base),
+                   dim, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                   CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+            return false;
+        std::memcpy(maps.item[index], &desc, sizeof(desc));
+        return true;
+    };
+    // CUDA Programming Guide, Asynchronous Data Copies, "Swizzling" (inner dimension):
+    // reserve the full 128-byte shared row even for a 96-byte box. The 48-channel
+    // loads zero-fill channels 48..63 and the store writes only the 48 real channels.
+    if (!map(0, t.src, 64, 18, rows + 2) || !map(1, t.dst, c, 16, rows)) return false;
+    if (gated && !map(2, t.resid, 64, 16, rows)) return false;
+    if (features)
+        for (int i = 0; i < 3; ++i)
+            if (!map(3 + i, features[i], 64, 16, rows)) return false;
+    return true;
+}
+
+cudaError_t span_bulk(const SpanMaps &maps, const Conv3x3 &op, int h, int w, cudaStream_t stream,
+                      const ConcatConv1x1 *project)
 {
     dev::ConvParams p{};
-    p.src = static_cast<const half *>(t.src);
-    p.dst = static_cast<half *>(t.dst);
     p.w = static_cast<const uint4 *>(op.w->frag);
     p.bias = static_cast<const half2 *>(op.w->bias);
     p.H = h;
     p.W = w;
     if (op.gate == Gate::None) {
-        if (op.cin == 64) return run_span_bulk<64, 3, false>(p, op, stream);
-        return run_span_bulk<48, 4, false>(p, op, stream);
+        if (op.cin == 64) return run_span_bulk<64, false>(maps, p, op, stream);
+        return run_span_bulk<48, false>(maps, p, op, stream);
     }
-    p.resid = static_cast<const half *>(t.resid);
     p.watt = static_cast<const uint4 *>(op.att->frag);
     p.batt = static_cast<const half2 *>(op.att->bias);
     if (project) {
-        if (op.cin == 64) return run_span_bulk<64, 3, true, true>(p, op, stream, project, maps);
-        return run_span_bulk<48, 3, true, true>(p, op, stream, project, maps);
+        if (op.cin == 64) return run_span_bulk<64, true, true>(maps, p, op, stream, project);
+        return run_span_bulk<48, true, true>(maps, p, op, stream, project);
     }
-    if (op.cin == 64) return run_span_bulk<64, 3, true>(p, op, stream);
-    return run_span_bulk<48, 3, true>(p, op, stream);
+    if (op.cin == 64) return run_span_bulk<64, true>(maps, p, op, stream);
+    return run_span_bulk<48, true>(maps, p, op, stream);
 }
 
 }  // namespace ajinative
