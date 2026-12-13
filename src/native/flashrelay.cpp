@@ -226,6 +226,15 @@ struct Loader {
             op->frag128 = upload16(g);
             op->frag_k = ipad;
             if (!op->frag128) return false;
+            // gconv's copy is only for AJI_FR_GCONV=1 (its bias stays: fr_conv128 reads it)
+            if (!std::getenv("AJI_FR_GCONV") && op->w->frag) {
+                const size_t fb = (size_t)9 * op->w->cin_pad * op->w->cout_pad * 2;
+                cudaFree(op->w->frag);
+                op->w->frag = nullptr;
+                op->w->device_bytes -= fb;
+                r.bytes -= fb;
+                r.weight_bytes -= fb;
+            }
         }
         return op->w != nullptr;
     }
@@ -475,12 +484,11 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->IDS_EXP = (int *)r.alloc(3 * nt * 4 * 4);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
     std::vector<std::pair<GOp *, GConvArgs>> ops;
-    for (int sz : {0, 1}) {
-        ops.clear();
-        const int ww = sz ? std::min(max_w, 64) : max_w, hh = sz ? std::min(max_h, 64) : max_h;
-        f->exec(nullptr, false, nullptr, false, ww, hh, s, &ops);
-        f->ws_floats = std::max(f->ws_floats, gworkspace_max(ops));
-    }
+    // gconv's split-K room for the size the net is built for (a smaller run whose split doesn't fit runs unsplit; sizing
+    // for 64 x 64 as well cost 9 MiB, 3% of the net at 640 x 480)
+    ops.clear();
+    f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
+    f->ws_floats = gworkspace_max(ops);
     if (f->ws_floats && !(f->wsp = (float *)r.alloc(f->ws_floats * 4))) return refuse(why, "out of GPU memory"), nullptr;
     ops.clear();
     f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
@@ -510,9 +518,11 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
                       bool a32 = true, bool frag = true) -> cudaError_t {
-        if (frag && op.frag128 && act == GAct::None && !no_c128 && !collect) {
+        if (frag && op.frag128 && act == GAct::None && !no_c128) {
+            // (planning: fr_conv128 refuses only misaligned strides or buffers, none of which this net has)
+            if (collect) return cudaSuccess;
             const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k);
-            if (e != cudaErrorNotSupported) return e;
+            if (e != cudaErrorNotSupported || !op.w->frag) return e;
         }
         GConvArgs a = ga(src, ss, hh, ww, dst, ds, hh, ww);
         a.acc32 = a32;
