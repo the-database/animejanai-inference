@@ -67,7 +67,9 @@ __global__ void k_pack(const half *xf, int Wp, int Hp, half *p00, half *p11)
     const int w = Wp / 2, h = Hp / 2, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= w * h) return;
     const int ti = i / w, tk = i % w;
-    __align__(16) half a[80], b[80];
+    // out channel c * 4 + q (q = dy * 2 + dx) of p00 reads xf channel sc(c) at (2ti + dy, 2tk + dx), p11 at one more
+    // down and right (clamped back by 2 past the end); sc: 0..2 then 16..31
+    uint32_t a[40], b[40];
 #pragma unroll
     for (int q = 0; q < 4; q++) {
         const int dy = q >> 1, dx = q & 1;
@@ -75,18 +77,27 @@ __global__ void k_pack(const half *xf, int Wp, int Hp, half *p00, half *p11)
         int Y1 = Y0 + 1, X1 = X0 + 1;
         if (Y1 >= Hp) Y1 = Hp - 2;
         if (X1 >= Wp) X1 = Wp - 2;
-        const half *r0 = xf + ((size_t)Y0 * Wp + X0) * 32, *r1 = xf + ((size_t)Y1 * Wp + X1) * 32;
+        const uint4 *r0 = reinterpret_cast<const uint4 *>(xf + ((size_t)Y0 * Wp + X0) * 32), *r1 = reinterpret_cast<const uint4 *>(xf + ((size_t)Y1 * Wp + X1) * 32);
+        const uint4 u00 = __ldg(r0), u02 = __ldg(r0 + 2), u03 = __ldg(r0 + 3), u10 = __ldg(r1), u12 = __ldg(r1 + 2), u13 = __ldg(r1 + 3);
+        const uint32_t f0[12] = {u00.x, u00.y, u02.x, u02.y, u02.z, u02.w, u03.x, u03.y, u03.z, u03.w, 0u, 0u};
+        const uint32_t f1[12] = {u10.x, u10.y, u12.x, u12.y, u12.z, u12.w, u13.x, u13.y, u13.z, u13.w, 0u, 0u};
+#pragma unroll
         for (int c = 0; c < 19; c++) {
-            const int sc = c < 3 ? c : c + 13;  // xf: feat at 0..2, full at 16..31
-            a[c * 4 + q] = r0[sc];
-            b[c * 4 + q] = r1[sc];
+            const int sc = c < 3 ? c : c + 13;  // half index within xf's 32 channels
+            const int wi = sc < 4 ? sc >> 1 : 2 + ((sc - 16) >> 1), hi = sc & 1;
+            const uint32_t va = (f0[wi] >> (16 * hi)) & 0xffffu, vb = (f1[wi] >> (16 * hi)) & 0xffffu;
+            const int o = c * 4 + q;
+            if (q == 0 && (o & 1) == 0) a[o >> 1] = va, b[o >> 1] = vb;
+            else if ((o & 1) == 0) a[o >> 1] = (a[o >> 1] & 0xffff0000u) | va, b[o >> 1] = (b[o >> 1] & 0xffff0000u) | vb;
+            else a[o >> 1] = (a[o >> 1] & 0xffffu) | (va << 16), b[o >> 1] = (b[o >> 1] & 0xffffu) | (vb << 16);
         }
     }
-    for (int c = 76; c < 80; c++) a[c] = b[c] = __float2half(0.f);
+    a[38] = a[39] = b[38] = b[39] = 0u;
     uint4 *da = reinterpret_cast<uint4 *>(p00 + (size_t)i * 80), *db = reinterpret_cast<uint4 *>(p11 + (size_t)i * 80);
+#pragma unroll
     for (int q = 0; q < 10; q++) {
-        da[q] = reinterpret_cast<const uint4 *>(a)[q];
-        db[q] = reinterpret_cast<const uint4 *>(b)[q];
+        da[q] = make_uint4(a[4 * q], a[4 * q + 1], a[4 * q + 2], a[4 * q + 3]);
+        db[q] = make_uint4(b[4 * q], b[4 * q + 1], b[4 * q + 2], b[4 * q + 3]);
     }
 }
 

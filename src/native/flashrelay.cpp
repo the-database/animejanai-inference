@@ -434,7 +434,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     // 18 PHIN, 19 TL, 20 AB / BLN, 21 V, 22 TO, 23 out
     Lifetimes lt;
     lt.add(&f->XF, LM * 64, {{1, 18}});
-    lt.add(&f->P00, M * 160, {{2, 3}});
+    lt.add(&f->P00, M * 160, {{2, 6}});  // also chart_e's input (z0)
     lt.add(&f->P11, M * 160, {{2, 3}});
     lt.add(&f->FIRST, M * C * 2, {{3, 10}});
     lt.add(&f->XA, M * C * 2, {{3, 9}, {15, 17}});  // the fp16 block streams (trunk, synthesis, exit tower), ping-pong
@@ -721,10 +721,8 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     CK(resconv16(mid_g5, xs, X5));
     if (!collect) {
         CK(lin16(*chart_d, X5, nullptr, nullptr, Z0));
-        void *pk = QKVG, *pk2 = (uint16_t *)QKVG + (size_t)M * 80;
-        CK(fr_pack(XF, Wp, Hp, pk, pk2, s));
         TGemm ge;
-        ge.a = pk; ge.sa = 80; ge.M = M; ge.out = Z0; ge.so = C; ge.add1 = Z0; ge.s1 = C;
+        ge.a = P00; ge.sa = 80; ge.M = M; ge.out = Z0; ge.so = C; ge.add1 = Z0; ge.s1 = C;
         CK(tgemm(*chart_e, ge, s));
         CK(tconvert(Z0, false, C, xs, false, C, M, C, s));
     }
