@@ -52,6 +52,9 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s);
 // then sso (fp16 [w * h][128]) = ss + pack11(depth-to-space(J)) and g16 = gelu(sso) (g16 null: none), as tblk then
 // fr_cross_add (sso may be ss).
 cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s);
+// x += (a0 - s0) W0 + (a1 - s1) W1, all [M][128] fp16, W0 and W1 128 -> 128 without bias (tblk_permute'd)
+cudaError_t tblk_tap2(const void *a0, const void *s0, const TMat &w0, const void *a1, const void *s1, const TMat &w1, void *x, int M, bool acc16,
+                      cudaStream_t s);
 // A tblk weight before its upload, in place: w [K][N] floats (host), bias N floats or null; K and N multiples
 // of 32 (false otherwise). The rows and columns are permuted for tblk's 16-byte fragment I/O.
 bool tblk_permute(float *w, float *bias, int K, int N);

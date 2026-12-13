@@ -363,6 +363,91 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
 #endif
 }
 
+// x += (a0 - s0) W0 + (a1 - s1) W1: two 128 -> 128 GEMMs on differences, x read and written once (FlashRelay's
+// synthesis readout, its taps two at a time). Chunks alternate the sources over each 64-column half, so one set of
+// accumulators; both sources' A rows stay in registers.
+struct TapP {
+    const half *a[2], *sb[2];
+    const uint4 *w[2];
+    half *x;
+    int M;
+};
+template <bool A16>
+__global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
+{
+#if TBLK_OK
+    constexpr int CH = 8 * 128;
+    extern __shared__ __align__(16) uint4 smb[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
+    const bool v0 = r0 < p.M, v1 = r1 < p.M;
+    auto load = [&](int c, int buf) {
+        const uint4 *src = p.w[c & 1];
+        const int j = c >> 1;
+        uint4 *dst = smb + buf * CH;
+        for (int i = tid; i < CH; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * 8 + j * 4) * 32 + (i & 127)));
+        cp_commit();
+    };
+    load(0, 0);
+    uint32_t a[2][8][4];
+#pragma unroll
+    for (int sidx = 0; sidx < 2; sidx++) {
+        const half *q0 = p.a[sidx] + (size_t)(v0 ? r0 : 0) * 128 + 8 * t, *q1 = p.a[sidx] + (size_t)(v1 ? r1 : 0) * 128 + 8 * t;
+        const half *w0 = p.sb[sidx] + (size_t)(v0 ? r0 : 0) * 128 + 8 * t, *w1 = p.sb[sidx] + (size_t)(v1 ? r1 : 0) * 128 + 8 * t;
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            const uint4 u0 = ld128(q0 + 32 * m, v0), u1 = ld128(q1 + 32 * m, v1), d0 = ld128(w0 + 32 * m, v0), d1 = ld128(w1 + 32 * m, v1);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                a[sidx][2 * m + (q >> 1)][(q & 1) * 2] = h2sub(comp(u0, q), comp(d0, q));
+                a[sidx][2 * m + (q >> 1)][(q & 1) * 2 + 1] = h2sub(comp(u1, q), comp(d1, q));
+            }
+        }
+    }
+    Acc<A16> acc[8];
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        cp_wait0();
+        __syncthreads();
+        if (c + 1 < 4) load(c + 1, (c + 1) & 1);
+        if (!(c & 1))
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+        const uint4 *B = smb + (c & 1) * CH;
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+#pragma unroll
+            for (int n = 0; n < 4; n++) {
+                const uint4 b = B[(k * 4 + n) * 32 + lane];
+                acc[2 * n].mma(a[c & 1][k], b.x, b.y);
+                acc[2 * n + 1].mma(a[c & 1][k], b.z, b.w);
+            }
+        if (!(c & 1)) continue;
+        const int j = c >> 1;
+        uint4 ad[2][2];
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            ad[m][0] = ld128(p.x + (size_t)(v0 ? r0 : 0) * 128 + j * 64 + 32 * m + 8 * t, v0);
+            ad[m][1] = ld128(p.x + (size_t)(v1 ? r1 : 0) * 128 + j * 64 + 32 * m + 8 * t, v1);
+        }
+        uint32_t st[8][2];
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            float e[4];
+            acc[n].get(e);
+            const float2 q0 = unpack2(comp(ad[n >> 2][0], n & 3)), q1 = unpack2(comp(ad[n >> 2][1], n & 3));
+            st[n][0] = pack2(e[0] + q0.x, e[1] + q0.y);
+            st[n][1] = pack2(e[2] + q1.x, e[3] + q1.y);
+        }
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            if (v0) st128(p.x + (size_t)r0 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+            if (v1) st128(p.x + (size_t)r1 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+        }
+    }
+#endif
+}
+
 // The PhaseCrossing's update in one kernel: J = LN(x) W + b on a 17 x 9 token tile (a 16 x 8 tile of the result
 // and the column and row after it) into shared memory, then ss += pack11(d2s(J)) and g16 = gelu(ss) on the
 // 16 x 8 tile, fr_cross_add's map: channel 4c + 2dy + dx of token (i, k) adds J's channel 4c + 2(Y & 1) + (X & 1)
@@ -521,6 +606,21 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
     return cudaErrorNotSupported;
+}
+
+cudaError_t tblk_tap2(const void *a0, const void *s0, const TMat &w0, const void *a1, const void *s1, const TMat &w1, void *x, int M, bool acc16,
+                      cudaStream_t s)
+{
+    for (const TMat *m : {&w0, &w1})
+        if (m->K != 128 || m->Kpad != 128 || m->Npad != 128 || m->bias) return cudaErrorNotSupported;
+    if (!a0 || !s0 || !a1 || !s1 || !x || M < 1 || ((uintptr_t)a0 | (uintptr_t)s0 | (uintptr_t)a1 | (uintptr_t)s1 | (uintptr_t)x) % 16) return cudaErrorInvalidValue;
+    TapP p{{(const half *)a0, (const half *)a1}, {(const half *)s0, (const half *)s1}, {(const uint4 *)w0.frag, (const uint4 *)w1.frag}, (half *)x, M};
+    const unsigned grid = (unsigned)((M + 127) / 128);
+    if (acc16)
+        k_tap2<true><<<grid, 256, 2 * 8 * 128 * 16, s>>>(p);
+    else
+        k_tap2<false><<<grid, 256, 2 * 8 * 128 * 16, s>>>(p);
+    return cudaGetLastError();
 }
 
 cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s)

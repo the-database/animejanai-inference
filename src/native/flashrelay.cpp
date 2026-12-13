@@ -124,7 +124,7 @@ private:
     float *sgn = nullptr;
     // buffers (see build's lifetimes)
     void *XA = nullptr, *XB = nullptr;
-    void *XF = nullptr, *P00 = nullptr, *P11 = nullptr, *QKVG = nullptr, *O = nullptr, *H1 = nullptr, *S16 = nullptr, *PB = nullptr, *R16 = nullptr,
+    void *XF = nullptr, *P00 = nullptr, *P11 = nullptr, *QKVG = nullptr, *O = nullptr, *H1 = nullptr, *PB = nullptr, *R16 = nullptr,
          *TM0 = nullptr, *TM1 = nullptr, *T0 = nullptr, *T1 = nullptr, *TACT = nullptr, *PHIN = nullptr, *TL = nullptr, *AB = nullptr, *BLN = nullptr,
          *V = nullptr, *TO = nullptr, *DV = nullptr;
     // the side maps, fp16 as the streams: the first features, the (1,1) stream, the synthesis state and its taps' bases, ...
@@ -445,7 +445,6 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     lt.add(&f->O, M * C * 2, {{4, 13}, {16, 17}});
     lt.add(&f->H1, M * 2 * C * 2, {{4, 7}, {16, 16}});
     lt.add((void **)&f->LST, M * 8, {{4, 7}, {16, 16}});
-    lt.add(&f->S16, M * C * 2, {{4, 13}, {16, 16}});
     lt.add(&f->X5, M * C * 2, {{5, 8}});
     lt.add(&f->Z0, M * C * 2, {{6, 7}});
     lt.add(&f->U, M * C * 2, {{7, 7}});
@@ -693,8 +692,6 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         q.x = const_cast<void *>(ss); q.sx = C; q.M = M; q.C = C; q.w2 = &m; q.out = x; q.so = C; q.add1 = x; q.s1 = C; q.unz_w = w;
         return tblk(q, s);
     };
-    // x += (a - b) W
-    auto gemm_subadd16 = [&](const TMat &m, const void *a, const void *b, void *x) -> cudaError_t { return lin16(m, a, b, x, x); };
 
     // 1-3: stem and the two packed streams
     void *xs = XA, *xo = XB;
@@ -744,16 +741,17 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         CK(tgemm(*chart_e, ge, s));
     }
     cur_ids = nullptr;
-    // block 0 reads z0 into the stream; the last (12) writes U, so the stream keeps block 11's output for its tap
-    for (size_t i = 0; i < g5.size(); i++) {
-        const bool last = i == 12 && g5.size() == 13;
-        CK(last ? block(g5[i], U, xs) : block(g5[i], xs, i == 0 ? Z0 : nullptr));
+    // block 0 reads z0 into the stream; blocks 4 and 8 move it to the other buffer, so block 3's output (h1) stays
+    // for block 7's (h2) and both taps run in one GEMM; the last (12) writes U, so the stream keeps block 11's
+    // output (u) for the last two taps
+    if (g5.size() != 13) return cudaErrorNotSupported;
+    for (int i = 0; i < 13; i++) {
+        void *in = i == 0 ? Z0 : i == 4 || i == 8 ? xs : nullptr;
+        if (i == 4 || i == 8) std::swap(xs, xo);
+        CK(block(g5[i], i == 12 ? U : xs, i == 12 ? xs : in));
         if (collect) continue;
-        if (i == 3 || i == 7 || i == 11) {
-            CK(gemm_subadd16(i == 3 ? *tap_h1 : i == 7 ? *tap_h2 : *tap_u, xs, Z0, X5));
-        } else if (last) {
-            CK(gemm_subadd16(*tap_h13, U, xs, X5));
-        }
+        if (i == 7) CK(tblk_tap2(xo, Z0, *tap_h1, xs, Z0, *tap_h2, X5, M, false, s));
+        if (i == 12) CK(tblk_tap2(xs, Z0, *tap_u, U, xs, *tap_h13, X5, M, false, s));
     }
     // the trunk's 3x3 convs sum in fp16 (as TensorRT's); the stems and everything from conv_after on keep fp32
     // sums (fp16 there: -1.5 dB at 640x480)
