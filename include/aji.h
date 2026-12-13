@@ -218,9 +218,8 @@ AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
  * before the previous one completes is safe. Frame dims must match the
  * last aji_configure().
  *
- * With D3D11 textures (DirectML or Vulkan), NV12, P010 and RGB10A2 each
- * require a matching output format. BGRA8 and RGBA8 may use either packed
- * 8-bit order on output.
+ * On DirectML, NV12, P010 and RGB10A2 each require a matching output
+ * format. BGRA8 and RGBA8 may use either packed 8-bit order on output.
  * On CUDA and TensorRT, either 4:2:0 input (NV12 or P010) may be written as
  * NV12, P010 or YUV444P16. The backend matrixes and quantizes to the output format. */
 AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
@@ -514,9 +513,10 @@ AJI_EXPORT int aji_held_set_trace(aji_held *h, const char *path);
  * for the frames' marks. Descriptors read during the call only. Returns AJI_OK
  * with *out written (also when out->error is set); AJI_ERR, with nothing
  * decided, only for bad args (a NULL, unknown flags, reserved not 0).
- * An anchor of another width, height or format than p counts as none
- * (UPSCALE, no comparison, no error), so a mid-stream change of the source
- * needs no reset. UPSCALE drops the anchor: upscale p and, unless damaged,
+ * A change in width, height, format or relevant color tags invalidates
+ * the anchor (UPSCALE, no comparison, no error). YUV compares matrix and
+ * range, plus chroma siting for 4:2:0. Packed 8-bit RGB ignores all three.
+ * UPSCALE drops the anchor. Upscale p and, unless damaged,
  * give a copy to aji_held_set_anchor. REUSE: emit the anchor's output for p. */
 AJI_EXPORT int aji_held_decide(aji_held *h, const aji_held_frame *p,
                                const aji_held_frame *n, const aji_held_frame *n2,
