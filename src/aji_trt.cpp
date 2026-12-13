@@ -1002,7 +1002,7 @@ bool push_resize_step(aji_ctx *c, int *cw, int *ch, int nw, int nh)
 // The model `name` on the native kernels at w x h, or null with *why (the caller
 // then uses TensorRT): the lowered conv nets (SPAN, SPANF3, Compact) on the executor, else the
 // image models (ESRGAN, FDAT, HAT, DAT) on whole frames when they fit in memory. Lowering, and an
-// image-model refusal that is not about the size, are cached per ONNX path for the context's lifetime.
+// image-model refusal that is not about the size, are cached per ONNX path until onnx_frames detects a change.
 std::unique_ptr<ajinative::FrameNet> try_native(aji_ctx *c, const std::string &name, int w, int h,
                                                 std::string *why, std::string *what)
 {
@@ -1118,6 +1118,8 @@ aji_ctx::OnnxFrames onnx_frames(aji_ctx *c, const std::string &name)
         it->second.mtime == mtime)
         return it->second;
 
+    // The cached plan owns the previous weights or the reason native execution was refused.
+    c->native_plans.erase(path);
     aji_ctx::OnnxFrames f;
     f.size = size;
     f.mtime = mtime;
