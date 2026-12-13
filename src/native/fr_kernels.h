@@ -1,0 +1,55 @@
+/*
+ * native/fr_kernels.h — FlashRelay's own small kernels (native/flashrelay.cpp): the dual-origin
+ * packing and unpacking between the half-resolution token grids and the LR grid, the regional
+ * token dictionary (Flash-ATD), the Haar exit tower's source, the phase head's gate and the output
+ * with its bicubic skip. Token maps are NHWC; "LR" maps are Hp x Wp (the input padded to 4), the
+ * token grids h x w = Hp / 2 x Wp / 2.
+ */
+#ifndef AJI_NATIVE_FR_KERNELS_H
+#define AJI_NATIVE_FR_KERNELS_H
+
+#include <cuda_runtime.h>
+
+namespace ajinative {
+
+// xf [Hp*Wp][32] fp16: 0..2 x - mean, 16..31 gelu(conv3x3(x - mean)) (zero padded: "full"), the rest zero. x: the NCHW
+// input (w x h) reflect-padded to Wp x Hp. wf: [16][3][3][3] (OIHW), bf [16], mean [3] (device floats).
+cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const float *wf, const float *bf, const float *mean, void *xf,
+                    cudaStream_t s);
+// The two pixel-unshuffled 19-channel streams, [h*w][80] fp16 (76 used): origin (0, 0) and origin (1, 1) (the LR
+// map shifted by one pixel, its last row / column reflected).
+cudaError_t fr_pack(const void *xf, int Wp, int Hp, void *p00, void *p11, cudaStream_t s);
+// ss (fp32 [M][128]) += pack11(depth-to-space(j)), and g16 = gelu(ss) (PhaseCrossing's update input).
+cudaError_t fr_cross_add(const void *j, int sj, float *ss, void *g16, int w, int h, cudaStream_t s);
+// u16 = pixel-unshuffle of the origin-(1,1) stream ss moved onto the LR grid (top row and left column zero).
+cudaError_t fr_unpack_zero(const float *ss, void *u16, int w, int h, cudaStream_t s);
+// dst[Y][X][c] (LR, c < C) = depth-to-space(src) moved by (1, 1), the top row and left column from base[Y][X][c];
+// avg: 0.5 (base + that). src [h*w][ss] fp16 (4C channels), base and dst fp16.
+cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, void *dst, int sd, bool avg, int w, int h, cudaStream_t s);
+// dst[Y][X][c] (LR, c < C) = depth-to-space(src) (src [h*w][ss] fp16, 4C channels).
+cudaError_t fr_d2s(const void *src, int ss, int C, void *dst, int sd, int w, int h, cudaStream_t s);
+// o = 0.5 (a + b), C channels (fp16).
+cudaError_t fr_avg(const void *a, const void *b, int sab, void *o, int so, int M, int C, cudaStream_t s);
+// The exit tower's source (fp32 [h*w][128]): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
+// [t_act 0..15 | p_bar 0..7 | full 0..7] (full: xf channels 16..23), LNs without affine (eps 1e-5).
+cudaError_t fr_src(const float *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, float *src,
+                   int w, int h, cudaStream_t s);
+// d16 = a - b (fp32 [M][C] in, fp16 out).
+cudaError_t fr_sub(const float *a, const float *b, void *d16, int M, int C, cudaStream_t s);
+// dst channels 0..31 = tact + 0.125 depth-to-space(dv) (LR).
+cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *dst, int sd, int w, int h, cudaStream_t s);
+// v = gelu(ab[..][c]) * sigmoid(dw3x3(bln)[c] + dwb[c]) for c < C (LR maps; dw [C][9]).
+cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
+                    cudaStream_t s);
+// Regional Flash-ATD on the fp32 map x [h*w][128] in place: 64 atoms pooled per 32 x 32 tile (reflected past
+// the edge) over each 3 x 3 tile neighbourhood, read back per token. dkhat, dv [64][128], gate [128] (device);
+// num / atoms [tiles][64][128], den [tiles][64] scratch.
+cudaError_t fr_atd(float *x, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num, float *den,
+                   float *atoms, cudaStream_t s);
+// out (NCHW RGB, 2w x 2h) = depth-to-space(to) + bicubic 2x of the input (w x h, NCHW). to: LR [Hp*Wp][st]
+// fp16, channel c * 4 + dy * 2 + dx.
+cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, int w, int h, void *out, bool out_f32, cudaStream_t s);
+
+}  // namespace ajinative
+
+#endif

@@ -45,6 +45,10 @@ int main(int argc, char **argv)
     }
     cudaStream_t s;
     cudaStreamCreate(&s);
+    cudaFree(nullptr);
+    size_t free0 = 0, free_low = 0, total = 0;
+    cudaMemGetInfo(&free0, &total);  // VRAM: free before the build less the lowest free seen, I/O buffers excluded
+    free_low = free0;
     const bool frame = getenv("AJI_IMG_RUN_FRAME") && atoi(getenv("AJI_IMG_RUN_FRAME"));
     std::unique_ptr<ImgNet> n;
     std::unique_ptr<FrameNet> fn;
@@ -76,13 +80,16 @@ int main(int argc, char **argv)
         float m = 0;
         cudaEventElapsedTime(&m, a, b);
         if (i >= 2) ms.push_back(m);
+        size_t f = 0;
+        cudaMemGetInfo(&f, &total);
+        free_low = std::min(free_low, f + in.size() + (size_t)3 * W * H * S * S * 2);
     }
     std::sort(ms.begin(), ms.end());
     std::vector<char> out((size_t)3 * W * H * S * S * 2);
     cudaMemcpy(out.data(), dout, out.size(), cudaMemcpyDeviceToHost);
     std::ofstream(argv[5], std::ios::binary).write(out.data(), out.size());
-    printf("%s: %s, %.1f MB; median %.3f ms (min %.3f)\n", argv[1], (n ? n->describe() : fn->describe()).c_str(),
+    printf("%s: %s, %.1f MB; median %.3f ms (min %.3f); VRAM %.0f MiB\n", argv[1], (n ? n->describe() : fn->describe()).c_str(),
            (n ? n->device_bytes() : fn->device_bytes()) / 1e6,
-           ms[ms.size() / 2], ms[0]);
+           ms[ms.size() / 2], ms[0], (double)(free0 - free_low) / (1 << 20));
     return 0;
 }

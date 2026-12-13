@@ -2296,11 +2296,13 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
     const bool gate = g.mul || g.dwb;
     if (g.out_f32 != g.add1_f32 && g.add1) return cudaErrorNotSupported;
     if (g.ln_stats) {
-        if (!g.ln_gamma || !g.ln_beta || g.ln_c % 2 || g.ln_c > w.Kpad || !(g.out_f32 && gate && g.mul && g.dwb && nj2 == 12)) return cudaErrorNotSupported;
-        return launch_dwmm<12, true, true, true>(p, s, DwmmLn{g.ln_stats, g.ln_gamma, g.ln_beta, g.ln_c});
+        if (!g.ln_gamma || !g.ln_beta || g.ln_c % 2 || g.ln_c > w.Kpad || !(g.out_f32 && gate && g.mul && g.dwb)) return cudaErrorNotSupported;
+        // DAT (180 channels: 12 column tiles) and FlashRelay (128: 8)
+        return nj2 == 12 ? launch_dwmm<12, true, true, true>(p, s, DwmmLn{g.ln_stats, g.ln_gamma, g.ln_beta, g.ln_c})
+                         : launch_dwmm<8, true, true, true>(p, s, DwmmLn{g.ln_stats, g.ln_gamma, g.ln_beta, g.ln_c});
     }
     if (!g.out_f32 && !gate) return nj2 == 8 ? launch_dwmm<8, false, false>(p, s) : launch_dwmm<12, false, false>(p, s);
-    if (g.out_f32 && gate && g.mul && g.dwb && nj2 == 12) return launch_dwmm<12, true, true>(p, s);
+    if (g.out_f32 && gate && g.mul && g.dwb) return nj2 == 12 ? launch_dwmm<12, true, true>(p, s) : launch_dwmm<8, true, true>(p, s);
     return cudaErrorNotSupported;
 }
 
