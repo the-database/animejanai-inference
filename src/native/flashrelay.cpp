@@ -747,7 +747,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         if (i == 12) CK(tblk_tap2({xs, Z0, C, C, tap_u}, {U, xs, C, C, tap_h13}, X5, X5, M, false, s));
     }
     // the trunk's 3x3 convs sum in fp16 (as TensorRT's); the stems and everything from conv_after on keep fp32
-    // sums (fp16 there: -1.5 dB at 640x480)
+    // sums (fp16 there: -1.5 dB at 640x480), but for in_conv and the second tail_mix (no loss)
     CK(conv16(conv_g5, X5, C, GS, C, h, w, GAct::None, X5, C, !acc16));  // g_state
     pr.mark(P_CONV);
     CK(crossing(cross[3], GS));
@@ -760,7 +760,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     K(fr_tail_tm(O, R16, C, XF, TM1, w, h, s));
     {  // TACT = (T0 + gelu(conv(TM1))) / 2, in the conv's epilogue
         GConvArgs a = ga(TM1, 48, Hp, Wp, TACT, 32, Hp, Wp);
-        a.acc32 = true;
+        a.acc32 = false;  // fp16 sums: no loss here (the first tail_mix: -0.1 dB)
         a.act = GAct::Gelu;
         a.r1 = T0;
         a.r1_stride = 32;
@@ -778,7 +778,8 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // 18-23: phase head and output
     K(fr_tail_phin(TACT, 32, DV, C, XF, PB, PHIN, w, h, s));
     CK(conv16(tail_last, TACT, 32, TL, 16, Hp, Wp, GAct::None));
-    CK(conv16(in_conv, PHIN, 64, AB, 96, Hp, Wp, GAct::None));
+    // fp16 sums (TensorRT's): no loss at the full resolution's widest conv, 0.43 ms less at 1080p (fp32: half rate)
+    CK(conv16(in_conv, PHIN, 64, AB, 96, Hp, Wp, GAct::None, nullptr, 0, false));
     K(fr_gate_ln(AB, 96, (const uint16_t *)AB + 48, 96, gate_norm.g, gate_norm.b, gate_norm.eps, gate_dw, gate_dwb, V, 48, Wp, Hp, s));
     CK(conv16(out_conv, V, 48, TO, 16, Hp, Wp, GAct::None, TL, 16));
     K(fr_out(TO, 16, Wp, in, in_f32, w_in, h_in, out, out_f32, s));
