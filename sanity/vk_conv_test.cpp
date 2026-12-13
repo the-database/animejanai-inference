@@ -4,7 +4,8 @@
 //   - a head (NCHW or pixel-unshuffled input, each activation) feeding a depth-to-space 2 tail;
 //   - a body conv (each activation and gate, the tanh gate with its 1x1 attention conv) between
 //     a head and a tail;
-//   - a depth-to-space 4 tail, with and without the model input added;
+//   - 1x and 3x outputs with normalized input and a final clip,
+//     and a depth-to-space 4 tail with and without the model input added;
 //   - a concat of 2..4 feature maps;
 // at 32, 48 and 64 channels, runs it at a ragged size with each tile variant, and compares.
 // Fails above --max-levels (default 2, in 8-bit levels) or below --min-db (default 50).
@@ -81,7 +82,7 @@ void add_head(Plan &p, int C, int in, int act)
 void add_tail(Plan &p, int src, int C, int r, bool add_input)
 {
     p.depth_to_space = r;
-    p.steps.push_back(conv(0, 0, 0, r == 2 ? (int)Output::DepthToSpace2 : (int)Output::DepthToSpace4, C, 3 * r * r, src,
+    p.steps.push_back(conv(0, 0, 0, (int)depth_to_space_output(r), C, 3 * r * r, src,
                            add_input ? kModelInput : -1, -1));
     p.steps.back().dst = kModelOutput;
 }
@@ -193,6 +194,18 @@ int main(int argc, char **argv)
             add_tail(p, dst, C, 2, false);
             cases.push_back({"concat c" + c + " n" + std::to_string(n), p});
         }
+    }
+
+    for (int r : {1, 3}) {
+        Plan p;
+        add_head(p, 32, 1, 1);
+        auto &head = p.steps.front();
+        head.in_norm = true;
+        head.in_mean[0] = 0.5f;
+        head.in_scale[2] = 2.f;
+        add_tail(p, 0, 32, r, false);
+        p.steps.back().out_clamp = true;
+        cases.push_back({"tail" + std::to_string(r) + " normalized + clip", p});
     }
 
     int bad = 0, ran = 0;
