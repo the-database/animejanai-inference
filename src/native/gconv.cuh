@@ -1,5 +1,5 @@
 /*
- * native/gconv.cuh — device code for native/gconv.h. Included by gconv.cu only.
+ * native/gconv.cuh — device code for native/gconv.h. Shared by gconv.cu and isnet.cu.
  *
  * k_gconv: a CTA computes WARPS rows x 16 columns of output pixels for COUTP output channels;
  * each warp one row of 16 pixels (one m16 tile). blockIdx.z = output chunk * ksplit + K split.
@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
 
 // Sums the split-K partials, adds the bias, runs the epilogue and writes the output (NHWC or the
 // phase scatter). One thread per (pixel, channel pair).
-__global__ void k_gconv_reduce(GParams p)
+static __global__ void k_gconv_reduce(GParams p)
 {
 #include "native/gconv_reduce.inl"
 }

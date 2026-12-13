@@ -1,6 +1,7 @@
 """Windows sm_80+ GPU check. Run in a fresh process with the approved model.
 
 python tools/test-analysis-native.py <runtime> <isnetis.onnx> [--compare-trt NV12 P010] [--reexport MODEL]
+python tools/test-analysis-native.py <runtime> <isnetis.onnx> --compare-native BASELINE NV12 P010
 """
 import argparse
 from contextlib import contextmanager
@@ -18,8 +19,11 @@ class Frame(c.Structure):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("runtime", type=Path)
 parser.add_argument("model", type=Path)
-parser.add_argument("--compare-trt", nargs=2, type=Path, metavar=("NV12", "P010"),
-                    help="compare native and TensorRT on two 1920x1080 raw SDR clips")
+comparison = parser.add_mutually_exclusive_group()
+comparison.add_argument("--compare-trt", nargs=2, type=Path, metavar=("NV12", "P010"),
+                        help="compare native and TensorRT on two 1920x1080 raw SDR clips")
+comparison.add_argument("--compare-native", nargs=3, type=Path, metavar=("BASELINE", "NV12", "P010"),
+                        help="require identical output to a baseline runtime on two 1920x1080 raw SDR clips")
 parser.add_argument("--reexport", type=Path, help="also verify automatic fallback on a compatible re-export")
 args = parser.parse_args()
 if args.reexport and not args.compare_trt:
@@ -33,7 +37,9 @@ context, pixels = c.c_void_p(), c.c_void_p()
 
 
 @contextmanager
-def observer(width, height, model, trt=False):
+def observer(dll, width, height, model, trt=False):
+    create = dll.aji_observer_create
+    create.restype = c.c_void_p
     path = str(model.resolve()).encode() if model else None
     error = c.create_string_buffer(2048)
     handle = c.c_void_p(create(context, width, height, path, None, None, None, error, c.c_size_t(len(error))))
@@ -48,7 +54,7 @@ def observer(width, height, model, trt=False):
 
 
 def frames():
-    for fmt, path in enumerate(args.compare_trt, 1):
+    for fmt, path in enumerate(args.compare_trt or args.compare_native[1:], 1):
         stride = 1920 * fmt  # NV12 is 8-bit and P010 is stored in 16-bit words.
         size = stride * 1080
         frame = Frame(1920, 1080, fmt, 2, 1, 1, (pixels.value, pixels.value + size, 0), (stride, stride, 0))
@@ -60,13 +66,13 @@ def frames():
                 yield frame
 
 
-def samples(model, trt=False):
-    width, height = 96, 54
+def samples(dll, model, trt=False, size=(96, 54)):
+    width, height = size
     bgra = (c.c_ubyte * (width * height * 4))()
     crop = (c.c_int * 4)(0, 0, 1920, 1080)
     ms = c.c_double()
     timings, results = [], []
-    with observer(width, height, model, trt) as handle:
+    with observer(dll, width, height, model, trt) as handle:
         for frame in frames():
             mask = (c.c_uint16 * (width * height))()
             warmup = 0 if results else 10
@@ -105,17 +111,15 @@ try:
     y = bytes(235 if 12 <= x < 52 and 12 <= row < 52 else 16
               for row in range(64) for x in range(64))
     image = y + bytes([128]) * 2048
-    capacity = 1920 * 1080 * 3 if args.compare_trt else len(image)
+    capacity = 1920 * 1080 * 3 if args.compare_trt or args.compare_native else len(image)
     assert cuda.cuMemAlloc_v2(c.byref(pixels), c.c_size_t(capacity)) == 0
     assert cuda.cuMemcpyHtoD_v2(pixels, c.c_char_p(image), c.c_size_t(len(image))) == 0
     frame = Frame(64, 64, 1, 2, 1, 1, (pixels.value, pixels.value + len(y), 0), (64, 64, 0))
     crop = (c.c_int * 4)(0, 0, 64, 64)
     dll = c.CDLL(str(args.runtime.resolve() / "aji_analysis.dll"))
-    create = dll.aji_observer_create
-    create.restype = c.c_void_p
     colors = []
     for path in (None, args.model):
-        with observer(32, 32, path) as handle:
+        with observer(dll, 32, 32, path) as handle:
             bgra = (c.c_ubyte * (32 * 32 * 4))()
             mask = (c.c_uint16 * (32 * 32))() if path else None
             ms = c.c_double()
@@ -127,12 +131,24 @@ try:
     center = 4 * (16 * 32 + 16)
     assert colors[0][center:center + 4] == bytes([255] * 4)
     print("PASS matching CUDA samples and native mask without TensorRT")
-    if args.compare_trt:
-        native = samples(args.model)
+    if args.compare_native:
+        baseline = c.CDLL(str(args.compare_native[0].resolve() / "aji_analysis.dll"))
+        assert baseline._handle != dll._handle, "Supply two different observer builds"
+        for size in ((96, 54), (320, 180)):
+            print(f"{size[0]}x{size[1]} baseline then candidate")
+            reference = samples(baseline, args.model, size=size)
+            native = samples(dll, args.model, size=size)
+            assert len(native) == len(reference)
+            for i, ((color, mask), (ref_color, ref_mask)) in enumerate(zip(native, reference)):
+                assert color == ref_color, f"BGRA differs on frame {i}"
+                assert bytes(mask) == bytes(ref_mask), f"Mask differs on frame {i}"
+            print(f"PASS {len(native)} frames with identical BGRA and 16-bit masks")
+    elif args.compare_trt:
+        native = samples(dll, args.model)
         if args.reexport:
-            compare(native, samples(args.reexport, trt=True))
+            compare(native, samples(dll, args.reexport, trt=True))
         os.environ["AJI_NATIVE"] = "off"
-        compare(native, samples(args.model, trt=True))
+        compare(native, samples(dll, args.model, trt=True))
 finally:
     if pixels:
         cuda.cuMemFree_v2(pixels)
