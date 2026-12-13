@@ -183,9 +183,8 @@ set_target_properties(aji_cuda PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
 
-# Optional observation module: neither aji nor aji_trt imports it. Its model
-# parser, allocations and kernels are loaded only for an addon subscription,
-# and unloaded with its last observer.
+# The host loads aji_analysis separately from aji and aji_trt. Each observer
+# owns its GPU allocations. Only masks that need TensorRT load the companion DLL.
 option(AJI_BUILD_ANALYSIS "Build the optional Windows addon observation module" OFF)
 if(AJI_BUILD_ANALYSIS)
     if(NOT WIN32)

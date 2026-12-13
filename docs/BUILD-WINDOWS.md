@@ -394,9 +394,14 @@ and prints each one's entry list and size:
 
 | Asset | Contents | Size |
 |---|---|---|
-| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_analysis.dll`, `aji_analysis_trt.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | Varies by CUDA targets |
+| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_analysis.dll`, `aji_analysis_trt.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | ~67.1 MiB with observers, ~55.8 MiB without |
 | `aji-trtrtx-backend-windows-x64.zip` | `aji_trtrtx.dll` alone, for apps whose TensorRT-RTX runtime comes from a shared `trtrtx-runtime` pack (`aji-runtime.json`, see `CLAUDE.md`) | ~0.2 MB |
 | `aji-trtrtx-windows-x64.zip` | `aji_trtrtx.dll` plus the TensorRT-RTX runtime from `-TrtRtxRoot` (default `%AJI_TRTRTX_ROOT%`, else `%AJI_WIN%\trtrtx171`): exactly one `tensorrt_rtx_*.dll` and one `tensorrt_onnxparser_rtx_*.dll`, or it throws; plus `TensorRT-RTX-NOTICE.txt` and `TensorRT-RTX-Acknowledgements.txt` (the SDK's `doc\Acknowledgements.txt`; throws if absent) | ~91 MB |
+
+With the default release CUDA targets (CUDA 13.4, MSVC 19.51), the two observers
+add 11.33 MiB to the ZIP. Installed, `aji_analysis.dll` takes 12.69 MiB and
+`aji_analysis_trt.dll` takes 1.99 MiB. Set `AJI_BUILD_ANALYSIS=OFF` to omit
+both. The ZIP excludes the IS-Net model, TensorRT runtime and engine cache.
 
 Output:
 
@@ -496,11 +501,29 @@ process-scoped Windows mutex serializes the loader setup in the context-creation
 it is not held during inference or analysis frames. An addon-enabled package needs
 `AJI_BUILD_ANALYSIS=ON` (the release script default) and matching builds of
 `aji_cuda.dll`, `aji_trt.dll`, `aji_analysis.dll` and `aji_analysis_trt.dll`.
-The native observer uses the approved IS-Net weights on sm_80+ without a
-TensorRT pack. The companion handles masks on older GPUs or with `AJI_NATIVE=off`.
+The native observer uses the [pinned IS-Net export](ADDON-API.md) on sm_80+ without a
+TensorRT pack. The companion handles masks on older GPUs, with `AJI_NATIVE=off`
+or when the host approves a different export.
 
-On sm_80+, run `python tools/test-analysis-native.py build-win-release <isnetis.onnx>`
-in a fresh process with the approved model to check both color and mask output.
+**Pre-release GPU checks.** Run the observer checks on Ampere (sm_80 and sm_86,
+including RTX 3090), Ada (sm_89, RTX 4090) and Blackwell (sm_120, RTX 5090).
+Use a fresh process and a writable test copy of the approved model. The first
+command checks color and mask output without loading TensorRT. The second
+needs the TensorRT runtime and either its builder or a matching cached engine.
+
+```bat
+python tools/test-analysis-native.py build-win-release isnetis.onnx
+python tools/test-analysis-native.py build-win-release isnetis.onnx --compare-trt clip.nv12 clip.p010
+```
+
+Use tightly packed 1920×1080 limited-range BT.709 SDR frames with foreground
+and background. For example, extract six frames each from two 1080p sources
+with `ffmpeg -i input.mkv -vf fps=1/10 -frames:v 6 -pix_fmt nv12 -f rawvideo clip.nv12`
+and repeat with `p010le` and `clip.p010` on a 10-bit source. Record the GPU,
+driver, median and p95 `gpu_ms` for 96×54 samples. Require identical BGRA,
+pooled mask IoU ≥ 0.98 at 0.5 and mean absolute error ≤ 0.005 on a 0–1 scale.
+Append `--reexport other.onnx` to check automatic TensorRT selection and
+parity for an equivalent export with different bytes.
 `tools/test-analysis-cache.py` selects TensorRT explicitly for cache tests.
 
 From the configured Ninja build, run the two-DLL regression in a fresh process:

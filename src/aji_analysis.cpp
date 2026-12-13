@@ -98,6 +98,11 @@ std::vector<char> read(const std::filesystem::path &path) {
     if (!stream.read(bytes.data(), bytes.size())) file_error("Could not read analysis engine/model");
     return bytes;
 }
+std::filesystem::path model_path(const char *model) {
+    auto path = native_path(std::filesystem::u8path(model));
+    require(std::filesystem::exists(path), "Approved isnetis.onnx is missing; provision it through the addon host.");
+    return path;
+}
 #ifndef AJI_NATIVE_ANALYSIS
 bool shape(nvinfer1::Dims d, int c) { return d.nbDims == 4 && d.d[0] == 1 && d.d[1] == c && d.d[2] == 1024 && d.d[3] == 1024; }
 #endif
@@ -172,33 +177,26 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
             throw std::runtime_error("Could not initialize CUDA runtime (error " + std::to_string((int)initialized) + ").");
         Current current((CUcontext)context);
         auto p = std::make_unique<aji_observer>((CUcontext)context, width, height);
-#ifdef AJI_NATIVE_ANALYSIS
         if (model) {
+#ifdef AJI_NATIVE_ANALYSIS
             int device, major;
             check(cudaGetDevice(&device));
             check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-            if (major < 8 || ajicore::env_switch(std::getenv("AJI_NATIVE")) == ajicore::EnvSwitch::Off) {
+            if (major >= 8 && ajicore::env_switch(std::getenv("AJI_NATIVE")) != ajicore::EnvSwitch::Off) {
+                // The host approves the model. Only this exact export fits the fixed native graph.
+                auto bytes = read(model_path(model));
+                if (model_hash(bytes) == "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99")
+                    p->execution = std::make_unique<ajinative::ISNet>(bytes, cancelled, opaque);
+            }
+            if (!p->execution) {
                 p->trt = trt_observer::create(context, width, height, model, cancelled, state,
                                               opaque, error, error_size);
                 return p->trt ? p.release() : nullptr;
             }
-        }
-#endif
-        check(cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking));
-        check(cudaEventCreateWithFlags(&p->decoded, cudaEventDisableTiming));
-        check(cudaEventCreate(&p->start)); check(cudaEventCreate(&p->finish));
-        check(cudaMalloc(&p->color, width*height*4));
-        check(cudaMallocHost(&p->download, width*height*(model ? 6 : 4)));
-        if (model) {
-            std::filesystem::path path = native_path(std::filesystem::u8path(model));
-            require(std::filesystem::exists(path), "Approved isnetis.onnx is missing; provision it through the addon host.");
+#else
+            auto path = model_path(model);
             // Hash and parse the same bytes, even if the file changes on disk.
             auto model_bytes = read(path);
-#ifdef AJI_NATIVE_ANALYSIS
-            require(model_hash(model_bytes) == "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
-                    "Native masking requires the approved IS-Net model. Reinstall isnetis.onnx.");
-            p->execution = std::make_unique<ajinative::ISNet>(model_bytes, cancelled, opaque);
-#else
             int device, driver; check(cudaGetDevice(&device)); check(cudaDriverGetVersion(&driver));
             cudaDeviceProp gpu{}; check(cudaGetDeviceProperties(&gpu,device));
             std::string key = ".model-"+model_hash(model_bytes)+".trt-"+std::to_string(getInferLibVersion())+".driver-"+std::to_string(driver)+".gpu-";
@@ -329,6 +327,11 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *context, int width
             require(p->execution->setTensorAddress("img",p->input)&&p->execution->setTensorAddress("mask",p->mask),"Could not bind character-mask tensors.");
 #endif
         }
+        check(cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&p->decoded, cudaEventDisableTiming));
+        check(cudaEventCreate(&p->start)); check(cudaEventCreate(&p->finish));
+        check(cudaMalloc(&p->color, width*height*4));
+        check(cudaMallocHost(&p->download, width*height*(model ? 6 : 4)));
         return p.release();
     } catch(const std::filesystem::filesystem_error &e) {
 #ifdef _WIN32

@@ -6,8 +6,8 @@
 // observer's imports bind to them: the same order aji.dll uses for aji_trt.dll.
 // Without the file the observer's imports resolve from this folder, as before.
 //
-// The observer is unloaded again when its last instance is destroyed, so an
-// unsubscribed player keeps no analysis kernels or engine loaded.
+// The last TensorRT observer releases our reference to aji_analysis_trt.dll.
+// The host controls the lifetime of aji_analysis.dll and its native kernels.
 #include "analysis_trt.h"
 #include "core/runtime_packs.h"
 

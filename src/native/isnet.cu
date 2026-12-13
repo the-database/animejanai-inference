@@ -168,7 +168,11 @@ ISNet::ISNet(const std::vector<char> &model, aji_observer_cancel_fn cancel, void
             g.stride = g.nchw ? 2 : 1;
             g.acc32 = !g.nchw;
             out.side /= g.stride;
-            const int d = op.dilation = int(n.attr("dilations")->ints[0]);
+            const auto *dilations = n.attr("dilations");
+            if (!dilations || dilations->ints.size() != 2 || dilations->ints[0] != dilations->ints[1] ||
+                dilations->ints[0] < 1 || a->side % dilations->ints[0] != 0)
+                throw std::runtime_error("Invalid native IS-Net dilation.");
+            const int d = op.dilation = int(dilations->ints[0]);
             g.IH = g.IW = a->side + d - 1;
             g.H = g.W = out.side + d - 1;
             g.src_stride = g.nchw ? a->side*a->side : a->channels;
@@ -177,7 +181,7 @@ ISNet::ISNet(const std::vector<char> &model, aji_observer_cancel_fn cancel, void
                 memory.add(&op.tiled, 2*g.IH*g.IW*a->channels, {{index,index}});
                 memory.add(&op.result, 2*g.H*g.W*out.channels, {{index,index}});
             }
-            if (graph.nodes[i+1].op == "Relu") {
+            if (i + 1 < graph.nodes.size() && graph.nodes[i+1].op == "Relu") {
                 g.act = GAct::Relu;
                 ++i;
             }
