@@ -10,6 +10,7 @@
  * in 8-bit levels; "fade" its largest |signed mean| over a 4x4 luma region
  * grid. With a the anchor, T = 2.5 and F = 0.15 (AJI_HELD_*_DEFAULT; the
  * caller may override them), frame N is reused iff
+ *   all four frames have compatible dimensions, formats and color metadata,
  *   D(a, N) <= T and fade(a, N) <= F,
  *   fewer than max_run (24) frames in a row were reused (long stills pick
  *   up the codec's quality refinements now and then),
@@ -91,11 +92,16 @@ static bool damaged(const aji_held_frame &f)
     return (f.flags & AJI_HELD_FRAME_DAMAGED) != 0;
 }
 
-// frames aji_frame_diff can compare
-static bool same_shape(const aji_held_frame &a, const aji_held_frame &b)
+// Reusing an upscale requires the same interpretation of the samples,
+// even if the raw planes compare equal. Packed RGB ignores YUV tags.
+static bool compatible(const aji_held_frame &a, const aji_held_frame &b)
 {
-    return a.frame.width == b.frame.width && a.frame.height == b.frame.height &&
-           a.frame.format == b.frame.format;
+    const aji_frame &x = a.frame, &y = b.frame;
+    if (x.width != y.width || x.height != y.height || x.format != y.format)
+        return false;
+    return aji_format_is_packed_rgb(x.format) ||
+           (x.matrix == y.matrix && x.range == y.range &&
+            (aji_format_is_444(x.format) || x.siting == y.siting));
 }
 
 HeldRule::HeldRule(const aji_held_params &p, Diff diff)
@@ -173,16 +179,16 @@ void HeldRule::decide(const aji_held_frame &p, const aji_held_frame *n,
     float d_ap = next_d_, f_ap = next_fade_;
     next_known_ = false;
     seen_++;
-    // A change of size or format without a reset (mpv reconfiguring for
+    // A change of size, format or color tags without a reset (mpv reconfiguring for
     // the source mid-file) is no comparison error: an anchor unlike p is no
     // anchor, and a look-ahead frame unlike p means the change starts after
     // p (upscaled, without comparisons).
-    if (have_anchor_ && !same_shape(anchor_, p)) {
+    if (have_anchor_ && !compatible(anchor_, p)) {
         have_anchor_ = false;
         skip_run_ = 0;
     }
     if (!off_ && have_anchor_ && skip_run_ < max_run_ && n && n2 &&
-        same_shape(p, *n) && same_shape(p, *n2) &&
+        compatible(p, *n) && compatible(p, *n2) &&
         !damaged(p) && !damaged(*n) && !damaged(*n2) &&
         (known || cmp(anchor_, p, "ap", &d_ap, &f_ap) == 0) &&
         d_ap <= T_ && f_ap <= F_) {

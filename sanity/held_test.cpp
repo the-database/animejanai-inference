@@ -383,6 +383,32 @@ int main()
               "id mismatch: a-p compared");
     }
 
+    // Equal samples under a different conversion cannot reuse an anchor.
+    {
+        Synth s = flat(4);
+        aji_held_frame a = frame(0), p = frame(1), n = frame(2), n2 = frame(3);
+        aji_held_decision d;
+        for (int fmt : {AJI_FMT_NV12, AJI_FMT_YUV444P16, AJI_FMT_BGRA8}) {
+            a.frame.format = p.frame.format = n.frame.format = n2.frame.format = fmt;
+            for (auto tag : {&aji_frame::matrix, &aji_frame::range, &aji_frame::siting}) {
+                HeldRule rule(params(), bind(s));
+                const bool ignored = fmt == AJI_FMT_BGRA8 ||
+                                     (fmt == AJI_FMT_YUV444P16 && tag == &aji_frame::siting);
+                const int expected = ignored ? AJI_HELD_REUSE : AJI_HELD_UPSCALE;
+                a.frame.*tag = 1;
+                rule.set_anchor(a);
+                rule.decide(p, &n, &n2, &d);
+                check(d.action == expected, "anchor color tags");
+                a.frame.*tag = 0;
+                n2.frame.*tag = 1;
+                rule.set_anchor(a);
+                rule.decide(p, &n, &n2, &d);
+                check(d.action == expected, "look-ahead color tags");
+                n2.frame.*tag = 0;
+            }
+        }
+    }
+
     // a failed comparison turns the engine off until reset
     {
         Synth s = flat(12);

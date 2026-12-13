@@ -62,12 +62,11 @@ enum aji_format {
     AJI_FMT_P010 = 2,   /* 10-bit-in-16 (MSB) 4:2:0, interleaved CbCr */
     AJI_FMT_YUV444P16 = 3, /* 16-bit 4:4:4 planar: carries the model's
                               full-resolution chroma. Valid for input and
-                              output; TensorRT backend only. */
+                              output on CUDA and TensorRT. */
     AJI_FMT_RGB10A2 = 4,   /* packed 10-bit RGB (DXGI R10G10B10A2 / mpv
-                              x2bgr10: R in the low 10 bits). DirectML input
-                              only — what mpv hwuploads a 4:4:4 source to on
-                              D3D11. Already RGB, so the backend skips the
-                              YUV->RGB matrix; output is 4:2:0. */
+                              x2bgr10: R in the low 10 bits). D3D11 textures
+                              only. Input and output both use packed RGB,
+                              preserving full chroma resolution. */
     AJI_FMT_YUV444P10MSB = 5, /* 10-bit-in-16 (MSB) planar 4:4:4, CUDA */
     AJI_FMT_YUV444P12MSB = 6, /* 12-bit-in-16 (MSB) planar 4:4:4, CUDA */
     AJI_FMT_BGRA8 = 7,     /* packed 8-bit B, G, R, A (DXGI B8G8R8A8_UNORM, a
@@ -219,10 +218,10 @@ AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
  * before the previous one completes is safe. Frame dims must match the
  * last aji_configure().
  *
- * The output format is independent of the input: any 4:2:0 input (NV12 or
- * P010) may be written as NV12, P010 (e.g. an 8-bit source to a 10-bit file,
- * or the reverse) or YUV444P16 (TensorRT only); the backend matrixes and
- * quantizes to the output format. */
+ * On DirectML, NV12, P010 and RGB10A2 each require a matching output
+ * format. BGRA8 and RGBA8 may use either packed 8-bit order on output.
+ * On CUDA and TensorRT, either 4:2:0 input (NV12 or P010) may be written as
+ * NV12, P010 or YUV444P16. The backend matrixes and quantizes to the output format. */
 AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                          const aji_frame *out, void *cu_stream);
 
@@ -514,9 +513,10 @@ AJI_EXPORT int aji_held_set_trace(aji_held *h, const char *path);
  * for the frames' marks. Descriptors read during the call only. Returns AJI_OK
  * with *out written (also when out->error is set); AJI_ERR, with nothing
  * decided, only for bad args (a NULL, unknown flags, reserved not 0).
- * An anchor of another width, height or format than p counts as none
- * (UPSCALE, no comparison, no error), so a mid-stream change of the source
- * needs no reset. UPSCALE drops the anchor: upscale p and, unless damaged,
+ * A change in width, height, format or relevant color tags invalidates
+ * the anchor (UPSCALE, no comparison, no error). YUV compares matrix and
+ * range, plus chroma siting for 4:2:0. Packed 8-bit RGB ignores all three.
+ * UPSCALE drops the anchor. Upscale p and, unless damaged,
  * give a copy to aji_held_set_anchor. REUSE: emit the anchor's output for p. */
 AJI_EXPORT int aji_held_decide(aji_held *h, const aji_held_frame *p,
                                const aji_held_frame *n, const aji_held_frame *n2,
