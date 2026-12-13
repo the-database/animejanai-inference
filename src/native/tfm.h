@@ -48,6 +48,8 @@ struct TGemm {
     TAct act = TAct::None;
     const float *colscale = nullptr;          // [Npad] device, or null
     const void *add1 = nullptr, *add2 = nullptr;  // [M][s] fp16, or null (added after the scale)
+    bool rs_add = false;  // an fp16 add1 (no add2, fp16 out) in the row-stationary kernel (K padded to 128..256)
+    const void *a_sub = nullptr;  // [M][sa] fp16: the product is (A - a_sub) x W (K padded to 128..256, no LayerNorm or add2)
     int s1 = 0, s2 = 0;
     float slope = 0.2f;     // LRelu
     bool act_last = false;  // apply act after the adds instead of before the scale

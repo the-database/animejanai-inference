@@ -87,6 +87,7 @@ struct GemmP {
     float mb2;
     int mr, smo;
     half *mz;
+    const half *asub;  // k_gemm_rs: A - asub (fp16, A's stride), or null
 };
 
 // RES: out is one of the adds, an fp32 stream (prefetched, the epilogue in two passes; see below).
@@ -1257,7 +1258,10 @@ __global__ void __launch_bounds__(128) k_gemm_rs(GemmP p)  // with p.lng: LayerN
             for (int j = 0; j < 4; j++) {
                 const int r = (j & 1) ? r1 : r0, c = kc * 16 + 2 * tq + (j >> 1) * 8;
                 half2 v = __float2half2_rn(0.f);
-                if (r < p.M && c < p.k) v = *reinterpret_cast<const half2 *>(p.a + (size_t)r * p.sa + c);
+                if (r < p.M && c < p.k) {
+                    v = *reinterpret_cast<const half2 *>(p.a + (size_t)r * p.sa + c);
+                    if (p.asub) v = __hsub2(v, *reinterpret_cast<const half2 *>(p.asub + (size_t)r * p.sa + c));
+                }
                 a[kc][j] = h2u(v);
             }
         if (p.lng) {
@@ -1377,6 +1381,11 @@ __global__ void __launch_bounds__(128) k_gemm_rs(GemmP p)  // with p.lng: LayerN
                         }
                     }
                     if (r >= p.M) continue;
+                    if (p.add1) {  // fp16 (tgemm takes this kernel for no other add)
+                        const float2 ad = __half22float2(*reinterpret_cast<const half2 *>(p.add1 + (size_t)r * p.s1 + col));
+                        v0 += ad.x;
+                        v1 += ad.y;
+                    }
                     if (p.out_f32)
                         *reinterpret_cast<float2 *>(reinterpret_cast<float *>(p.out) + (size_t)r * p.so + col) = make_float2(v0, v1);
                     else
@@ -2373,7 +2382,11 @@ cudaError_t tgemm(const TMat &w, const TGemm &g, cudaStream_t s)
         const char *v = std::getenv("AJI_NATIVE_GEMM_RS");
         return !v || std::atoi(v) != 0;
     }();
-    if ((rs || g.ln_gamma) && !g.add1 && !g.add2 && !g.act_last && (w.Kpad == 128 || w.Kpad == 192 || w.Kpad == 224 || w.Kpad == 256)) {
+    p.asub = (const half *)g.a_sub;
+    const bool add16 = g.add1 && g.rs_add && !g.add1_f32 && !g.out_f32 && !g.ln_gamma && !g.a_f32 && !g.stats_out && !g.a_stats_out && !g.mix_z;
+    if (g.a_sub && (g.ln_gamma || g.a_f32 || g.add2 || g.act_last || g.mix_z || !(w.Kpad == 128 || w.Kpad == 192 || w.Kpad == 224 || w.Kpad == 256)))
+        return cudaErrorNotSupported;
+    if ((rs || g.ln_gamma || g.a_sub) && (!g.add1 || add16) && !g.add2 && !g.act_last && (w.Kpad == 128 || w.Kpad == 192 || w.Kpad == 224 || w.Kpad == 256)) {
         const unsigned grid = (unsigned)((g.M + 63) / 64);
         switch (w.Kpad) {
 #define RSL(K, PF_, AF_, ST_) k_gemm_rs<K, PF_, AF_, ST_><<<grid, 128, 4 * K * 32 * 16, s>>>(p)

@@ -3,6 +3,7 @@
 // NCHW output and prints the median GPU time over ITERS runs (default 10). Built on request.
 // AJI_IMG_RUN_FRAME=1: through the video path's whole-frame wrapper (native/framenet.h) instead,
 // which pads W x H to the model's size rule.
+// AJI_IMG_RUN_GRAPH=1: after the first run, replay it as a CUDA graph (as the image path's tile graph does).
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -69,9 +70,21 @@ int main(int argc, char **argv)
     cudaEventCreate(&a);
     cudaEventCreate(&b);
     std::vector<float> ms;
+    const bool use_graph = std::getenv("AJI_IMG_RUN_GRAPH") != nullptr;
+    cudaGraphExec_t gx = nullptr;
     for (int i = 0; i < iters + 2; i++) {
+        if (use_graph && i == 1) {
+            cudaGraph_t gr = nullptr;
+            cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+            const cudaError_t e = n ? n->run(din, false, dout, false, W, H, s) : fn->run(din, dout, s);
+            if (cudaStreamEndCapture(s, &gr) != cudaSuccess || e != cudaSuccess || cudaGraphInstantiate(&gx, gr, 0) != cudaSuccess) {
+                fprintf(stderr, "graph capture failed: %s\n", cudaGetErrorString(e));
+                return 1;
+            }
+            cudaGraphDestroy(gr);
+        }
         cudaEventRecord(a, s);
-        cudaError_t e = n ? n->run(din, false, dout, false, W, H, s) : fn->run(din, dout, s);
+        cudaError_t e = gx ? cudaGraphLaunch(gx, s) : n ? n->run(din, false, dout, false, W, H, s) : fn->run(din, dout, s);
         cudaEventRecord(b, s);
         if (e != cudaSuccess || cudaEventSynchronize(b) != cudaSuccess) {
             fprintf(stderr, "run failed: %s\n", cudaGetErrorString(e != cudaSuccess ? e : cudaGetLastError()));

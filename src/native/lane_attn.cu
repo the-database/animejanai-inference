@@ -10,6 +10,11 @@ namespace ajinative {
 namespace {
 
 __device__ __forceinline__ uint32_t h2u(half2 h) { return *reinterpret_cast<uint32_t *>(&h); }
+// sigmoid of two gate logits in fp16 (exp2 and rcp in half2; the gated output is stored as fp16 anyway)
+__device__ __forceinline__ half2 sigm2(half2 g)
+{
+    return h2rcp(__hadd2(__float2half2_rn(1.f), h2exp2(__hmul2(g, __float2half2_rn(-1.4426950408889634f)))));
+}
 __device__ __forceinline__ half2 u2h(uint32_t u) { return *reinterpret_cast<half2 *>(&u); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -577,6 +582,17 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
             sc[2 * np + 1][0] = d1[0];
             sc[2 * np + 1][1] = d1[1];
         }
+        if (p.gate && kb == nkb - 1) {
+            // the warp's 16 query rows in sq are read for the last time (S above consumed them): copy the gate
+            // logits of the same rows there, under this iteration's softmax and PV
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const int i = lane + j * 32, r = warp * 16 + (i >> 2), c = i & 3, t = (qb << 8) + r;
+                const int y = qy0 + t / ws, x = qx0 + t % ws;
+                if (y >= 0 && y < p.H && x >= 0 && x < p.W) cp16(&sq[r][c * 8], p.gate + ((size_t)y * p.W + x) * p.sg + p.go + h * p.ho + c * 8);
+            }
+            cp_commit();
+        }
         half2 x0 = u2h(sc[0][0]), x1 = u2h(sc[0][1]);
 #pragma unroll
         for (int n = 1; n < 8; n++) {
@@ -646,6 +662,10 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
         }
         __syncthreads();  // buf is free for the stage after next
     }
+    if (p.gate) {
+        cp_wait<0>();
+        __syncwarp();
+    }
 #pragma unroll
     for (int hh = 0; hh < 2; hh++) {
         float l = hh ? l1 : l0;
@@ -668,12 +688,9 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
         for (int n = 0; n < 4; n++) {
             const int d = n * 8 + tq * 2;
             float v0 = o[n][2 * hh] * inv, v1 = o[n][2 * hh + 1] * inv;
-            if (p.gate) {
-                const float2 gl = __half22float2(*reinterpret_cast<const half2 *>(p.gate + px * p.sg + p.go + h * p.ho + d));
-                v0 *= 1.f / (1.f + __expf(-gl.x));
-                v1 *= 1.f / (1.f + __expf(-gl.y));
-            }
-            *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.ho + d) = __floats2half2_rn(v0, v1);
+            half2 ov = __floats2half2_rn(v0, v1);
+            if (p.gate) ov = __hmul2(ov, sigm2(*reinterpret_cast<const half2 *>(&sq[r][d])));
+            *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.ho + d) = ov;
         }
     }
     if (track) {
@@ -728,6 +745,17 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
         qa[1][hh] = __ldg(reinterpret_cast<const unsigned *>(q + 16));
         qa[1][2 + hh] = __ldg(reinterpret_cast<const unsigned *>(qtab + r * 8 + 2 * tq));
     }
+    // the gate logits of this lane's outputs, loaded now so their latency hides under the attention
+    uint32_t gl[2][4] = {};
+    if (p.gate)
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int r = warp * 16 + g + hh * 8, y = y0 + (r >> 3), x = x0 + (r & 7);
+            if (y < 0 || y >= p.H || x < 0 || x >= p.W) continue;
+            const half *gt = p.gate + ((size_t)y * p.W + x) * p.sg + p.go + h * p.ho + 2 * tq;
+#pragma unroll
+            for (int n = 0; n < 4; n++) gl[hh][n] = __ldg(reinterpret_cast<const unsigned *>(gt + n * 8));
+        }
     cp_wait<0>();
     __syncthreads();
     // S = Q K^T (fp16 sums): s[n][0] rows g, s[n][1] rows g + 8, keys 8 n + 2 tq (+1)
@@ -793,11 +821,16 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
         const int r = warp * 16 + g + hh * 8, y = y0 + (r >> 3), x = x0 + (r & 7);
         if (y < 0 || y >= p.H || x < 0 || x >= p.W) continue;
         const float iv = hh ? i1 : i0;
-        half *o = p.out + ((size_t)y * p.W + x) * p.so + p.oo + h * p.ho + 2 * tq;
+        const size_t px = (size_t)y * p.W + x;
+        half *o = p.out + px * p.so + p.oo + h * p.ho + 2 * tq;
 #pragma unroll
         for (int n = 0; n < 4; n++) {
-            const float2 v = u2f(pv[n][hh]);
-            *reinterpret_cast<half2 *>(o + n * 8) = __floats2half2_rn(v.x * iv, v.y * iv);
+            float2 v = u2f(pv[n][hh]);
+            v.x *= iv;
+            v.y *= iv;
+            half2 ov = __floats2half2_rn(v.x, v.y);
+            if (p.gate) ov = __hmul2(ov, sigm2(u2h(gl[hh][n])));  // O * sigmoid(gate)
+            *reinterpret_cast<half2 *>(o + n * 8) = ov;
         }
     }
 #else
@@ -956,16 +989,18 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
         kern<<<grid, 128, smem, s>>>(p);
         return cudaGetLastError();
     };
-    if (mode == 1 && a.cd == 24 && !a.gate && !std::getenv("AJI_LANE_OLDNEAR")) {
+    if (mode == 1 && a.cd == 24 && !std::getenv("AJI_LANE_OLDNEAR")) {
         const int units = p.nwin * a.heads;
         k_near<<<(unsigned)((units + 1) / 2), 256, 0, s>>>(p, units);
         return cudaGetLastError();
     }
-    if (mode == 0 && a.cd == 24 && a.ws <= 32 && p.T % 256 == 0 && !std::getenv("AJI_LANE_OLDFAR")) {
+    // k_far copies the gate logits in 16-byte pieces
+    const bool g16 = !a.gate || (a.sg % 8 == 0 && a.go % 8 == 0 && p.ho % 8 == 0 && (uintptr_t)a.gate % 16 == 0);
+    if (mode == 0 && a.cd == 24 && a.ws <= 32 && p.T % 256 == 0 && g16 && !std::getenv("AJI_LANE_OLDFAR")) {
         k_far<false><<<(unsigned)p.nwin * a.heads * (p.T / 256), 512, 0, s>>>(p);
         return cudaGetLastError();
     }
-    if (mode == 2 && a.cd == 24 && !std::getenv("AJI_LANE_OLDFAR")) {
+    if (mode == 2 && a.cd == 24 && g16 && !std::getenv("AJI_LANE_OLDFAR")) {
         k_far<true><<<(unsigned)p.nt * a.heads, 512, 0, s>>>(p);
         return cudaGetLastError();
     }
