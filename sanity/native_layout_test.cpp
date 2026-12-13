@@ -196,7 +196,16 @@ int test_cuda_span_gates(Gate gate_type)
     CHECK(layout(p, 1920, 1080, &L, &why));
     CHECK(L.buffer_bytes.size() == 6);
     CHECK(check_live_slots(p, L, {}) == 0);
+    CHECK(L.fits_rgb(1, 0));  // separate gate buffers
     reuse_cuda_gate_buffers(p, L);
+    CHECK(L.fits_rgb(1, 0));
+    // At 48 channels the stem slot fits the scaled output exactly.
+    Layout small = L;
+    --small.buffer_bytes[small.buffer[0]];
+    CHECK(!small.fits_rgb(1, 0));
+    small = L;
+    small.buffer_bytes[small.buffer[1]] = size_t(3) * 1920 * 1080 * 2 - 1;
+    CHECK(!small.fits_rgb(1, 0));
     CHECK(check_live_slots(p, L, {9, 12, 15}) == 0);
     CHECK(L.buffer_bytes.size() == 5);
     CHECK(L.buffer[3] != L.buffer[6]);  // the join still needs block one's output

@@ -1,34 +1,9 @@
-// The allocator's live pointers give a process-local baseline, even when another
-// process uses the GPU or the driver retains pages after cudaFree.
 #include "aji_image.h"
-
-#include <cuda_runtime_api.h>
-#include <cupti.h>
+#include "cuda_allocations.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <map>
-
-struct Allocations {
-    std::map<void *, size_t> live;
-    size_t allocations = 0;
-};
-
-static void CUPTIAPI allocation(void *user, CUpti_CallbackDomain, CUpti_CallbackId id, const void *data)
-{
-    const auto &cb = *static_cast<const CUpti_CallbackData *>(data);
-    if (cb.callbackSite != CUPTI_API_EXIT || *static_cast<const cudaError_t *>(cb.functionReturnValue) != cudaSuccess) return;
-    auto &state = *static_cast<Allocations *>(user);
-    if (id == CUPTI_RUNTIME_TRACE_CBID_cudaMalloc_v3020) {
-        const auto &p = *static_cast<const cudaMalloc_v3020_params *>(cb.functionParams);
-        state.live[*p.devPtr] = p.size;
-        ++state.allocations;
-    } else if (id == CUPTI_RUNTIME_TRACE_CBID_cudaFree_v3020) {
-        const auto &p = *static_cast<const cudaFree_v3020_params *>(cb.functionParams);
-        state.live.erase(p.devPtr);
-    }
-}
 
 static bool exercise(aji_img_ctx *ctx, const char *path, const Allocations &state, bool probe)
 {
@@ -82,13 +57,7 @@ int main()
 
     Allocations state;
     CUpti_SubscriberHandle sub{};
-    auto rc = cuptiSubscribe(&sub, allocation, &state);
-    if (rc == CUPTI_SUCCESS)
-        rc = cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaMalloc_v3020);
-    if (rc == CUPTI_SUCCESS)
-        rc = cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaFree_v3020);
-    bool ok = rc == CUPTI_SUCCESS;
-    if (!ok) std::fprintf(stderr, "CUPTI allocation tracing failed (%d)\n", (int)rc);
+    bool ok = trace_allocations(state, sub);
     if (ok) {
         for (const char *name : names) {
             const auto path = (std::filesystem::u8path(dir) / name).u8string();

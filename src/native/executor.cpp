@@ -153,6 +153,10 @@ std::unique_ptr<Executor> Executor::create(const Plan &plan, int in_w, int in_h,
     for (size_t t = 0; t < L.buffer.size(); t++)
         if (L.buffer[t] >= 0) e->tensor_[t] = e->buffers_[L.buffer[t]];
 
+    // Check the physical slots after gate reuse, while the allocation sizes are available.
+    if (e->steps_.size() >= 2)
+        e->rgb_fits_ = L.fits_rgb(e->steps_[1].dst, e->steps_[0].dst);
+
     // tile variants from the ops' shapes
     const bool tune_packed_tiles = e->packed_links_ && use_hd_span_tuning();
     int body_index = 0;
@@ -209,13 +213,9 @@ bool Executor::enable_gate_projection()
 // input RGB. Its output is dead once the fused projection has completed.
 void Executor::hd_frame_buffers(void *(&io)[2]) const
 {
-    if (!fused_projection_ || uses_fp8() || !hd_span_reuses_rgb(current_cuda_sm())) return;
+    if (!fused_projection_ || uses_fp8() || !rgb_fits_) return;
     const int stem = steps_[0].dst, first = steps_[1].dst, projected = steps_.back().src;
-    if (stem < 0 || first < 0 || projected < 0 || tensor_[first] == tensor_[stem] ||
-        tensor_[projected] == tensor_[stem]) return;
-    // Each spatial feature pixel holds 48 or 64 halfs. Unshuffled RGB
-    // needs 3*2*2 on input and depth-to-space RGB needs 3*4*4 on output.
-    if (steps_[0].op.cout < 48 || steps_[1].op.cout < 12) return;
+    if (projected < 0 || tensor_[first] == tensor_[stem] || tensor_[projected] == tensor_[stem]) return;
     io[0] = tensor_[first];
     io[1] = tensor_[stem];
 }

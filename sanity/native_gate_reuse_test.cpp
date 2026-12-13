@@ -23,8 +23,6 @@ static_assert(!hd_span_fuses_sm(8, 0) && !hd_span_fuses_sm(9, 0));
 static_assert(hd_span_tuned_sm(8, 9) && hd_span_tuned_sm(12, 0));
 static_assert(!hd_span_tuned_sm(8, 0) && !hd_span_tuned_sm(8, 6) && !hd_span_tuned_sm(9, 0));
 
-static_assert(hd_span_reuses_rgb(120) && !hd_span_reuses_rgb(86) && !hd_span_reuses_rgb(89));
-
 static void check_cuda(cudaError_t err)
 {
     if (err != cudaSuccess) {
@@ -189,7 +187,7 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
     auto video = FrameNet::lowered(plan, w, h, nullptr, &why, precision);
     if (!video) { std::fprintf(stderr, "%s: %s\n", path, why.c_str()); return false; }
     void *const *rgb = video->frame_buffers();
-    const bool expect_rgb = fuse && !fp8 && current_cuda_sm() == 120;
+    const bool expect_rgb = fuse && !fp8;
     if ((rgb != nullptr) != expect_rgb || (rgb && (!rgb[0] || !rgb[1] || rgb[0] == rgb[1]))) {
         std::fprintf(stderr, "%s [%s]: unexpected frame buffers\n", path, mode.c_str());
         return false;
@@ -330,6 +328,24 @@ static bool compare(const char *path, int channels, Gate gate, const std::string
             if (!std::equal(expected.begin(), expected.begin() + n, actual.begin()) || actual[n] != 0xa5a5) {
                 std::fprintf(stderr, "%s [%s]: 322x182 tile output or trailing guard differs\n", path, mode.c_str());
                 passed = false;
+            }
+            // Exercise the SM86 Balanced layout even when this GPU normally reuses gate residuals.
+            if (rgb && channels == 64 && !separate_video) {
+                auto ro = Executor::create(plan, tile_w, tile_h, nullptr, &why, GateBuffers::ReadOnlyResidual);
+                void *pair[2] = {};
+                if (ro && ro->enable_gate_projection()) ro->hd_frame_buffers(pair);
+                if (!pair[0] || !pair[1] || pair[0] == pair[1]) {
+                    std::fprintf(stderr, "%s: no RGB buffers with separate residuals: %s\n", path, why.c_str());
+                    passed = false;
+                } else {
+                    check_cuda(cudaMemcpy(pair[0], in, size_t(3) * tile_w * tile_h * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
+                    check_cuda(ro->run(pair[0], pair[1], nullptr));
+                    check_cuda(cudaMemcpy(actual.data(), pair[1], n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (!std::equal(expected.begin(), expected.begin() + n, actual.begin())) {
+                        std::fprintf(stderr, "%s: shared frame buffers with separate residuals differ\n", path);
+                        passed = false;
+                    }
+                }
             }
         }
     }

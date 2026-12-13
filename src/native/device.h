@@ -30,12 +30,6 @@ inline constexpr bool hd_span_fuses_sm(int major, int minor)
     return (major == 8 && minor == 6) || hd_span_tuned_sm(major, minor);
 }
 
-// Other fused gate layouts keep their separate RGB allocations.
-inline constexpr bool hd_span_reuses_rgb(int sm)
-{
-    return sm == 120;
-}
-
 // Whether the current device's L2 is 32 MB or more (RTX 4090 72 MB, 5090 96 MB; RTX A5000 / 30-series
 // 6 MB). With a small L2, rows prefetched ahead of use are evicted again before they are read.
 inline bool large_l2()
