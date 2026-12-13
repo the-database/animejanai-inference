@@ -255,6 +255,50 @@ __global__ void k_gate(const half *ab, int sab, const half *bln, int sb, const f
     v[px * sv + c] = __float2half(gelu(__half2float(ab[px * sab + c])) * g);
 }
 
+// k_gate with a thread per pixel and 8 channels (16-byte loads); C a multiple of 8 and at most 64, strides multiples of 8
+__global__ void __launch_bounds__(256) k_gate8(const half *ab, int sab, const half *bln, int sb, const float *dw, const float *dwb, half *v, int sv, int Wp,
+                                               int Hp, int C)
+{
+    __shared__ float sw[64 * 10];  // [k][c]: taps 0-8, then the bias
+    for (int i = threadIdx.x; i < C * 10; i += 256) {
+        const int k = i / C, c = i % C;
+        sw[i] = k < 9 ? dw[c * 9 + k] : dwb[c];
+    }
+    __syncthreads();
+    const int nc = C / 8;
+    const long long n = (long long)Wp * Hp * nc, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c0 = (int)(i % nc) * 8;
+    const long long px = i / nc;
+    const int Y = (int)(px / Wp), X = (int)(px % Wp);
+    float a[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) a[j] = sw[9 * C + c0 + j];
+#pragma unroll
+    for (int k = 0; k < 9; k++) {
+        const int y = Y + k / 3 - 1, x = X + k % 3 - 1;
+        if (y < 0 || y >= Hp || x < 0 || x >= Wp) continue;
+        const uint4 q = __ldg(reinterpret_cast<const uint4 *>(bln + ((size_t)y * Wp + x) * sb + c0));
+        const half2 *h = reinterpret_cast<const half2 *>(&q);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 f = __half22float2(h[j]);
+            a[2 * j] = fmaf(sw[k * C + c0 + 2 * j], f.x, a[2 * j]);
+            a[2 * j + 1] = fmaf(sw[k * C + c0 + 2 * j + 1], f.y, a[2 * j + 1]);
+        }
+    }
+    const uint4 q = __ldg(reinterpret_cast<const uint4 *>(ab + px * sab + c0));
+    const half2 *h = reinterpret_cast<const half2 *>(&q);
+    uint4 o;
+    half2 *oh = reinterpret_cast<half2 *>(&o);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float2 f = __half22float2(h[j]);
+        oh[j] = __floats2half2_rn(gelu(f.x) / (1.f + __expf(-a[2 * j])), gelu(f.y) / (1.f + __expf(-a[2 * j + 1])));
+    }
+    *reinterpret_cast<uint4 *>(v + px * sv + c0) = o;
+}
+
 // ---- Flash-ATD
 constexpr int AT = 64, AC = 128, PT = 256, PCH = 32;  // atoms, channels, tokens per pool CTA, per chunk
 
@@ -760,6 +804,10 @@ cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *d
 cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
                     cudaStream_t s)
 {
+    if (C % 8 == 0 && C <= 64 && sab % 8 == 0 && sb % 8 == 0 && sv % 8 == 0) {
+        k_gate8<<<blocks((long long)Wp * Hp * (C / 8), 256), 256, 0, s>>>((const half *)ab, sab, (const half *)bln, sb, dw, dwb, (half *)v, sv, Wp, Hp, C);
+        return cudaGetLastError();
+    }
     k_gate<<<blocks((long long)Wp * Hp * C, 256), 256, 0, s>>>((const half *)ab, sab, (const half *)bln, sb, dw, dwb, (half *)v, sv, Wp, Hp, C);
     return cudaGetLastError();
 }
