@@ -102,6 +102,7 @@ struct LaneP {
     int sg, go;
     half *out;
     int so, oo;
+    int o16;  // out rows 16-byte aligned (so, oo, ho multiples of 8): k_far / k_near store whole chunks
 };
 
 // mirror reflection without repeating the edge (one reflection: the callers keep pads under n)
@@ -726,7 +727,20 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
             float v0 = o[n][2 * hh] * inv, v1 = o[n][2 * hh + 1] * inv;
             half2 ov = __floats2half2_rn(v0, v1);
             if (p.gate) ov = __hmul2(ov, sigm2(*reinterpret_cast<const half2 *>(&sq[r][d])));
-            *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.ho + d) = ov;
+            if (p.o16)
+                *reinterpret_cast<half2 *>(&sq[r][d]) = ov;  // the warp's own rows (its gate element read above)
+            else
+                *reinterpret_cast<half2 *>(p.out + px * p.so + p.oo + h * p.ho + d) = ov;
+        }
+    }
+    if (p.o16) {
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int i = lane + j * 32, r = warp * 16 + (i >> 2), c = i & 3, t = (qb << 8) + r;
+            const int y = qy0 + t / ws, x = qx0 + t % ws;
+            if (y >= 0 && y < p.H && x >= 0 && x < p.W)
+                *reinterpret_cast<uint4 *>(p.out + ((size_t)y * p.W + x) * p.so + p.oo + h * p.ho + c * 8) = *reinterpret_cast<const uint4 *>(&sq[r][c * 8]);
         }
     }
     if (track) {
@@ -880,7 +894,20 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
             half2 ov = __floats2half2_rn(v.x, v.y);
             if (GS) ov = __hmul2(ov, sigm2(*reinterpret_cast<const half2 *>(&sg[un][r][nswz(r, n) * 8 + 2 * tq])));
             else if (p.gate) ov = __hmul2(ov, sigm2(u2h(gl[hh][n])));  // O * sigmoid(gate)
-            *reinterpret_cast<half2 *>(o + n * 8) = ov;
+            if (p.o16)
+                *reinterpret_cast<half2 *>(&sq[un][r][nswz(r, n) * 8 + 2 * tq]) = ov;  // the warp's own query rows
+            else
+                *reinterpret_cast<half2 *>(o + n * 8) = ov;
+        }
+    }
+    if (p.o16) {
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int i = lane + j * 32, r = warp * 16 + (i >> 2), c = i & 3, y = y0 + (r >> 3), x = x0 + (r & 7);
+            if (y >= 0 && y < p.H && x >= 0 && x < p.W)
+                *reinterpret_cast<uint4 *>(p.out + ((size_t)y * p.W + x) * p.so + p.oo + h * p.ho + c * 8) =
+                    *reinterpret_cast<const uint4 *>(&sq[un][r][nswz(r, c) * 8]);
         }
     }
 #else
@@ -998,6 +1025,7 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
     p.out = (half *)a.out;
     p.so = a.so;
     p.oo = a.oo;
+    p.o16 = a.so % 8 == 0 && a.oo % 8 == 0 && p.ho % 8 == 0 && (uintptr_t)a.out % 16 == 0;
     int mode;
     unsigned grid;
     if (tile) {

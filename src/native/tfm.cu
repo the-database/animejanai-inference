@@ -1837,6 +1837,7 @@ __global__ void __launch_bounds__(512, 2) k_dwmm_fr2(DwmmP p)
         const half *halo = reinterpret_cast<const half *>(sw + CW + CT + CB);          // [4][66][16]
         const half *gate = reinterpret_cast<const half *>(sw + CW + CT + CB + CHALO);  // [128][16]
         {
+            // the depthwise conv in fp32 (fp16 pairs cost 0.5-1.5 dB), then times the gate half
             float4 a = *reinterpret_cast<const float4 *>(tb + dq);
 #pragma unroll
             for (int dy = 0; dy < 3; dy++)
@@ -1864,14 +1865,16 @@ __global__ void __launch_bounds__(512, 2) k_dwmm_fr2(DwmmP p)
             mma32(acc[2 * n + 1], pa, b.z, b.w);
         }
     }
+    // the output tile [128][128] fp16 in shared memory (16-byte chunks swizzled by row), the residual read from and
+    // the sums written to the same places, then stored in whole 16-byte chunks
     constexpr int cpr = 16;  // 16-byte chunks per fp16 row of 128 columns
-    const unsigned char *sres = reinterpret_cast<const unsigned char *>(smw);
+    unsigned char *sres = reinterpret_cast<unsigned char *>(smw);
+    __syncthreads();  // every warp is done with the stages
     if (p.add1) {
-        __syncthreads();  // every warp is done with the stages
         for (int i = tid; i < 128 * cpr; i += NT) {
             const int lr = i / cpr, chn = i % cpr, yy = y0 + (lr >> 6);
             if (yy < p.H)
-                cp16(reinterpret_cast<unsigned char *>(smw) + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16),
+                cp16(sres + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16),
                      reinterpret_cast<const char *>(p.add1) + ((size_t)yy * p.W + x0 + (lr & 63)) * p.s1 * 2 + chn * 16, 16);
         }
         cp_wait();
@@ -1883,17 +1886,23 @@ __global__ void __launch_bounds__(512, 2) k_dwmm_fr2(DwmmP p)
         const float2 bb = p.bias ? __ldg(reinterpret_cast<const float2 *>(p.bias + c)) : make_float2(0.f, 0.f);
 #pragma unroll
         for (int hh = 0; hh < 2; hh++) {
-            const int lr = tg * 16 + g + hh * 8, yy = y0 + (lr >> 6);
-            if (yy >= p.H) continue;
+            const int lr = tg * 16 + g + hh * 8;
+            half2 *e = reinterpret_cast<half2 *>(sres + lr * cpr * 16 + ((N ^ g) * 16) + tq * 4);
             float v0 = acc[nn][2 * hh] + bb.x, v1 = acc[nn][2 * hh + 1] + bb.y;
             if (p.add1) {
-                const float2 f = __half22float2(*reinterpret_cast<const half2 *>(sres + lr * cpr * 16 + ((N ^ g) * 16) + tq * 4));
+                const float2 f = __half22float2(*e);
                 v0 += f.x;
                 v1 += f.y;
             }
-            const size_t r = (size_t)yy * p.W + x0 + (lr & 63);
-            *reinterpret_cast<half2 *>(reinterpret_cast<half *>(p.out) + r * p.so + c) = __floats2half2_rn(v0, v1);
+            *e = __floats2half2_rn(v0, v1);
         }
+    }
+    __syncthreads();
+    for (int i = tid; i < 128 * cpr; i += NT) {
+        const int lr = i / cpr, chn = i % cpr, yy = y0 + (lr >> 6);
+        if (yy < p.H)
+            *reinterpret_cast<uint4 *>(reinterpret_cast<half *>(p.out) + ((size_t)yy * p.W + x0 + (lr & 63)) * p.so + chn * 8) =
+                *reinterpret_cast<const uint4 *>(sres + lr * cpr * 16 + ((chn ^ (lr & 7)) * 16));
     }
 #else
     __trap();
@@ -2601,7 +2610,7 @@ cudaError_t tdwgemm(const TMat &w, const TDwGemm &g, cudaStream_t s)
         if (attr != cudaSuccess) return attr;
         if ((g.add1 && g.add1_f32) || !g.dw_t || dwc % 16 || (uintptr_t)g.dw_t % 16) return cudaErrorNotSupported;
         static const bool old1 = std::getenv("AJI_FR_DWMM_OLD") != nullptr;
-        if (!a16 && !old1) {
+        if (!a16 && !old1 && g.so % 8 == 0 && (uintptr_t)g.out % 16 == 0) {
             constexpr int sm2 = 2 * FR_CH * 16 + 128 * FR2_AS * 2;
             static const cudaError_t attr2 = cudaFuncSetAttribute(k_dwmm_fr2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm2);
             if (attr2 != cudaSuccess) return attr2;
