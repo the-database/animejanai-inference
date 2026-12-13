@@ -452,7 +452,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     lt.add(&f->GS, M * C * 2, {{8, 15}});
     lt.add(&f->BODY, M * C * 2, {{10, 11}});
     lt.add(&f->R16, M * C * 2, {{13, 13}});
-    lt.add(&f->TM0, LM * 96, {{11, 13}});
+    lt.add(&f->TM0, LM * 96, {{11, 12}});
     lt.add(&f->T0, LM * 64, {{12, 14}});
     lt.add(&f->TM1, LM * 96, {{13, 14}});
     lt.add(&f->T1, LM * 64, {{14, 14}});
@@ -745,12 +745,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // 10-14: dual-origin tail
     CK(conv16(conv_after, GS, C, BODY, C, h, w, GAct::None, FIRST, C));
     CK(conv16(tail_unpack, BODY, C, O, C, h, w, GAct::None));
-    K(fr_d2s(O, C, 32, TM0, 48, w, h, s));
-    K(tconvert((const uint16_t *)XF + 16, false, 32, (uint16_t *)TM0 + 32, false, 48, LM, 16, s));
+    K(fr_tail_tm(O, nullptr, C, XF, TM0, w, h, s));
     CK(conv16(tail_mix, TM0, 48, T0, 32, Hp, Wp, GAct::Gelu));
     CK(lin16(*side_unpack, SS, nullptr, nullptr, R16));
-    K(fr_unpack_fill(R16, C, 32, TM0, 48, TM1, 48, false, w, h, s));
-    K(tconvert((const uint16_t *)XF + 16, false, 32, (uint16_t *)TM1 + 32, false, 48, LM, 16, s));
+    K(fr_tail_tm(O, R16, C, XF, TM1, w, h, s));
     CK(conv16(tail_mix, TM1, 48, T1, 32, Hp, Wp, GAct::Gelu));
     K(fr_avg(T0, T1, 32, TACT, 32, LM, 32, s));
     pr.mark(P_UP);
@@ -762,9 +760,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     CK(block(priv[1], xs));
     CK(lin16(*priv_proj, xs, SRC, nullptr, DV));
     // 18-23: phase head and output
-    K(fr_tprime(TACT, 32, DV, C, PHIN, 64, w, h, s));
-    K(tconvert((const uint16_t *)XF + 16, false, 32, (uint16_t *)PHIN + 32, false, 64, LM, 16, s));
-    K(tconvert(PB, false, 16, (uint16_t *)PHIN + 48, false, 64, LM, 16, s));
+    K(fr_tail_phin(TACT, 32, DV, C, XF, PB, PHIN, w, h, s));
     CK(conv16(tail_last, TACT, 32, TL, 16, Hp, Wp, GAct::None));
     CK(conv16(in_conv, PHIN, 64, AB, 96, Hp, Wp, GAct::None));
     K(tlayernorm2((const uint16_t *)AB + 48, false, 96, BLN, false, 48, LM, 48, 48, gate_norm.g, gate_norm.b, gate_norm.eps, s));

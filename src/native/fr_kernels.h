@@ -36,8 +36,6 @@ cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int 
                    bool f32, int w, int h, cudaStream_t s);
 // d16 = a - b ([M][C], both fp32 or both fp16; fp16 out).
 cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int C, cudaStream_t s);
-// dst channels 0..31 = tact + 0.125 depth-to-space(dv) (LR).
-cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *dst, int sd, int w, int h, cudaStream_t s);
 // v = gelu(ab[..][c]) * sigmoid(dw3x3(bln)[c] + dwb[c]) for c < C (LR maps; dw [C][9]).
 cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
                     cudaStream_t s);
@@ -53,6 +51,12 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 // out = conv3x3(in) + bias (+ r1): 128 -> 128 channels, zero padding, fp16 sums; wfrag from fr_conv128_pack (device),
 // bias gconv's half2[64]. NHWC fp16, strides multiples of 8.
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, cudaStream_t s);
+
+// The tail's LR inputs (strides multiples of 8). TM [Hp*Wp][48]: [0, 32) = d2s(o), or with r16 d2s(r16) one pixel up and
+// left (d2s(o) in the first row and column); [32, 48) = xf's channels [16, 32) (xf [Hp*Wp][32]). o, r16: [h*w][ss].
+cudaError_t fr_tail_tm(const void *o, const void *r16, int ss, const void *xf, void *dst, int w, int h, cudaStream_t s);
+// PHIN [Hp*Wp][64]: [0, 32) = tact + d2s(dv) / 8, [32, 48) = xf's [16, 32), [48, 64) = pb ([Hp*Wp][16]).
+cudaError_t fr_tail_phin(const void *tact, int st, const void *dv, int sdv, const void *xf, const void *pb, void *dst, int w, int h, cudaStream_t s);
 
 }  // namespace ajinative
 

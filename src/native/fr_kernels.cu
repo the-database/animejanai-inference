@@ -237,18 +237,6 @@ __global__ void k_sub(const T *a, const T *b, half *d, long long n)
     if (i < n) d[i] = __float2half(ldv(a, i) - ldv(b, i));
 }
 
-__global__ void k_tprime(const half *tact, int st, const half *dv, int sdv, half *dst, int sd, int w, int h)
-{
-    const int Wp = 2 * w;
-    const long long n = (long long)Wp * 2 * h * 32, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int c = (int)(i & 31);
-    const long long px = i >> 5;
-    const int Y = (int)(px / Wp), X = (int)(px % Wp);
-    const float v = __half2float(tact[px * st + c]) + 0.125f * __half2float(dv[((size_t)(Y >> 1) * w + (X >> 1)) * sdv + c * 4 + (Y & 1) * 2 + (X & 1)]);
-    dst[px * sd + c] = __float2half(v);
-}
-
 __global__ void k_gate(const half *ab, int sab, const half *bln, int sb, const float *dw, const float *dwb, half *v, int sv, int Wp, int Hp, int C)
 {
     const long long n = (long long)Wp * Hp * C, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -732,6 +720,80 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
     }
 }
 
+
+// 8 channels (group g < 4) of depth-to-space(src) at LR pixel (Y, X): src [h*w][ss], 32 x 4 channels
+__device__ __forceinline__ void d2s8(const half *src, int ss, int w, int Y, int X, int g, float (&v)[8])
+{
+    const uint4 *q = reinterpret_cast<const uint4 *>(src + ((size_t)(Y >> 1) * w + (X >> 1)) * ss + 32 * g);
+    const int ph = (Y & 1) * 2 + (X & 1);
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const uint4 u = __ldg(q + k);  // halves 8k .. 8k + 7: channels 2k (4 phases), 2k + 1
+        const uint32_t w0 = (ph >> 1) ? u.y : u.x, w1 = (ph >> 1) ? u.w : u.z;
+        v[2 * k] = __half2float(__ushort_as_half((unsigned short)((ph & 1) ? w0 >> 16 : w0 & 0xffffu)));
+        v[2 * k + 1] = __half2float(__ushort_as_half((unsigned short)((ph & 1) ? w1 >> 16 : w1 & 0xffffu)));
+    }
+}
+__device__ __forceinline__ uint4 pack8(const float (&v)[8])
+{
+    uint4 o;
+    half2 *h = reinterpret_cast<half2 *>(&o);
+#pragma unroll
+    for (int k = 0; k < 4; k++) h[k] = __floats2half2_rn(v[2 * k], v[2 * k + 1]);
+    return o;
+}
+
+// The tail's LR inputs, a thread per pixel and 8 channels. TM (48 channels): [0, 32) = d2s(o), or with r16 d2s(r16)
+// one pixel up and left (d2s(o) in the first row and column); [32, 48) = xf's [16, 32). PHIN (64): [0, 32) = tact +
+// d2s(dv) / 8, [32, 48) = xf's [16, 32), [48, 64) = pb.
+__global__ void k_tail_tm(const half *o, const half *r16, int ss, const half *xf, half *dst, int w, int h)
+{
+    const int Wp = 2 * w;
+    const long long n = (long long)Wp * 2 * h * 6, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int g = (int)(i % 6);
+    const long long px = i / 6;
+    const int Y = (int)(px / Wp), X = (int)(px % Wp);
+    uint4 r;
+    if (g >= 4)
+        r = __ldg(reinterpret_cast<const uint4 *>(xf + px * 32 + 16 + 8 * (g - 4)));
+    else {
+        float v[8];
+        if (r16 && Y >= 1 && X >= 1) d2s8(r16, ss, w, Y - 1, X - 1, g, v);
+        else d2s8(o, ss, w, Y, X, g, v);
+        r = pack8(v);
+    }
+    *reinterpret_cast<uint4 *>(dst + px * 48 + 8 * g) = r;
+}
+__global__ void k_tail_phin(const half *tact, int st, const half *dv, int sdv, const half *xf, const half *pb, half *dst, int w, int h)
+{
+    const int Wp = 2 * w;
+    const long long n = (long long)Wp * 2 * h * 8, i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int g = (int)(i & 7);
+    const long long px = i >> 3;
+    const int Y = (int)(px / Wp), X = (int)(px % Wp);
+    uint4 r;
+    if (g >= 6)
+        r = __ldg(reinterpret_cast<const uint4 *>(pb + px * 16 + 8 * (g - 6)));
+    else if (g >= 4)
+        r = __ldg(reinterpret_cast<const uint4 *>(xf + px * 32 + 16 + 8 * (g - 4)));
+    else {
+        float v[8];
+        d2s8(dv, sdv, w, Y, X, g, v);
+        const uint4 t = __ldg(reinterpret_cast<const uint4 *>(tact + px * st + 8 * g));
+        const half2 *th = reinterpret_cast<const half2 *>(&t);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const float2 f = __half22float2(th[k]);
+            v[2 * k] = f.x + 0.125f * v[2 * k];
+            v[2 * k + 1] = f.y + 0.125f * v[2 * k + 1];
+        }
+        r = pack8(v);
+    }
+    *reinterpret_cast<uint4 *>(dst + px * 64 + 8 * g) = r;
+}
+
 }  // namespace
 
 cudaError_t fr_stem(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const float *wf, const float *bf, const float *mean, void *xf,
@@ -806,12 +868,6 @@ cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int
     return cudaGetLastError();
 }
 
-cudaError_t fr_tprime(const void *tact, int st, const void *dv, int sdv, void *dst, int sd, int w, int h, cudaStream_t s)
-{
-    k_tprime<<<blocks((long long)w * h * 4 * 32, 256), 256, 0, s>>>((const half *)tact, st, (const half *)dv, sdv, (half *)dst, sd, w, h);
-    return cudaGetLastError();
-}
-
 cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const float *dw, const float *dwb, void *v, int sv, int Wp, int Hp, int C,
                     cudaStream_t s)
 {
@@ -865,6 +921,19 @@ cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int 
     if (attr != cudaSuccess) return attr;
     k_conv128<<<dim3((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16)), 256, C128_SMEM, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin,
                                                                                                (half *)out, so, (const half *)r1, s1, w, h);
+    return cudaGetLastError();
+}
+
+
+cudaError_t fr_tail_tm(const void *o, const void *r16, int ss, const void *xf, void *dst, int w, int h, cudaStream_t s)
+{
+    k_tail_tm<<<blocks((long long)w * h * 4 * 6, 256), 256, 0, s>>>((const half *)o, (const half *)r16, ss, (const half *)xf, (half *)dst, w, h);
+    return cudaGetLastError();
+}
+cudaError_t fr_tail_phin(const void *tact, int st, const void *dv, int sdv, const void *xf, const void *pb, void *dst, int w, int h, cudaStream_t s)
+{
+    k_tail_phin<<<blocks((long long)w * h * 4 * 8, 256), 256, 0, s>>>((const half *)tact, st, (const half *)dv, sdv, (const half *)xf, (const half *)pb,
+                                                                       (half *)dst, w, h);
     return cudaGetLastError();
 }
 
