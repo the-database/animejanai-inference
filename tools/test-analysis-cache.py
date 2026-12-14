@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+# Exercise TensorRT engine creation and locking on native-capable GPUs too.
+os.environ["AJI_NATIVE"] = "off"
 runtime, model, template, output = map(lambda p: Path(p).resolve(), sys.argv[1:5])
 assert sys.argv[5:] in ([], ["--lock-only"])
 lock_only = bool(sys.argv[5:])

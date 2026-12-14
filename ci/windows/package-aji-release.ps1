@@ -1,6 +1,6 @@
 # Stage the release artifacts of build-aji-release.bat and zip them flat into
 # three assets under <OutDir>\<tag>\ (see docs\BUILD-WINDOWS.md):
-#   aji-windows-x64.zip         the engine: dispatcher, aji_trt, aji_cuda, aji_dml, aji_vk, tools
+#   aji-windows-x64.zip         the engine, enabled observers and tools
 #   aji-trtrtx-windows-x64.zip  the opt-in TensorRT for RTX backend: aji_trtrtx.dll
 #                               and the two runtime DLLs it needs (never
 #                               tensorrt_rtx.exe, which the SDK licence keeps
@@ -35,11 +35,8 @@ $engine = foreach ($f in 'aji.dll', 'aji_dml.dll', 'aji_trt.dll', 'aji_cuda.dll'
     Get-Artifact $f
 }
 $trtrtx = @(Get-Artifact 'aji_trtrtx.dll')
-# The observation module is optional: its loader (aji_analysis.dll) and the
-# observer (aji_analysis_trt.dll). Like aji_trt, it takes the TensorRT
-# runtime, ONNX parser and per-GPU builder resources from the consumer's
-# install: the shared runtime packs (aji-runtime.json) or the TensorRT files
-# the consumer ships beside libaji. None of them is bundled here.
+# Ship the native observer and its TensorRT companion together. Only the
+# latter needs the consumer's runtime, parser and per-GPU builder resources.
 if ($analysisEnabled) {
     $engine += Get-Artifact 'aji_analysis.dll'
     $engine += Get-Artifact 'aji_analysis_trt.dll'

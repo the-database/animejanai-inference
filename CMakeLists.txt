@@ -149,6 +149,9 @@ set_target_properties(aji_native PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
 
+# Let the observer and focused tests pull only the native objects they use.
+add_library(aji_native_archive STATIC $<TARGET_OBJECTS:aji_native>)
+
 # aji_trt: TensorRT/CUDA backend (the former aji.dll).
 add_library(aji_trt SHARED src/aji_trt.cpp src/core/trt_engine.cpp
     src/aji_img_trt.cpp $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
@@ -180,27 +183,27 @@ set_target_properties(aji_cuda PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
 
-# Optional observation module: neither aji nor aji_trt imports it. Its model
-# parser, allocations and kernels are loaded only for an addon subscription,
-# and unloaded with its last observer.
+# The host loads aji_analysis separately from aji and aji_trt. Each observer
+# owns its GPU allocations. Only masks that need TensorRT load the companion DLL.
 option(AJI_BUILD_ANALYSIS "Build the optional Windows addon observation module" OFF)
 if(AJI_BUILD_ANALYSIS)
     if(NOT WIN32)
         message(FATAL_ERROR "AJI_BUILD_ANALYSIS currently supports Windows only")
     endif()
     string(REPLACE "nvinfer" "nvonnxparser" AJI_NVONNXPARSER "${AJI_NVINFER}")
-    # aji_analysis: what the player loads. It imports no CUDA or TensorRT
-    # library: it loads cudart/nvinfer/the ONNX parser (from the shared
-    # runtime packs when aji-runtime.json names them, like aji.dll does for
-    # aji_trt), then the observer aji_analysis_trt, and forwards to it.
-    add_library(aji_analysis SHARED src/aji_analysis_loader.cpp
+    # Only the native mask needs sm_80+. Keep the sampler on all CUDA targets.
+    target_sources(aji_native_archive PRIVATE src/native/isnet.cu)
+    target_include_directories(aji_native_archive PRIVATE include src)
+    set_target_properties(aji_native_archive PROPERTIES CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
+    set(analysis_sources src/aji_analysis.cpp src/analysis_kernels.cu src/kernels.cu
         src/core/fileio.cpp src/core/runtime_packs.cpp)
-    target_compile_definitions(aji_analysis PRIVATE ${AJI_PACK_DEFS}
+    add_library(aji_analysis SHARED src/aji_analysis_loader.cpp ${analysis_sources})
+    target_compile_definitions(aji_analysis PRIVATE AJI_NATIVE_ANALYSIS ${AJI_PACK_DEFS}
         AJI_PACK_NVONNXPARSER="${AJI_NVONNXPARSER}.dll")
-    target_include_directories(aji_analysis PUBLIC include)
-    set_target_properties(aji_analysis PROPERTIES CXX_VISIBILITY_PRESET hidden)
-    add_library(aji_analysis_trt SHARED src/aji_analysis.cpp src/analysis_kernels.cu src/kernels.cu
-        src/core/fileio.cpp src/core/runtime_packs.cpp)
+    target_include_directories(aji_analysis PUBLIC include PRIVATE src)
+    target_link_libraries(aji_analysis PRIVATE aji_native_archive CUDA::cuda_driver CUDA::cudart bcrypt)
+    set_target_properties(aji_analysis PROPERTIES CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    add_library(aji_analysis_trt SHARED ${analysis_sources})
     target_include_directories(aji_analysis_trt PUBLIC include PRIVATE ${AJI_TRT_INCLUDE})
     target_link_directories(aji_analysis_trt PRIVATE ${AJI_TRT_LIB})
     target_link_libraries(aji_analysis_trt PRIVATE ${AJI_NVINFER} ${AJI_NVONNXPARSER} CUDA::cuda_driver CUDA::cudart bcrypt)
@@ -485,13 +488,12 @@ target_link_libraries(aji_native_esrgan_lifetime_test PRIVATE ${AJI_NVINFER} CUD
 set_target_properties(aji_native_esrgan_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 # The test's HAT translation unit replays the CAB sums in fixed order. An archive supplies the
 # other native objects on demand, leaving the shipped HAT object and its atomic reductions alone.
-add_library(aji_native_test_archive STATIC $<TARGET_OBJECTS:aji_native>)
 add_executable(aji_native_hat_lifetime_test sanity/native_hat_lifetime_test.cpp sanity/hat_ordered_sums.cu
     src/native/hat.cpp src/aji_img_trt.cpp src/core/trt_engine.cpp $<TARGET_OBJECTS:aji_trt_common>)
 target_compile_definitions(aji_native_hat_lifetime_test PRIVATE AJI_TEST_ORDERED_HAT)
 target_include_directories(aji_native_hat_lifetime_test PRIVATE include src ${AJI_TRT_INCLUDE})
 target_link_directories(aji_native_hat_lifetime_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_native_hat_lifetime_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+target_link_libraries(aji_native_hat_lifetime_test PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
 set_target_properties(aji_native_hat_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
 add_library(aji_test_ordered_tfm OBJECT src/native/tfm.cu)
 target_include_directories(aji_test_ordered_tfm PRIVATE src)
@@ -504,7 +506,7 @@ foreach(family IN ITEMS dat fdat)
         $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_test_ordered_tfm>)
     target_include_directories(${target} PRIVATE include src ${AJI_TRT_INCLUDE})
     target_link_directories(${target} PRIVATE ${AJI_TRT_LIB})
-    target_link_libraries(${target} PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+    target_link_libraries(${target} PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
     set_target_properties(${target} PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 endforeach()
 add_executable(aji_image_single_tile_test sanity/image_single_tile_test.cpp sanity/image_tile_pack_test.cpp
@@ -513,7 +515,7 @@ add_executable(aji_image_single_tile_test sanity/image_single_tile_test.cpp sani
 target_compile_definitions(aji_image_single_tile_test PRIVATE AJI_TEST_SINGLE_TILE_OUTPUT AJI_TEST_ORDERED_HAT)
 target_include_directories(aji_image_single_tile_test PRIVATE include src ${AJI_TRT_INCLUDE})
 target_link_directories(aji_image_single_tile_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_image_single_tile_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+target_link_libraries(aji_image_single_tile_test PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
 set_target_properties(aji_image_single_tile_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
 add_executable(aji_msb444_test sanity/msb444.cu src/kernels.cu)
 target_include_directories(aji_msb444_test PRIVATE include src)

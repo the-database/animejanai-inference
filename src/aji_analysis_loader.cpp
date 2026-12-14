@@ -1,16 +1,14 @@
-// aji_analysis.dll: the optional addon observer's entry point. It imports no
-// CUDA or TensorRT library itself. On the first observer it loads what the
-// observer imports (cudart, nvinfer, the ONNX parser) and then the observer,
-// aji_analysis_trt.dll, beside it, and forwards the aji_analysis.h ABI to it.
+// Load aji_analysis_trt.dll only for a mask that needs TensorRT. Color-only
+// and native mask observers never open the TensorRT runtime packs.
 //
 // With aji-runtime.json the TensorRT runtime lives in the shared runtime packs,
 // not in this folder, so those libraries are loaded first by full path and the
 // observer's imports bind to them: the same order aji.dll uses for aji_trt.dll.
 // Without the file the observer's imports resolve from this folder, as before.
 //
-// The observer is unloaded again when its last instance is destroyed, so an
-// unsubscribed player keeps no analysis kernels or engine loaded.
-#include "aji_analysis.h"
+// The last TensorRT observer releases our reference to aji_analysis_trt.dll.
+// The host controls the lifetime of aji_analysis.dll and its native kernels.
+#include "analysis_trt.h"
 #include "core/runtime_packs.h"
 
 #include <atomic>
@@ -104,7 +102,7 @@ bool load_locked(std::string *err)
 
 }  // namespace
 
-extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *cuda_context, int width, int height,
+aji_observer *trt_observer::create(void *cuda_context, int width, int height,
     const char *model, aji_observer_cancel_fn cancel, aji_observer_state_fn state,
     void *opaque, char *error, size_t error_size)
 {
@@ -126,7 +124,7 @@ extern "C" AJI_EXPORT aji_observer *aji_observer_create(void *cuda_context, int 
     return observer;
 }
 
-extern "C" AJI_EXPORT int aji_observer_run(aji_observer *observer, const aji_frame *frame,
+int trt_observer::run(aji_observer *observer, const aji_frame *frame,
     const int crop[4], void *decode_stream, unsigned char *bgra, uint16_t *mask, double *gpu_ms)
 {
     // A live observer keeps the library loaded; no lock on the per-sample path.
@@ -136,7 +134,7 @@ extern "C" AJI_EXPORT int aji_observer_run(aji_observer *observer, const aji_fra
     return run(observer, frame, crop, decode_stream, bgra, mask, gpu_ms);
 }
 
-extern "C" AJI_EXPORT void aji_observer_destroy(aji_observer *observer)
+void trt_observer::destroy(aji_observer *observer)
 {
     if (!observer)
         return;
