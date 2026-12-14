@@ -47,6 +47,12 @@ struct TBlk {
     // w2's columns [w2_c0, w2_c0 + w2_n) only (multiples of 64; 0: all), written from out's column 0 (oln_c0 counts
     // from w2_c0)
     int w2_c0 = 0, w2_n = 0;
+    // with w1 (the FFN's gate half alone): a1 times sigmoid(LN(x) gw[:, gw_c0 .. + 128) + its bias) first, the
+    // LayerNorm g_ln_* over all C channels of x (FlashRelay's attention gate, recomputed instead of stored)
+    const TMat *gw = nullptr;
+    int gw_c0 = 0;
+    const float *g_ln_g = nullptr, *g_ln_b = nullptr;
+    float g_ln_eps = 1e-5f;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.

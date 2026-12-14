@@ -563,18 +563,24 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     };
     int *cur_ids = nullptr;
     // xin (or null): the block's input, left as it is; x gets its output (no copy of xin into x first)
+    // AJI_FR_GATE1=0: the attention reads the gate logits from qkvg's store (else the proj kernel recomputes them)
+    static const bool gate1 = [] { const char *e = std::getenv("AJI_FR_GATE1"); return !e || std::atoi(e) != 0; }();
+    static const bool ffn2 = [] { const char *e = std::getenv("AJI_FR_FFN2"); return !e || std::atoi(e) != 0; }();
     auto block = [&](Blk &b, void *x, void *xin = nullptr) -> cudaError_t {
         if (collect) return cudaSuccess;
+        const bool fused = ffn2 && w % 16 == 0 && b.fc2p, gk = fused && gate1;
+        const int QW = gk ? 320 : QS;  // qkvg's stored columns
         {
             TBlk q;  // qkvg = LN1(x) W
-            q.x = xin ? xin : x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QS; q.acc16 = acc16;
+            q.x = xin ? xin : x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QW; q.acc16 = acc16;
+            if (gk) q.w2_n = 320;
             CK(tblk(q, s));
         }
         pr.mark(P_QKV);
         TLaneAttn t;
-        t.qkv = QKVG; t.sq = QS; t.hqk = 80; t.hv = 80; t.ho = 32; t.cd = 24; t.H = h; t.W = w; t.out = O; t.so = C;
+        t.qkv = QKVG; t.sq = QW; t.hqk = 80; t.hv = 80; t.ho = 32; t.cd = 24; t.H = h; t.W = w; t.out = O; t.so = C;
         // O * sigmoid(gate) at the attention's store (as TensorRT's plugins): the proj block, memory bound, reads less
-        t.gate = QKVG; t.sg = QS;
+        t.gate = gk ? nullptr : QKVG; t.sg = QW;
         t.qo = 0; t.ko = 24; t.vo = 48; t.go = 320; t.oo = 0; t.heads = b.nn; t.ws = 8; t.shift = b.nshift; t.qlane = b.nq; t.klane = b.nk;
         const int nf = 4 - b.nn;
         static const bool serial = std::getenv("AJI_FR_SERIAL") != nullptr;
@@ -600,7 +606,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             } else {
                 t.klane = nullptr; t.kfreq = b.ffreq;
                 if (b.role == SEED || b.role == EXPLORE) {
-                    CK(tile_desc(QKVG, QS, t.qo, t.ko, 80, 24, nf, h, w, DQ, DK, s));
+                    CK(tile_desc(QKVG, QW, t.qo, t.ko, 80, 24, nf, h, w, DQ, DK, s));
                     int *ids = b.role == SEED ? IDS_SEED : IDS_EXP;
                     CK(tile_route(DQ, DK, 24, nf, h, w, b.role == EXPLORE, IDS_SEED, MASS, b.role == SEED ? 0.12f : 0.04f, ids, s));
                     cur_ids = ids;
@@ -635,13 +641,14 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         }
         pr.mark(P_WIN);
         // AJI_FR_FFN2=0: the FFN as tblk's [a, g'] to H1 and k_dwmm_fr4 (the a half through memory)
-        static const bool ffn2 = [] { const char *e = std::getenv("AJI_FR_FFN2"); return !e || std::atoi(e) != 0; }();
-        if (ffn2 && w % 16 == 0 && b.fc2p) {
+        if (fused) {
             TBlk f;  // x += proj(O); g' = LN_g(gelu(fc1_g(LN2(x)))) to H1 ([M][128])
             f.a1 = O; f.sa1 = C; f.w1 = b.proj; f.x = xin ? xin : x; f.xo = x; f.sx = C; f.M = M; f.ln_g = b.n2.g; f.ln_b = b.n2.b; f.ln_eps = b.n2.eps; f.C = C;
             f.w2 = b.fc1; f.w2_c0 = C; f.w2_n = C; f.out = H1; f.so = C; f.act = TAct::Gelu; f.oln_g = b.ng.g; f.oln_b = b.ng.b; f.oln_eps = b.ng.eps; f.oln_c0 = 0;
             f.acc16 = acc16;
+            if (gk) f.gw = b.qkvg, f.gw_c0 = 320, f.g_ln_g = b.n1.g, f.g_ln_b = b.n1.b, f.g_ln_eps = b.n1.eps;
             const cudaError_t e = tblk(f, s);
+            if (gk && e == cudaErrorNotSupported) return e;  // (the attention ran without its gate)
             if (e != cudaErrorNotSupported) {
                 CK(e);
                 pr.mark(P_PROJ);

@@ -40,6 +40,11 @@ struct BlkP {
     half *xo;  // where the pre-GEMM's z goes (x, or another map)
     int uw;    // the unpack-and-shift A's map width (UNZ)
     int pf;    // > 0: prefetch into L2 the token rows of block blockIdx.x + pf (a wave ahead)
+    // GT: a1 times sigmoid(LN_0(x) W0 + b0) before the pre-GEMM (w0: 128 columns, np0 its matrix's Npad / 16)
+    const uint4 *w0;
+    const float *b0, *lg0, *lb0;
+    float eps0;
+    int np0;
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -164,20 +169,21 @@ struct Acc<true> {
 // KT: the stream's padded width / 16. PRE: the pre-GEMM. NC2: w2's 64-column chunks; NH of them (the
 // last) LayerNormed. A16: fp16 accumulation (full tensor rate on GeForce; fp32 sums run at half).
 // 8 warps, 16 tokens each.
-template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false>
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false, bool GT = false>
 __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(BlkP p)
 {
 #if TBLK_OK
-    constexpr int CH = KT * 128, N1 = PRE ? KT / 4 : 0, NCH = N1 + NC2;  // uint4 per chunk; chunks
-    constexpr int NB2 = NC2 * 64, NB1 = PRE ? KT * 16 : 0, NOL = NH * 64;
+    constexpr int CH = KT * 128, NG = GT ? KT / 4 : 0, N1 = NG + (PRE ? KT / 4 : 0), NCH = N1 + NC2;  // uint4 per chunk; chunks
+    constexpr int NB2 = NC2 * 64, NB1 = PRE ? KT * 16 : 0, NOL = NH * 64, NBG = GT ? KT * 16 : 0;
     extern __shared__ __align__(16) uint4 smb[];
     float *sb2 = reinterpret_cast<float *>(smb + 2 * CH), *sb1 = sb2 + NB2, *sog = sb1 + NB1, *sob = sog + NOL, *slg = sob + NOL, *slb = slg + KT * 16;
+    float *sgb = slb + KT * 16, *sg0 = sgb + NBG, *sb0 = sg0 + NBG;  // GT: the gate's bias, its LayerNorm's
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
     const bool v0 = r0 < p.M, v1 = r1 < p.M;
     auto load = [&](int c, int buf) {
-        const uint4 *src = c < N1 ? p.w1 : p.w2;
-        const int np16 = c < N1 ? KT : p.np16, j = c < N1 ? c : c - N1;
+        const uint4 *src = c < NG ? p.w0 : c < N1 ? p.w1 : p.w2;
+        const int np16 = c < NG ? p.np0 : c < N1 ? KT : p.np16, j = c < NG ? c : c < N1 ? c - NG : c - N1;
         uint4 *dst = smb + buf * CH;
         for (int i = tid; i < CH; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * np16 + j * 4) * 32 + (i & 127)));
         cp_commit();
@@ -194,6 +200,8 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
     for (int i = tid; i < NB2; i += 256) sb2[i] = p.b2 ? p.b2[i] : 0.f;
     if (PRE)
         for (int i = tid; i < NB1; i += 256) sb1[i] = p.b1[i];
+    if (GT)
+        for (int i = tid; i < NBG; i += 256) sgb[i] = p.b0[i], sg0[i] = p.lg0[i], sb0[i] = p.lb0[i];
     if (NH)
         for (int i = tid; i < NOL; i += 256) sog[i] = p.og[i], sob[i] = p.ob[i];
     if (p.lg)
@@ -239,8 +247,30 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
             }
         }
     }
-    uint32_t xr[PRE ? KT * 2 : 1][2];  // the residual, read early
-    if (PRE)
+    uint32_t xr[PRE ? KT * 2 : 1][2];  // the residual, read early (GT: after the gate GEMM, ga holding it before)
+    uint32_t ga[GT ? KT : 1][4];  // GT: the gate GEMM's A
+    auto load_xr = [&]() {
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = ld128(p.x + (size_t)(v0 ? r0 : 0) * p.sx + 32 * m + 8 * t, v0), u1 = ld128(p.x + (size_t)(v1 ? r1 : 0) * p.sx + 32 * m + 8 * t, v1);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                xr[(4 * m + q) % (PRE ? KT * 2 : 1)][0] = comp(u0, q);
+                xr[(4 * m + q) % (PRE ? KT * 2 : 1)][1] = comp(u1, q);
+            }
+        }
+    };
+    if constexpr (GT) {
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = ld128(p.x + (size_t)(v0 ? r0 : 0) * p.sx + 32 * m + 8 * t, v0), u1 = ld128(p.x + (size_t)(v1 ? r1 : 0) * p.sx + 32 * m + 8 * t, v1);
+            ga[(2 * m) % (GT ? KT : 1)][0] = u0.x, ga[(2 * m) % (GT ? KT : 1)][2] = u0.y, ga[(2 * m + 1) % (GT ? KT : 1)][0] = u0.z, ga[(2 * m + 1) % (GT ? KT : 1)][2] = u0.w;
+            ga[(2 * m) % (GT ? KT : 1)][1] = u1.x, ga[(2 * m) % (GT ? KT : 1)][3] = u1.y, ga[(2 * m + 1) % (GT ? KT : 1)][1] = u1.z, ga[(2 * m + 1) % (GT ? KT : 1)][3] = u1.w;
+        }
+    } else if (PRE) {
+        load_xr();
+    }
+    if (false)
 #pragma unroll
         for (int m = 0; m < KT / 2; m++) {
             const uint4 u0 = ld128(p.x + (size_t)(v0 ? r0 : 0) * p.sx + 32 * m + 8 * t, v0), u1 = ld128(p.x + (size_t)(v1 ? r1 : 0) * p.sx + 32 * m + 8 * t, v1);
@@ -261,6 +291,38 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
         cp_wait0();
         __syncthreads();
         if (c + 1 < NCH) load(c + 1, (c + 1) & 1);
+        if (GT && c < NG) {
+            if constexpr (GT) if (c == 0) {
+                // the gate's A: LN_0 of the residual
+                ln_frag<GT ? KT : 1>(ga, KT * 16, sg0, sb0, p.eps0, t);
+            }
+            Acc<A16> acc[8];
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+            const uint4 *B = smb + (c & 1) * CH;
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint4 b = B[(k * 4 + n) * 32 + lane];
+                    acc[2 * n].mma(ga[k % (GT ? KT : 1)], b.x, b.y);
+                    acc[2 * n + 1].mma(ga[k % (GT ? KT : 1)], b.z, b.w);
+                }
+            if (c == NG - 1) load_xr();  // the residual again (an L2 hit), for the pre-GEMM's epilogue
+            // n8 tile n: logical columns 64 c + 8 n + 2 t, a1's fragment element of the same columns
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const int col = 64 * c + 8 * n + 2 * t, k2 = 4 * c + (n >> 1);
+                float e[4];
+                acc[n].get(e);
+                // the logits rounded to fp16 (as stored before), the sigmoid and the product in fp32
+                const float2 l0 = unpack2(pack2(e[0] + sgb[col], e[1] + sgb[col + 1])), l1 = unpack2(pack2(e[2] + sgb[col], e[3] + sgb[col + 1]));
+                const float2 o0 = unpack2(a[k2][(n & 1) * 2]), o1 = unpack2(a[k2][(n & 1) * 2 + 1]);
+                a[k2][(n & 1) * 2] = pack2(o0.x / (1.f + __expf(-l0.x)), o0.y / (1.f + __expf(-l0.y)));
+                a[k2][(n & 1) * 2 + 1] = pack2(o1.x / (1.f + __expf(-l1.x)), o1.y / (1.f + __expf(-l1.y)));
+            }
+            continue;
+        }
         if (PRE && c == N1) {
             // z = fp16(acc + b1 + x), stored over x; then its LayerNorm as the A fragments
 #pragma unroll
@@ -305,7 +367,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
             }
         if (PRE && c < N1) {
 #pragma unroll
-            for (int n = 0; n < 8; n++) z[(c * 8 + n) % (PRE ? KT * 2 : 1)] = acc[n];
+            for (int n = 0; n < 8; n++) z[((c - NG) * 8 + n) % (PRE ? KT * 2 : 1)] = acc[n];
             continue;
         }
         const int j = c - N1;
@@ -770,13 +832,13 @@ __global__ void __launch_bounds__(320, 2) k_cross(BlkP p, const half *ss, half *
 #endif
 }
 
-template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false>
+template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false, bool GT = false>
 cudaError_t launch(const BlkP &p, cudaStream_t s)
 {
-    constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64 + 2 * KT * 16) * 4;
-    static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    constexpr int sm = 2 * KT * 128 * 16 + (NC2 * 64 + (PRE ? KT * 16 : 0) + 2 * NH * 64 + 2 * KT * 16 + (GT ? 3 * KT * 16 : 0)) * 4;
+    static const cudaError_t attr = cudaFuncSetAttribute(k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ, GT>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     if (attr != cudaSuccess) return attr;
-    k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
+    k_blk<KT, PRE, NC2, NH, ACT, A16, UNZ, GT><<<(unsigned)((p.M + 127) / 128), 256, sm, s>>>(p);
     return cudaGetLastError();
 }
 template <int KT, bool PRE, int NC2, int NH, int ACT>
@@ -823,7 +885,16 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     const int act = b.act == TAct::Gelu ? 1 : b.act == TAct::None ? 0 : -1;
     BlkP p{(const half *)b.a1, b.sa1, b.w1 ? (const uint4 *)b.w1->frag : nullptr, b.w1 ? (const float *)b.w1->bias : nullptr, (half *)b.x, b.sx, b.M,
            b.ln_g, b.ln_b, b.ln_eps, b.C, (const uint4 *)w2.frag, (const float *)w2.bias, w2.Npad / 16, (half *)b.out, b.so, b.oln_g, b.oln_b,
-           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w, 0};
+           b.oln_eps, b.oln_c0, (const half *)b.asub, (const half *)b.add1, b.s1, (half *)(b.xo ? b.xo : b.x), b.unz_w, 0,
+           nullptr, nullptr, nullptr, nullptr, 0.f, 0};
+    if (b.gw) {
+        // the gate (FlashRelay: qkvg's last 128 columns) recomputed here instead of read from the attention's store
+        if (!b.w1 || !b.gw->bias || b.gw->Kpad != w2.Kpad || b.gw->K != b.gw->Kpad || b.gw_c0 % 64 || b.gw_c0 + w2.Kpad > b.gw->Npad || !b.g_ln_g || !b.g_ln_b || b.C != w2.Kpad)
+            return cudaErrorNotSupported;
+        p.w0 = (const uint4 *)b.gw->frag + (size_t)(b.gw_c0 / 16) * 32;
+        p.b0 = (const float *)b.gw->bias + b.gw_c0;
+        p.lg0 = b.g_ln_g, p.lb0 = b.g_ln_b, p.eps0 = b.g_ln_eps, p.np0 = b.gw->Npad / 16;
+    }
     p.w2 += (size_t)(b.w2_c0 / 16) * 32;
     if (p.b2) p.b2 += b.w2_c0;
     static const int waves_ahead = [] {
@@ -842,7 +913,11 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);
     if (kt == 8 && pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, true, 4, 2, 1>(p, b.acc16, s);
+    if (kt == 8 && pre && nc2 == 2 && nh == 2 && act == 1 && b.gw)  // ... and the attention's gate
+        return b.acc16 ? launch<8, true, 2, 2, 1, true, false, true>(p, s) : launch<8, true, 2, 2, 1, false, false, true>(p, s);
+    if (b.gw) return cudaErrorNotSupported;
     if (kt == 8 && pre && nc2 == 2 && nh == 2 && act == 1) return launch<8, true, 2, 2, 1>(p, b.acc16, s);  // ... the gate half alone (tffn2)
+    if (kt == 8 && !pre && nc2 == 5 && nh == 0 && act == 0) return launch<8, false, 5, 0, 0>(p, b.acc16, s);  // qkvg without the gate
     if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
     return cudaErrorNotSupported;
 }
