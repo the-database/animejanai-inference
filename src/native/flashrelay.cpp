@@ -566,6 +566,9 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // AJI_FR_GATE1=0: the attention reads the gate logits from qkvg's store (else the proj kernel recomputes them)
     static const bool gate1 = [] { const char *e = std::getenv("AJI_FR_GATE1"); return !e || std::atoi(e) != 0; }();
     static const bool ffn2 = [] { const char *e = std::getenv("AJI_FR_FFN2"); return !e || std::atoi(e) != 0; }();
+    // AJI_FR_REV=0: every kernel walks the tokens forward (else the attention and the FFN backward, so each of the
+    // block's kernels starts on the rows the one before it ended on, still in L2)
+    static const bool rev = [] { const char *e = std::getenv("AJI_FR_REV"); return !e || std::atoi(e) != 0; }();
     auto block = [&](Blk &b, void *x, void *xin = nullptr) -> cudaError_t {
         if (collect) return cudaSuccess;
         const bool fused = ffn2 && w % 16 == 0 && b.fc2p, gk = fused && gate1;
@@ -587,6 +590,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         // the near heads on the side stream, enqueued after the far heads (AJI_FR_NEAR_FIRST: before), so the far
         // kernel takes the SMs first and the short near kernel fills its tail, as TensorRT orders them
         static const bool near_first = std::getenv("AJI_FR_NEAR_FIRST") != nullptr;
+        t.rev = rev;
         const TLaneAttn tn = t;
         if (nf && !serial) {
             CK(cudaEventRecord(fork, s));
@@ -654,7 +658,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
                 pr.mark(P_PROJ);
                 TFfn2 q;  // x += fc2((dw(g') + b) * gelu(fc1_a(LN2(x))))
                 q.z = x; q.g = H1; q.out = x; q.H = h; q.W = w; q.ln_g = b.n2.g; q.ln_b = b.n2.b; q.ln_eps = b.n2.eps; q.C = C; q.fc1 = b.fc1; q.fc2 = b.fc2p;
-                q.dw = b.dw; q.dwb = b.dwb;
+                q.dw = b.dw; q.dwb = b.dwb; q.rev = rev;
                 CK(tffn2(q, s));
                 pr.mark(P_FC2);
                 return cudaSuccess;

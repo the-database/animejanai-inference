@@ -46,6 +46,7 @@ struct TLaneAttn {
     int sg = 0, go = 0;
     void *out = nullptr;  // [H][W][so] fp16 at column oo + h * ho
     int so = 0, oo = 0;
+    bool rev = false;  // blocks in reverse order (see TBlk::rev)
 };
 cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s);
 

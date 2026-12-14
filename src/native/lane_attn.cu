@@ -111,6 +111,7 @@ struct LaneP {
     half *out;
     int so, oo;
     int o16;  // out rows 16-byte aligned (so, oo, ho multiples of 8): k_far / k_near store whole chunks
+    int rev;  // k_far / k_near: blocks in reverse order (the previous kernel's last rows are still in L2)
 };
 
 // mirror reflection without repeating the edge (one reflection: the callers keep pads under n)
@@ -491,10 +492,11 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
     __shared__ half2 smass[TILE ? 4 : 1][TILE ? 256 : 1];  // per key tile: (sum, max) of each row (the max is an fp16 score)
     __shared__ int stile[4];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const int bid = p.rev ? (int)(gridDim.x - 1 - blockIdx.x) : (int)blockIdx.x;
     int h, qb = 0, tile = 0, qy0, qx0, ws;
     if (TILE) {
-        h = (int)(blockIdx.x % p.heads);
-        tile = (int)(blockIdx.x / p.heads);
+        h = bid % p.heads;
+        tile = bid / p.heads;
         ws = 16;
         qy0 = (tile / p.ntx) * 16;
         qx0 = (tile % p.ntx) * 16;
@@ -521,8 +523,8 @@ __global__ void __launch_bounds__(512, 2) k_far(LaneP p)
         }
     } else {
         ws = WSC ? WSC : p.ws;
-        const int nqb = p.T >> 8, wh = (int)(blockIdx.x / nqb);
-        qb = (int)(blockIdx.x % nqb);
+        const int nqb = p.T >> 8, wh = bid / nqb;
+        qb = bid % nqb;
         h = wh % p.heads;
         const int win = wh / p.heads;
         qy0 = (win / p.nwx) * ws - p.shift;
@@ -777,7 +779,7 @@ __global__ void __launch_bounds__(256, 3) k_near(LaneP p, int units)
 #if LANE_OK
     __shared__ __align__(16) half sk[2][64][32], sv[2][64][32], sq[2][64][32], sg[GS ? 2 : 1][GS ? 64 : 1][32];
     const int tid = threadIdx.x, un = tid >> 7, lt = tid & 127, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tq = lane & 3;
-    const int u0 = (int)blockIdx.x * 2 + un, u = min(u0, units - 1), win = u / p.heads, h = u % p.heads;
+    const int u0 = (p.rev ? (int)(gridDim.x - 1 - blockIdx.x) : (int)blockIdx.x) * 2 + un, u = min(u0, units - 1), win = u / p.heads, h = u % p.heads;
     const int y0 = (win / p.nwx) * 8 - p.shift, x0 = (win % p.nwx) * 8 - p.shift;
     // the window's pixel of row r (reflected at the image's edges; no table in shared memory: 32 KB a CTA keeps 3 on an SM)
     auto pix = [&](int r) { return mref(y0 + (r >> 3), p.H) * p.W + mref(x0 + (r & 7), p.W); };
@@ -1122,6 +1124,7 @@ cudaError_t tlaneattn(const TLaneAttn &a, cudaStream_t s)
         a.hv % 8 || a.ho % 2 || a.so % 2 || a.oo % 2 || (a.gate && (a.sg % 2 || a.go % 2)) || (uintptr_t)a.qkv % 16 || (uintptr_t)a.qlane % 16 || !a.out)
         return cudaErrorInvalidValue;
     LaneP p{};
+    p.rev = a.rev;
     p.qkv = (const half *)a.qkv;
     p.sq = a.sq;
     p.qo = a.qo;

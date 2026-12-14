@@ -44,6 +44,9 @@ struct TBlk {
     // channel 4 c + 2 sy + sx of token (i, k) is channel 4 c + 2 (1 - sy) + (1 - sx) of token (i + sy - 1,
     // k + sx - 1), zero outside the map; 0: x as it is
     int unz_w = 0;
+    // the token rows' blocks in reverse order: a kernel that follows one which ended at the last rows starts on
+    // what is still in L2 (FlashRelay's block alternates qkvg forward, attention back, proj forward, FFN back)
+    bool rev = false;
     // w2's columns [w2_c0, w2_c0 + w2_n) only (multiples of 64; 0: all), written from out's column 0 (oln_c0 counts
     // from w2_c0)
     int w2_c0 = 0, w2_n = 0;
@@ -73,6 +76,7 @@ struct TFfn2 {
     int C = 0;
     const TMat *fc1 = nullptr, *fc2 = nullptr;
     const float *dw = nullptr, *dwb = nullptr;
+    bool rev = false;  // tiles in reverse order (TBlk::rev)
 };
 cudaError_t tffn2(const TFfn2 &f, cudaStream_t s);
 cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s);

@@ -45,6 +45,7 @@ struct BlkP {
     const float *b0, *lg0, *lb0;
     float eps0;
     int np0;
+    int rev;  // blocks in reverse order (the prefetch looks back)
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -179,7 +180,8 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
     float *sb2 = reinterpret_cast<float *>(smb + 2 * CH), *sb1 = sb2 + NB2, *sog = sb1 + NB1, *sob = sog + NOL, *slg = sob + NOL, *slb = slg + KT * 16;
     float *sgb = slb + KT * 16, *sg0 = sgb + NBG, *sb0 = sg0 + NBG;  // GT: the gate's bias, its LayerNorm's
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
+    const int bid = p.rev ? (int)(gridDim.x - 1 - blockIdx.x) : (int)blockIdx.x;
+    const int r0 = bid * 128 + warp * 16 + g, r1 = r0 + 8;
     const bool v0 = r0 < p.M, v1 = r1 < p.M;
     auto load = [&](int c, int buf) {
         const uint4 *src = c < NG ? p.w0 : c < N1 ? p.w1 : p.w2;
@@ -191,7 +193,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
     load(0, 0);
     if (!UNZ && p.pf && (int)blockIdx.x + p.pf < (int)gridDim.x) {
         // the block a wave from now finds its A rows in L2 (each block's start waits on them from DRAM)
-        const int rr = ((int)blockIdx.x + p.pf) * 128 + (tid >> 1);
+        const int rr = (p.rev ? bid - p.pf : bid + p.pf) * 128 + (tid >> 1);
         if (rr < p.M) {
             const half *q = (PRE ? p.a1 : p.x) + (size_t)rr * (PRE ? p.sa1 : p.sx) + (tid & 1) * 64;
             asm volatile("prefetch.global.L2 [%0];" ::"l"(q));
@@ -468,6 +470,7 @@ struct Ffn2P {
     int C;
     const uint4 *w1, *w2;
     const float *b1, *b2, *dw, *dwb;  // dw: [128][9], then [8][9][16]
+    int rev;  // tiles in reverse order
 };
 // tffn2: persistent, 8 warps, tiles of 8 rows x 16 tokens (a warp a row: one m16 tile). Per tile: the g' halo
 // (10 x 18 tokens, 16-byte chunks swizzled by the token's parity) and four weight chunks stream in by cp.async
@@ -490,9 +493,10 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
         for (int i = tid; i < 1024; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * np16 + j * 4) * 32 + (i & 127)));
         cp_commit();
     };
-    auto loadh = [&](int tile) {
-        if (tile < ntiles) {
-            const int y0 = tile / ntx * 8 - 1, x0 = tile % ntx * 16 - 1;
+    auto rt = [&](int i) { return p.rev ? ntiles - 1 - i : i; };  // launch order -> tile
+    auto loadh = [&](int i) {
+        if (i < ntiles) {
+            const int tile = rt(i), y0 = tile / ntx * 8 - 1, x0 = tile % ntx * 16 - 1;
             for (int i = tid; i < HP * 16; i += 256) {
                 const int pos = i >> 4, ch = i & 15, y = y0 + pos / HW, x = x0 + pos % HW;
                 const bool ok = y >= 0 && y < p.H && x >= 0 && x < p.W;
@@ -502,9 +506,9 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
         cp_commit();
     };
     uint4 zn[2][KT / 2];
-    auto loadz = [&](int tile) {
-        const int y = tile / ntx * 8 + warp, x = tile % ntx * 16 + g;
-        const bool ok = tile < ntiles && y < p.H;
+    auto loadz = [&](int i) {
+        const int tile = rt(i < ntiles ? i : 0), y = tile / ntx * 8 + warp, x = tile % ntx * 16 + g;
+        const bool ok = i < ntiles && y < p.H;
         const half *q = p.z + ((size_t)(ok ? y : 0) * p.W + x) * 128 + 8 * t;
 #pragma unroll
         for (int m = 0; m < KT / 2; m++) zn[0][m] = ld128(q + 32 * m, ok), zn[1][m] = ld128(q + 8 * 128 + 32 * m, ok);
@@ -520,7 +524,7 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
     loadw(0, 0);
     loadz(tile);
     for (; tile < ntiles; tile += (int)gridDim.x) {
-        const int yr = tile / ntx * 8 + warp, xr = tile % ntx * 16 + g;
+        const int yr = rt(tile) / ntx * 8 + warp, xr = rt(tile) % ntx * 16 + g;
         const bool vr = yr < p.H, more = tile + (int)gridDim.x < ntiles;
         uint32_t z[KT][4], a1[KT][4], a2[KT][4];
 #pragma unroll
@@ -904,6 +908,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         return std::getenv("AJI_FR_PF0") ? 0 : 2 * n;
     }();
     p.pf = waves_ahead;
+    p.rev = b.rev;
     const bool pre = b.w1 != nullptr;
     if (b.unz_w) {
         if (!plain || b.asub || kt != 8 || nc2 != 2 || nh || act || b.unz_w < 1 || b.M % b.unz_w) return cudaErrorNotSupported;
@@ -930,7 +935,7 @@ cudaError_t tffn2(const TFfn2 &f, cudaStream_t s)
         ((uintptr_t)f.z | (uintptr_t)f.g | (uintptr_t)f.out) % 16)
         return cudaErrorNotSupported;
     Ffn2P p{(const half *)f.z, (const half *)f.g, (half *)f.out, f.H, f.W, f.ln_g, f.ln_b, f.ln_eps, f.C, (const uint4 *)f.fc1->frag, (const uint4 *)f.fc2->frag,
-            (const float *)f.fc1->bias, (const float *)f.fc2->bias, f.dw, f.dwb};
+            (const float *)f.fc1->bias, (const float *)f.fc2->bias, f.dw, f.dwb, f.rev ? 1 : 0};
     constexpr int sm = (2 * 1024 + 10 * 18 * 16) * 16 + (9 * 128 + 5 * 128) * 4;
     static const cudaError_t attr = cudaFuncSetAttribute(k_ffn2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     if (attr != cudaSuccess) return attr;
