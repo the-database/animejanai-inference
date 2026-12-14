@@ -394,12 +394,12 @@ and prints each one's entry list and size:
 
 | Asset | Contents | Size |
 |---|---|---|
-| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_analysis.dll`, `aji_analysis_trt.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | ~67.1 MiB with observers, ~55.8 MiB without |
+| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_analysis.dll`, `aji_analysis_trt.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | ~67.2 MiB with observers, ~55.8 MiB without |
 | `aji-trtrtx-backend-windows-x64.zip` | `aji_trtrtx.dll` alone, for apps whose TensorRT-RTX runtime comes from a shared `trtrtx-runtime` pack (`aji-runtime.json`, see `CLAUDE.md`) | ~0.2 MB |
 | `aji-trtrtx-windows-x64.zip` | `aji_trtrtx.dll` plus the TensorRT-RTX runtime from `-TrtRtxRoot` (default `%AJI_TRTRTX_ROOT%`, else `%AJI_WIN%\trtrtx171`): exactly one `tensorrt_rtx_*.dll` and one `tensorrt_onnxparser_rtx_*.dll`, or it throws; plus `TensorRT-RTX-NOTICE.txt` and `TensorRT-RTX-Acknowledgements.txt` (the SDK's `doc\Acknowledgements.txt`; throws if absent) | ~91 MB |
 
 With the default release CUDA targets (CUDA 13.4, MSVC 19.51), the two observers
-add 11.33 MiB to the ZIP. Installed, `aji_analysis.dll` takes 12.69 MiB and
+add 11.38 MiB to the ZIP. Installed, `aji_analysis.dll` takes 12.81 MiB and
 `aji_analysis_trt.dll` takes 1.99 MiB. Set `AJI_BUILD_ANALYSIS=OFF` to omit
 both. The ZIP excludes the IS-Net model, TensorRT runtime and engine cache.
 
@@ -525,6 +525,14 @@ pooled mask IoU ≥ 0.98 at 0.5 and mean absolute error ≤ 0.005 on a 0–1 sca
 Append `--reexport other.onnx` to check automatic TensorRT selection and
 parity for an equivalent export with different bytes.
 `tools/test-analysis-cache.py` selects TensorRT explicitly for cache tests.
+
+For native optimizations, compare with a separate baseline build on the same GPU.
+This check requires byte-identical BGRA and 16-bit masks at 96×54 and 320×180.
+On sm_120, set `AJI_NO_GRAPH=1` to test the observer without CUDA graph replay.
+
+```bat
+python tools/test-analysis-native.py build-win-release isnetis.onnx --compare-native build-baseline clip.nv12 clip.p010
+```
 
 From the configured Ninja build, run the two-DLL regression in a fresh process:
 
