@@ -229,10 +229,14 @@ std::unique_ptr<FrameNet> FrameNet::image(const OnnxGraph &g, int w, int h, cuda
     }
     std::unique_ptr<ImgNet> probe = ImgNet::create(g, P, P, s, why, probe_tail);
     if (!probe) return nullptr;
+    // The smallest accepted square m, then the alignment a above it: a minimum size (FlashRelay's 64)
+    // accepts m + 1, a multiple-of rule (HAT's window) only m + m.
+    int m = 1;
+    while (m <= 64 && !probe->accepts(m, m)) m *= 2;
+    if (m > 64) return fail("no input size rule found", false);
     int a = 1;
-    while (a <= 64 && !probe->accepts(a, a)) a *= 2;
-    if (a > 64) return fail("no input size rule found", false);
-    const int pw = (w + a - 1) / a * a, ph = (h + a - 1) / a * a, S = probe->scale();
+    while (a < m && !probe->accepts(m + a, m + a)) a *= 2;
+    const int pw = std::max((w + a - 1) / a * a, m), ph = std::max((h + a - 1) / a * a, m), S = probe->scale();
     const bool pad = pw != w || ph != h;
     const bool probe_split = probe->tail_rows() > 0;
     const size_t strip_bytes = probe_split ? (size_t)3 * pw * S * std::min(ph, tail_rows) * S * 2 : 0;
