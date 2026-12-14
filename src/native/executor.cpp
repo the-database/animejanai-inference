@@ -210,6 +210,26 @@ bool Executor::enable_gate_projection()
     return true;
 }
 
+// Called only for a full_spanf3 video plan after fusion. Its body reads and writes
+// executor-owned buffers, so all descriptors are immutable across frame launches.
+bool Executor::enable_span_bulk()
+{
+    if (!fused_projection_ || uses_fp8() || !span_bulk_available()) return false;
+    const Step &projection = steps_[steps_.size() - 2];
+    const void *features[] = {tensor_[projection.srcs[0]], tensor_[projection.srcs[2]], tensor_[projection.srcs[3]]};
+    std::vector<SpanMaps> maps(steps_.size() - 3);
+    for (size_t i = 1; i <= maps.size(); ++i) {
+        const Step &st = steps_[i];
+        const auto &op = st.op;
+        if (st.concat || op.in != Input::NHWC || op.out != Output::NHWC ||
+            op.cin != op.cout || (op.cin != 48 && op.cin != 64)) return false;
+        Tensors t{tensor_[st.src], st.resid < 0 ? nullptr : tensor_[st.resid], tensor_[st.dst]};
+        if (!prepare_span_maps(maps[i - 1], op, t, H_, W_, i == maps.size() ? features : nullptr)) return false;
+    }
+    span_maps_ = std::move(maps);
+    return true;
+}
+
 // Only for full FP16 HD video plans. The stem is the only reader of the
 // input RGB. Its output is dead once the fused projection has completed.
 void Executor::hd_frame_buffers(void *(&io)[2]) const
@@ -243,7 +263,11 @@ cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t 
     for (size_t i = 0; i < steps_.size(); ++i) {
         const Step &st = steps_[i];
         cudaError_t ce;
-        if (st.concat) {
+        if (i > 0 && i <= span_maps_.size() && W == W_ && H == H_) {
+            const bool project = i == span_maps_.size();
+            ce = span_bulk(span_maps_[i - 1], st.op, H, W, s, project ? &steps_[i + 1].cop : nullptr);
+            if (project) ++i;
+        } else if (st.concat) {
             const void *srcs[4];
             for (int k = 0; k < 4; k++) srcs[k] = ptr(st.srcs[k], in, out);
             ce = launch(st.cop, srcs, const_cast<void *>(ptr(st.dst, in, out)), W * H, 0, s);

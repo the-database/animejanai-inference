@@ -15,6 +15,7 @@
 
 #include "native/conv.h"
 #include "native/lower.h"
+#include "native/span_bulk.h"
 
 namespace ajinative {
 
@@ -30,6 +31,7 @@ public:
     int packed_links() const { return packed_links_; }
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
+    bool enable_span_bulk();
     void hd_frame_buffers(void *(&io)[2]) const;
     ~Executor();
     Executor(const Executor &) = delete;
@@ -62,6 +64,7 @@ private:
     const void *ptr(int t, const void *in, void *out) const;
     std::vector<std::unique_ptr<Weights>> weights_;
     std::vector<Step> steps_;
+    std::vector<SpanMaps> span_maps_;  // Body steps 1 through the fused gate, at W_ x H_ only
     std::vector<void *> buffers_;  // owned
     std::vector<void *> tensor_;   // feature id -> buffer
     int H_ = 0, W_ = 0, out_w_ = 0, out_h_ = 0, u_ = 1;

@@ -202,6 +202,7 @@ std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cuda
     if (ex->packed_links()) description += ", " + std::to_string(ex->packed_links()) + " packed feature maps";
     if (reordered) description += ", FP16 alternating tile rows";
     if (fused) description += ", fused gate and projection";
+    if (reordered && ex->enable_span_bulk()) description += ", FP16 TMA";
     return std::make_unique<LoweredFrame>(std::move(ex), std::move(description));
 }
 
