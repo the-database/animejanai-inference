@@ -220,8 +220,11 @@ bool Executor::enable_span_bulk()
     std::vector<SpanMaps> maps(steps_.size() - 3);
     for (size_t i = 1; i <= maps.size(); ++i) {
         const Step &st = steps_[i];
+        const auto &op = st.op;
+        if (st.concat || op.in != Input::NHWC || op.out != Output::NHWC ||
+            op.cin != op.cout || (op.cin != 48 && op.cin != 64)) return false;
         Tensors t{tensor_[st.src], st.resid < 0 ? nullptr : tensor_[st.resid], tensor_[st.dst]};
-        if (!prepare_span_maps(maps[i - 1], st.op, t, H_, W_, i == maps.size() ? features : nullptr)) return false;
+        if (!prepare_span_maps(maps[i - 1], op, t, H_, W_, i == maps.size() ? features : nullptr)) return false;
     }
     span_maps_ = std::move(maps);
     return true;

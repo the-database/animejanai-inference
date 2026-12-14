@@ -6,6 +6,7 @@
 #include "native/conv_kernels.cuh"
 
 #include <cuda.h>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -14,6 +15,8 @@ namespace {
 using namespace dev;
 
 static_assert(sizeof(SpanMaps::item[0]) == sizeof(CUtensorMap));
+static_assert(offsetof(SpanMaps, item) == 0);
+static_assert(sizeof(SpanMaps::item[0]) % 64 == 0);
 
 #if __CUDA_ARCH__ == 1200
 // FP16 HD tiles only. A 128-byte swizzle permutes the eight channel groups
@@ -68,6 +71,7 @@ __device__ __forceinline__ void store_span_tile(half *tile, const void *map, int
 }
 #endif
 
+// Keep maps as kernel parameter 0. Its base and each CUtensorMap must be 64-byte aligned.
 template<int C, int WR, bool GATED, bool REVERSE, bool PROJECT>
 __global__ void __launch_bounds__(128) k_span_bulk(
     const __grid_constant__ SpanMaps maps, ConvParams p,
@@ -223,8 +227,10 @@ auto span_encoder()
 {
     static const auto encode = [] {
         void *fn = nullptr;
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault) != cudaSuccess)
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault) != cudaSuccess) {
+            cudaGetLastError();  // The fallback launch checks the runtime's last error.
             return decltype(&cuTensorMapEncodeTiled)(nullptr);
+        }
         return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(fn);
     }();
     return encode;
@@ -261,8 +267,11 @@ bool span_bulk_available()
     if ((tile && *tile) || current_cuda_sm() != 120 || !span_encoder()) return false;
     // A multi-arch build may be using its compute_80 PTX even on an SM120 device.
     cudaFuncAttributes attr{};
-    return cudaFuncGetAttributes(&attr, k_span_bulk<64, 3, false, false, false>) == cudaSuccess &&
-           attr.ptxVersion == 120;
+    if (cudaFuncGetAttributes(&attr, k_span_bulk<64, 3, false, false, false>) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return attr.ptxVersion == 120;
 }
 
 bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int h, int w,
