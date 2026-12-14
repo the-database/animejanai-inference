@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
     const int lane = threadIdx.x % 32, row = (threadIdx.x / 32) * WR;
     const int x0 = blockIdx.x * 16;
     const int y0 = (REVERSE ? gridDim.y - 1 - blockIdx.y : blockIdx.y) * TH;
-    load_span_tile<(TH + 2) * 18 * 64 * 2>(sm, &maps.item[0], x0 - 1, y0 - 1, &barrier[0]);
+    load_span_tile<(TH + 2) * 18 * C * 2>(sm, &maps.item[0], x0 - 1, y0 - 1, &barrier[0]);
     wait_span_tile(&barrier[0]);
 
     // The same tap order, K chunks and half accumulators as k_conv3x3.
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
     __syncthreads();
     const int pair = lane % 4;
     if constexpr (GATED)
-        load_span_tile<TH * 16 * 64 * 2>(sm, &maps.item[2], x0, y0, &barrier[1]);
+        load_span_tile<TH * 16 * C * 2>(sm, &maps.item[2], x0, y0, &barrier[1]);
 #pragma unroll
     for (int i = 0; i < WR; ++i)
 #pragma unroll
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
             const int external = src == 0 ? 0 : src == 3 ? 2 : 1;
             if (src != 2) {
                 __syncthreads();
-                load_span_tile<TH * 16 * 64 * 2>(sm, &maps.item[3 + external], x0, y0, &barrier[2 + external]);
+                load_span_tile<TH * 16 * C * 2>(sm, &maps.item[3 + external], x0, y0, &barrier[2 + external]);
             }
             if (src != 1) wait_span_tile(&barrier[2 + external]);
 #pragma unroll
@@ -284,8 +284,8 @@ bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int 
     const cuuint64_t strides[] = {2ull * c, 2ull * c * w};
     const cuuint32_t step[] = {1, 1, 1};
     const auto encode = span_encoder();
-    auto map = [&](int index, const void *base, int channels, int width, int height) {
-        const cuuint32_t box[] = {unsigned(channels), unsigned(width), unsigned(height)};
+    auto map = [&](int index, const void *base, int width, int height) {
+        const cuuint32_t box[] = {unsigned(c), unsigned(width), unsigned(height)};
         alignas(128) CUtensorMap desc{};
         if (encode(&desc, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<void *>(base),
                    dim, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
@@ -295,13 +295,14 @@ bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int 
         return true;
     };
     // CUDA Programming Guide, Asynchronous Data Copies, "Swizzling" (inner dimension):
-    // reserve the full 128-byte shared row even for a 96-byte box. The 48-channel
-    // loads zero-fill channels 48..63 and the store writes only the 48 real channels.
-    if (!map(0, t.src, 64, 18, rows + 2) || !map(1, t.dst, c, 16, rows)) return false;
-    if (gated && !map(2, t.resid, 64, 16, rows)) return false;
+    // The 48-channel maps transfer 96 bytes per pixel in both directions.
+    // Keep the full 128-byte row for the shared layout and count only the
+    // payload bytes in each load barrier.
+    if (!map(0, t.src, 18, rows + 2) || !map(1, t.dst, 16, rows)) return false;
+    if (gated && !map(2, t.resid, 16, rows)) return false;
     if (features)
         for (int i = 0; i < 3; ++i)
-            if (!map(3 + i, features[i], 64, 16, rows)) return false;
+            if (!map(3 + i, features[i], 16, rows)) return false;
     return true;
 }
 
