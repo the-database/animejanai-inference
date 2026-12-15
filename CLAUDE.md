@@ -24,6 +24,8 @@ ABI.
   CI does build and test Windows on pull requests (see [CI](#ci)).
 - **[`docs/BUILD-LINUX.md`](docs/BUILD-LINUX.md)** — the Linux/WSL build, the Linux release
   workflow, and the parity harness.
+- **[`docs/AMD-TUNING-PROMPT.md`](docs/AMD-TUNING-PROMPT.md)** — setup and a Claude Code prompt
+  for AMD GPU owners to tune the Vulkan backend on their card and send PRs.
 
 `README.md` is the public-facing overview. Its "Build (Linux)" section is still accurate; the
 prose describing the engine as "Phase 0 spike scope" predates chain selection, RIFE, and the
