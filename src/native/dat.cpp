@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
@@ -22,6 +23,7 @@
 #include "native/img_kernels.h"
 #include "native/export_forms.h"
 #include "native/imgnet.h"
+#include "native/recbackbone.h"
 #include "native/netres.h"
 #include "native/dat_lifetimes.h"
 #include "native/static_eval.h"
@@ -54,16 +56,28 @@ struct Block {
     float *fdw = nullptr, *fdwb = nullptr;           // the SGFN's depthwise conv
 };
 
-class Dat : public ImgNet, private DatBuffers {
+class Dat : public ImgNet, public RecBackbone, private DatBuffers {
 public:
     ~Dat() override { tmat_release(foldm); }
     static std::unique_ptr<ImgNet> build(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
     cudaError_t run(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s) override;
-    int scale() const override { return 4; }
+    int scale() const override { return 1 << nup; }
     std::string describe() const override { return what; }
     size_t device_bytes() const override { return res.bytes; }
     size_t weight_bytes() const override { return res.weight_bytes; }
     bool accepts(int w, int h) const override { return w > 0 && h > 0 && w <= maxw && h <= maxh; }
+    // RecBackbone: the run's three phases at the built size; conv_first's output in XF (also the
+    // body's residual), conv_after_body plus XF in TT
+    int channels() const override { return C; }
+    int feat_stride() const override { return CP; }
+    int trunk_stride() const override { return 1; }
+    cudaError_t rec_shallow(const void *in, cudaStream_t s) override { return phase_run(1, in, nullptr, s); }
+    cudaError_t rec_body(cudaStream_t s) override { return phase_run(2, nullptr, nullptr, s); }
+    cudaError_t rec_tail(void *out, cudaStream_t s) override { return phase_run(4, nullptr, out, s); }
+    void *feat() override { return XF; }
+    const void *deep() override { return TT; }
+    std::string rec_describe() const override { return describe(); }
+    size_t rec_device_bytes() const override { return device_bytes(); }
 
 private:
     DevRes res;
@@ -81,7 +95,16 @@ private:
     LifetimeCheck *checks = LifetimeCheck::active;
     int maxm = 0;
     std::string what;
+    int nup = 2;         // pixel-shuffle steps (2x: 1, 4x: 2)
+    int run_phases = 7;  // of exec(): 1 shallow features, 2 body, 4 upsampler
 
+    cudaError_t phase_run(int ph, const void *in, void *out, cudaStream_t s)
+    {
+        run_phases = ph;
+        const cudaError_t e = exec(in, false, out, false, maxw, maxh, s, nullptr);
+        run_phases = 7;
+        return e;
+    }
     cudaError_t exec(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s,
                      std::vector<std::pair<GOp *, GConvArgs>> *collect, std::vector<int> *steps = nullptr);
 };
@@ -210,6 +233,7 @@ std::unique_ptr<ImgNet> Dat::build(const OnnxGraph &g, int max_w, int max_h, cud
             } else {
                 for (int br = 0; br < 2; br++) {
                     Branch &B = bk.br[br];
+                    if (peek(Ev::SPLIT)) take(Ev::SPLIT);  // the branch's q, k, v (TorchScript exports split them)
                     const OnnxNode *ms = take(Ev::MULC), *ab = take(Ev::ADDS);
                     if (!ms || !ab || !consts_of(rd, ms, &v, &d) || v.size() != 1) return refuse(why, where + ": spatial attention"), nullptr;
                     B.scale = v[0];
@@ -330,15 +354,18 @@ std::unique_ptr<ImgNet> Dat::build(const OnnxGraph &g, int max_w, int max_h, cud
     if (f->hd > 32 || f->hd % 2) return refuse(why, "DAT head size"), nullptr;
     // tail
     if (!lnw(take(Ev::LN), r, &f->fin, C)) return refuse(why, "DAT final norm"), nullptr;
-    const OnnxNode *ca = take(Ev::CV), *cb = take(Ev::CV), *u0 = take(Ev::CV), *d0 = take(Ev::D2S), *u2 = take(Ev::CV), *d2 = take(Ev::D2S),
-                   *cl = take(Ev::CV);
-    if (!ca || !cb || !u0 || !d0 || !u2 || !d2 || !cl || at != ev.size()) return refuse(why, "DAT tail"), nullptr;
+    // 4x: two conv + pixel-shuffle steps; 2x: one
+    const OnnxNode *ca = take(Ev::CV), *cb = take(Ev::CV), *u0 = take(Ev::CV), *d0 = take(Ev::D2S), *u2 = nullptr, *d2 = nullptr;
+    if (ev.size() - at == 3) u2 = take(Ev::CV), d2 = take(Ev::D2S);
+    const OnnxNode *cl = take(Ev::CV);
+    if (!ca || !cb || !u0 || !d0 || (u2 && !d2) || !cl || at != ev.size()) return refuse(why, "DAT tail"), nullptr;
+    f->nup = u2 ? 2 : 1;
     if (!rd.conv(ca->name, &c, why)) return nullptr;
     f->after.w = r.gup(conv_taps(c, nullptr), c.b, C, CP, C, CP);
     if (!rd.conv(cb->name, &c, why) || !c.lrelu || c.cout != 64) return refuse(why, "DAT conv_before_upsample"), nullptr;
     f->cbu_slope = c.slope;
     f->cbu.w = r.gup(conv_taps(c, nullptr), c.b, C, CP, 64, 64);
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < f->nup; k++) {
         if (!rd.conv((k ? u2 : u0)->name, &c, why) || c.cin != 64 || c.cout != 256) return refuse(why, "DAT upsample"), nullptr;
         for (int sy = 0; sy < 2; sy++) {
             std::vector<uint16_t> wt;
@@ -369,7 +396,7 @@ std::unique_ptr<ImgNet> Dat::build(const OnnxGraph &g, int max_w, int max_h, cud
     // The per-pixel buffers share one arena by lifetime: the steps of exec() each is live in (1-3 the
     // input conv, 9-22 a group (10-20 a block), 30-36 the tail). Kept in step with exec().
     Lifetimes lt;
-    f->declare(lt, M, CP, f->QS, f->FS);
+    f->declare(lt, M, CP, f->QS, f->FS, f->nup);
     if (!lt.assign(r, f->checks)) return refuse(why, "out of GPU memory"), nullptr;
     f->sums = (float *)r.alloc(CP * 4);
     f->cg = (float *)r.alloc(CP * 4);
@@ -408,8 +435,8 @@ std::unique_ptr<ImgNet> Dat::build(const OnnxGraph &g, int max_w, int max_h, cud
             sh += bk.spatial && bk.br[0].mask;
         }
     char buf[200];
-    snprintf(buf, sizeof(buf), "DAT 4x, %d groups, %d blocks (%d shifted), %d channels, %d heads, %dx%d / %dx%d windows, fp32 stream%s",
-             (int)f->groups.size(), nb, sh, C, f->heads, f->groups[0][0].br[0].wh, f->groups[0][0].br[0].ww, f->groups[0][0].br[1].wh,
+    snprintf(buf, sizeof(buf), "DAT %dx, %d groups, %d blocks (%d shifted), %d channels, %d heads, %dx%d / %dx%d windows, fp32 stream%s",
+             1 << f->nup, (int)f->groups.size(), nb, sh, C, f->heads, f->groups[0][0].br[0].wh, f->groups[0][0].br[0].ww, f->groups[0][0].br[1].wh,
              f->groups[0][0].br[1].ww, f->clamp ? ", clamped" : "");
     f->what = buf;
     return std::unique_ptr<ImgNet>(f.release());
@@ -498,11 +525,15 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
     // Steps (the buffers' lifetimes in build()): 1 IN16, 2 XF, 3 S; per group 9 GIN; per block 10 N1,
     // 11 QKV, 12 CX, 13 AT, 14 Z, 15 S, 16 N1, 17 H1, 18 N2, 19 PR, 20 S; 21 S16, 22 S; then 30 N1,
     // 31 TT, 32 U0, 33 V1, 34 V2, 35 O16, 36 out.
+    const bool ph1 = collect || (run_phases & 1), ph2 = collect || (run_phases & 2), ph3 = collect || (run_phases & 4);
+    if (ph1) {
     STEP(1);
     K(img_to_nhwc(in, in_f32, w, h, false, IN16, 16, s));
     K(tok_sub3(IN16, 16, M, mean[0], mean[1], mean[2], s));
     pr.mark(P_IO);
     CK(Gc(2, first, ga(IN16, 16, h, w, XF, CP, h, w)));
+    }
+    if (ph2) {
     STEP(3);
     CK(lnorm(before, XF, false, CP, S, true));
     pr.mark(P_CONV);
@@ -628,6 +659,8 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
     a.r1 = XF;
     a.r1_stride = CP;
     CK(Gc(31, after, a));
+    }
+    if (ph3) {
     GConvArgs b = ga(TT, CP, h, w, U0, 64, h, w);
     b.act = GAct::LRelu;
     b.slope = cbu_slope;
@@ -638,17 +671,20 @@ cudaError_t Dat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
         u.sy = sy;
         CK(Gc(33, up0[sy], u));
     }
-    for (int sy = 0; sy < 2; sy++) {
-        GConvArgs u = ga(V1, 64, 2 * h, 2 * w, V2, 64, 2 * h, 2 * w);
-        u.R = 2;
-        u.sy = sy;
-        CK(Gc(34, up2[sy], u));
-    }
-    CK(Gc(35, last, ga(V2, 64, 4 * h, 4 * w, O16, 16, 4 * h, 4 * w)));
+    if (nup == 2)
+        for (int sy = 0; sy < 2; sy++) {
+            GConvArgs u = ga(V1, 64, 2 * h, 2 * w, V2, 64, 2 * h, 2 * w);
+            u.R = 2;
+            u.sy = sy;
+            CK(Gc(34, up2[sy], u));
+        }
+    const int S_ = 1 << nup;
+    CK(Gc(35, last, ga(nup == 2 ? V2 : V1, 64, S_ * h, S_ * w, O16, 16, S_ * h, S_ * w)));
     pr.mark(P_UP);
     STEP(36);
-    K(img_from_nhwc(O16, 16, 4 * w, 4 * h, out, out_f32, s, clamp));
+    K(img_from_nhwc(O16, 16, S_ * w, S_ * h, out, out_f32, s, clamp));
     pr.mark(P_IO);
+    }
 #undef STEP
 #undef K
 #undef CK

@@ -20,6 +20,7 @@
 #include "native/hat_graph.h"
 #include "native/img_kernels.h"
 #include "native/imgnet.h"
+#include "native/recbackbone.h"
 #include "native/netres.h"
 #include "native/hat_lifetimes.h"
 
@@ -60,7 +61,7 @@ struct Group {
     GOp conv;
 };
 
-class Hat : public ImgNet, private HatBuffers {
+class Hat : public ImgNet, public RecBackbone, private HatBuffers {
 public:
     static std::unique_ptr<ImgNet> build(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
     cudaError_t run(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s) override;
@@ -69,6 +70,18 @@ public:
     size_t device_bytes() const override { return res.bytes; }
     size_t weight_bytes() const override { return res.weight_bytes; }
     bool accepts(int w, int h) const override { return w > 0 && h > 0 && w <= maxw && h <= maxh && w % ws == 0 && h % ws == 0; }
+    // RecBackbone: the run's three phases at the built size; conv_first's output in XF (also the
+    // body's residual), conv_after_body plus XF in TT
+    int channels() const override { return C; }
+    int feat_stride() const override { return CP; }
+    int trunk_stride() const override { return 1; }
+    cudaError_t rec_shallow(const void *in, cudaStream_t s) override { return phase_run(1, in, nullptr, s); }
+    cudaError_t rec_body(cudaStream_t s) override { return phase_run(2, nullptr, nullptr, s); }
+    cudaError_t rec_tail(void *out, cudaStream_t s) override { return phase_run(4, nullptr, out, s); }
+    void *feat() override { return XF; }
+    const void *deep() override { return TT; }
+    std::string rec_describe() const override { return describe(); }
+    size_t rec_device_bytes() const override { return device_bytes(); }
 
 private:
     DevRes res;
@@ -83,7 +96,15 @@ private:
     StepWorkspaces<36> scratch;
     LifetimeCheck *checks = LifetimeCheck::active;
     std::string what;
+    int run_phases = 7;  // of exec(): 1 shallow features, 2 body, 4 upsampler
 
+    cudaError_t phase_run(int ph, const void *in, void *out, cudaStream_t s)
+    {
+        run_phases = ph;
+        const cudaError_t e = exec(in, false, out, false, maxw, maxh, s, nullptr);
+        run_phases = 7;
+        return e;
+    }
     cudaError_t exec(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s,
                      std::vector<std::pair<GOp *, GConvArgs>> *collect, std::vector<int> *steps = nullptr);
 };
@@ -328,11 +349,15 @@ cudaError_t Hat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
     // Steps (the buffers' lifetimes in build()): 1 IN16, 2 XF, 3 S; per group 9 GIN; per HAB 10 N1,
     // 11 T60, 12 Y, 13 the gate, 14 QKV, 15 AT, 16 S, 17 N1, 18 H1, 19 S; the OCAB 20 N1, 21 QKV,
     // 22 AT, 23 S, 24 N1, 25 H1, 26 S; 27 S16, 28 S; then 30 N1, 31 TT, 32 U0, 33 V1, 34 V2, 35 O16, 36 out.
+    const bool ph1 = collect || (run_phases & 1), ph2 = collect || (run_phases & 2), ph3 = collect || (run_phases & 4);
+    if (ph1) {
     STEP(1);
     K(img_to_nhwc(in, in_f32, w, h, false, IN16, 16, s));
     K(tok_sub3(IN16, 16, M, mean[0], mean[1], mean[2], s));
     pr.mark(P_IO);
     CK(Gc(2, first, ga(IN16, 16, h, w, XF, CP, h, w)));
+    }
+    if (ph2) {
     STEP(3);
     CK(lnorm(pe, XF, false, S, true));
     pr.mark(P_CONV);
@@ -406,6 +431,8 @@ cudaError_t Hat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
     a.r1 = XF;
     a.r1_stride = CP;
     CK(Gc(31, after, a));
+    }
+    if (ph3) {
     GConvArgs b = ga(TT, CP, h, w, U0, 64, h, w);
     b.act = GAct::LRelu;
     b.slope = cbu_slope;
@@ -429,6 +456,7 @@ cudaError_t Hat::exec(const void *in, bool in_f32, void *out, bool out_f32, int 
     STEP(36);
     K(img_from_nhwc(O16, 16, S_ * w, S_ * h, out, out_f32, s, clamp));
     pr.mark(P_IO);
+    }
 #undef STEP
 #undef K
 #undef CK

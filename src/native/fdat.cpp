@@ -10,13 +10,14 @@
 #include "native/fdat_body.h"
 #include "native/img_kernels.h"
 #include "native/imgnet.h"
+#include "native/recbackbone.h"
 
 namespace ajinative {
 namespace {
 
 using namespace onnxread;
 
-class Fdat : public ImgNet, private FdatImageBuffers {
+class Fdat : public ImgNet, public RecBackbone, private FdatImageBuffers {
 public:
     static std::unique_ptr<ImgNet> build(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
     cudaError_t run(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s) override;
@@ -29,16 +30,38 @@ public:
         return w > 0 && h > 0 && w <= maxw && h <= maxh && (!unshuffle || (w % 2 == 0 && h % 2 == 0));
     }
 
+    // RecBackbone: the run's three phases at the built size; the shallow features in XS (also the
+    // body's residual), the deep ones in T
+    int channels() const override { return C; }
+    int feat_stride() const override { return CP; }
+    int trunk_stride() const override { return unshuffle ? 2 : 1; }
+    cudaError_t rec_shallow(const void *in, cudaStream_t s) override { return phase_run(1, in, nullptr, s); }
+    cudaError_t rec_body(cudaStream_t s) override { return phase_run(2, nullptr, nullptr, s); }
+    cudaError_t rec_tail(void *out, cudaStream_t s) override { return phase_run(4, nullptr, out, s); }
+    void *feat() override { return XS; }
+    const void *deep() override { return T; }
+    std::string rec_describe() const override { return describe(); }
+    size_t rec_device_bytes() const override { return device_bytes(); }
+
 private:
     DevRes res;
     FdatBody body;
-    int C = 0, CP = 0, maxw = 0, maxh = 0;
+    int C = 0, CP = 0, UP = 0, maxw = 0, maxh = 0;  // UP: up0's channels per output phase
     bool unshuffle = false;
     GOp first, after, up0[2], up2[2], up3;
     LifetimeCheck *checks = LifetimeCheck::active;
     float *wsp = nullptr;
     size_t ws_floats = 0;
     std::string what;
+    int run_phases = 7;  // of run(): 1 shallow features, 2 body, 4 upsampler
+
+    cudaError_t phase_run(int ph, const void *in, void *out, cudaStream_t s)
+    {
+        run_phases = ph;
+        const cudaError_t e = run(in, false, out, false, maxw, maxh, s);
+        run_phases = 7;
+        return e;
+    }
 
     // The gconv ops of a run around the body: [0] conv_first, then conv_after and the upsampler.
     void gplan(int bw, int bh, std::vector<std::pair<GOp *, GConvArgs>> *ops);
@@ -53,14 +76,14 @@ void Fdat::gplan(int bw, int bh, std::vector<std::pair<GOp *, GConvArgs>> *ops)
     a.r1_stride = CP;
     ops->push_back({&after, a});
     for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(T, CP, bh, bw, U1, CP, bh, bw);
+        GConvArgs u = ga(T, CP, bh, bw, U1, UP, bh, bw);
         u.R = 2;
         u.sy = py;
         u.act = GAct::Gelu;
         ops->push_back({&up0[py], u});
     }
     for (int py = 0; py < 2; py++) {
-        GConvArgs u = ga(U1, CP, 2 * bh, 2 * bw, U2, 16, 2 * bh, 2 * bw);
+        GConvArgs u = ga(U1, UP, 2 * bh, 2 * bw, U2, 16, 2 * bh, 2 * bw);
         u.R = 2;
         u.sy = py;
         ops->push_back({&up2[py], u});
@@ -95,13 +118,15 @@ std::unique_ptr<ImgNet> Fdat::build(const OnnxGraph &g, int max_w, int max_h, cu
         return refuse(why, "FDAT upsampler shape (expected transpose+conv)"), nullptr;
     if (!f->body.parse(rd, "/", C, why)) return nullptr;
     const int CP = f->CP;
+    // the phase scatter splits each phase into 64-channel tiles: pad up0's phases to 64 (FDAT-Tiny's 96 -> 128)
+    const int UP = f->UP = (CP + 63) / 64 * 64;
     f->first.w = f->res.gup(conv_taps(cfirst, nullptr), cfirst.b, cfirst.cin, 16, C, CP);
     f->after.w = f->res.gup(conv_taps(cafter, nullptr), cafter.b, C, CP, C, CP);
     for (int py = 0; py < 2; py++) {
         std::vector<uint16_t> w;
         std::vector<float> b;
-        phase_weights(cu0, 2, py, CP, &w, &b);
-        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * CP, 2 * CP);
+        phase_weights(cu0, 2, py, UP, &w, &b);
+        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * UP, 2 * UP);
         phase_weights(cu2, 2, py, 16, &w, &b);
         f->up2[py].w = f->res.gup(w, b, C, CP, 32, 32);
     }
@@ -119,13 +144,13 @@ std::unique_ptr<ImgNet> Fdat::build(const OnnxGraph &g, int max_w, int max_h, cu
     if (f->res.failed) return refuse(why, "out of GPU memory"), nullptr;
     const bool disjoint = f->checks && f->checks->disjoint_features;
     FdatPhaseLayout count{nullptr, nullptr, disjoint};
-    f->phases(count, M, CP);
+    f->phases(count, M, CP, UP);
     f->body.image_phases(count, M);
     auto *arena = static_cast<char *>(f->res.alloc(count.high));
     if (!arena) return refuse(why, "out of GPU memory"), nullptr;
     LifetimePlan view;
     FdatPhaseLayout bound{arena, f->checks ? &view : nullptr, disjoint};
-    f->phases(bound, M, CP);
+    f->phases(bound, M, CP, UP);
     if (!f->body.setup(bw, bh, s, why, arena, &bound, f->checks)) return nullptr;
     if (f->checks) {
         if (f->checks->edit) f->checks->edit(view);
@@ -169,19 +194,25 @@ cudaError_t Fdat::run(const void *in, bool in_f32, void *out, bool out_f32, int 
         if (checks && !checks->workspace(step, a.ws, a.ws_floats * sizeof(float))) return cudaErrorInvalidValue;
         return glaunch(*ops[i].first->w, a, ops[i].first->variant, s);
     };
-    STEP(1);
-    CK(img_to_nhwc(in, in_f32, w, h, unshuffle, IN16, 16, s));
-    pr.mark(P_IO);
-    CK(gl(0));  // conv_first -> XS
-    pr.mark(P_CONV);
-    CK(body.run(XS, bw, bh, s, &pr));
-    CK(gl(1));  // conv_after + XS
-    pr.mark(P_CONV);
-    for (size_t i = 2; i < ops.size(); i++) CK(gl(i));
-    pr.mark(P_UP);
-    STEP(16);
-    CK(img_from_nhwc(O16, 16, 4 * bw, 4 * bh, out, out_f32, s));
-    pr.mark(P_IO);
+    if (run_phases & 1) {
+        STEP(1);
+        CK(img_to_nhwc(in, in_f32, w, h, unshuffle, IN16, 16, s));
+        pr.mark(P_IO);
+        CK(gl(0));  // conv_first -> XS
+        pr.mark(P_CONV);
+    }
+    if (run_phases & 2) {
+        CK(body.run(XS, bw, bh, s, &pr));
+        CK(gl(1));  // conv_after + XS
+        pr.mark(P_CONV);
+    }
+    if (run_phases & 4) {
+        for (size_t i = 2; i < ops.size(); i++) CK(gl(i));
+        pr.mark(P_UP);
+        STEP(16);
+        CK(img_from_nhwc(O16, 16, 4 * bw, 4 * bh, out, out_f32, s));
+        pr.mark(P_IO);
+    }
 #undef STEP
 #undef CK
     char label[48];
