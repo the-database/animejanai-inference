@@ -349,6 +349,9 @@ struct aji_ctx {
         // in each of its cache entries (0 = none), and the window's entries on the device
         std::vector<uint64_t> cgen;
         int *sel = nullptr;
+        // recurrent native models (VidNet::rec_lookahead() >= 0): the last frame stepped (-1: none since a
+        // reset), whose output out_tensor still holds
+        int64_t rec_last = -1;
         uint64_t runs = 0;           // model runs (AJI_TEMPORAL_STATS)
     };
     struct {
@@ -1723,6 +1726,11 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
             std::string why;
             tnative = try_native_temporal(c, m.name, bw, bh, t, &why);
             detail = tnative ? aji_native_detail(tnative->describe()) : fallback_detail(c, why);
+            if (!tnative && why.rfind("RVSR", 0) == 0) {
+                c->set_error("%s: %s", m.name.c_str(), why.c_str());
+                finalize_log(c);
+                return AJI_ERR_CONF;
+            }
         }
         if (tnative) {
             const int sc = tnative->scale();
@@ -2799,8 +2807,10 @@ extern "C" AJI_EXPORT int aji_temporal_radius(aji_ctx *c)
 extern "C" AJI_EXPORT void aji_temporal_reset(aji_ctx *c)
 {
     if (c && c->temporal.enabled)
-        for (auto &T : c->temporal.st)
+        for (auto &T : c->temporal.st) {
             std::fill(T.seq.begin(), T.seq.end(), -1);
+            T.rec_last = -1;
+        }
 }
 
 static int temporal_slot(aji_ctx *c, size_t lv, int64_t seq)
@@ -2897,6 +2907,49 @@ static int run_temporal_stage(aji_ctx *c, size_t lv, int64_t center,
                               int cslot, cudaStream_t stream)
 {
     auto &T = c->temporal.st[lv];
+    if (T.native && T.native->rec_lookahead() >= 0) {
+        // A recurrent model steps from the last frame it stepped: frames the caller skipped (held frames whose
+        // output it reused) leave its memory as it was, as traiNNer's skip mask does. A step back, a gap in the
+        // ring or a reset starts a new scene; the same frame again is served from its output.
+        if (center != T.rec_last) {
+            ajinative::RecStep st;
+            st.cur = temporal_frame(c, lv, cslot);
+            st.cur_gen = T.gen[cslot];
+            const int k = std::min(T.native->rec_lookahead(), ajinative::kRecMaxAhead);
+            for (int i = 1; i <= k; i++) {
+                const int s = temporal_slot(c, lv, center + i);
+                if (s < 0)
+                    break;
+                st.fut[i - 1] = temporal_frame(c, lv, s);
+                st.fut_gen[i - 1] = T.gen[s];
+                st.cut_fut[i - 1] = &T.diff[s];
+                st.nfut = i;
+            }
+            bool cont = T.rec_last >= 0 && center > T.rec_last &&
+                        center - T.rec_last <= ajinative::kRecMaxCuts;
+            for (int64_t j = T.rec_last + 1; cont && j <= center; j++) {
+                const int s = temporal_slot(c, lv, j);
+                if (s < 0)
+                    cont = false;
+                else
+                    st.cut_cur[st.ncut++] = &T.diff[s];
+            }
+            if (!cont)
+                st.ncut = 0;
+            st.cont = cont;
+            st.thr = T.threshold * (float)T.w * T.h;  // the metrics are sums over the frame
+            st.vw = T.w;
+            st.vh = T.h;
+            const cudaError_t e = T.native->run_rec(st, T.out_tensor, stream);
+            if (e != cudaSuccess) {
+                T.rec_last = -1;
+                c->set_error("native kernels failed: %s", cudaGetErrorString(e));
+                return AJI_ERR_CUDA;
+            }
+            T.rec_last = center;
+            T.runs++;
+        }
+    } else {
     aji_gather_args args = {};
     int slots[AJI_TEMPORAL_MAX];
     bool held[AJI_TEMPORAL_MAX];
@@ -2996,6 +3049,7 @@ static int run_temporal_stage(aji_ctx *c, size_t lv, int64_t center,
     }
     }
     T.runs++;
+    }
 
     // crop the padded model output into the chain buffer
     const size_t splane = (size_t)T.pow * T.poh * 2;

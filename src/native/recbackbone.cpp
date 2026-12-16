@@ -15,6 +15,7 @@ namespace ajinative {
 std::unique_ptr<ImgNet> build_fdat(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 std::unique_ptr<ImgNet> build_hat(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 std::unique_ptr<ImgNet> build_dat(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
+std::unique_ptr<ImgNet> build_flashrelay_tiny(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 
 namespace {
 
@@ -86,8 +87,9 @@ std::unique_ptr<RecBackbone> lowered(const OnnxGraph &g, int w, int h, cudaStrea
 
 std::unique_ptr<RecBackbone> RecBackbone::create(const OnnxGraph &g, int w, int h, cudaStream_t s, std::string *why)
 {
-    std::string w1, w2, w3;
-    std::unique_ptr<ImgNet> n = build_fdat(g, w, h, s, &w1);
+    std::string w0, w1, w2, w3;
+    std::unique_ptr<ImgNet> n = build_flashrelay_tiny(g, w, h, s, &w0);
+    if (!n) n = build_fdat(g, w, h, s, &w1);
     if (!n) n = build_hat(g, w, h, s, &w2);
     if (!n) n = build_dat(g, w, h, s, &w3);
     if (n) {
@@ -99,7 +101,7 @@ std::unique_ptr<RecBackbone> RecBackbone::create(const OnnxGraph &g, int w, int 
     }
     std::string w4;
     if (auto b = lowered(g, w, h, s, &w4)) return b;
-    if (why) *why = "fdat: " + w1 + "; hat: " + w2 + "; dat: " + w3 + "; lowered: " + w4;
+    if (why) *why = "flashrelay tiny: " + w0 + "; fdat: " + w1 + "; hat: " + w2 + "; dat: " + w3 + "; lowered: " + w4;
     return nullptr;
 }
 

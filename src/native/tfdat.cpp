@@ -462,10 +462,16 @@ cudaError_t Tfdat::exec(const void *in, void *out, cudaStream_t s, std::vector<s
 }  // namespace
 
 std::unique_ptr<VidNet> build_tfix(const OnnxGraph &g, int w, int h, cudaStream_t s, std::string *why);
+std::unique_ptr<VidNet> build_rvsr_lr(const OnnxGraph &g, int w, int h, cudaStream_t s, std::string *why);
 
 std::unique_ptr<VidNet> VidNet::create(const OnnxGraph &g, int w, int h, cudaStream_t s, std::string *why)
 {
-    std::string w1, w2;
+    std::string w1, w2, w3;
+    if (auto n = build_rvsr_lr(g, w, h, s, &w3)) return n;
+    if (w3.rfind("not a", 0)) {  // an RVSR model the native kernels refuse: no TensorRT fallback for its weights stub
+        if (why) *why = w3;
+        return nullptr;
+    }
     if (auto n = Tfdat::build(g, w, h, s, &w1)) return n;
     if (auto n = build_tfix(g, w, h, s, &w2)) return n;
     if (why) *why = w2.rfind("not a", 0) ? w2 : w1;

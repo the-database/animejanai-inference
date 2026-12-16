@@ -25,6 +25,7 @@
 
 #include "native/fr_kernels.h"
 #include "native/imgnet.h"
+#include "native/recbackbone.h"
 #include "native/lane_attn.h"
 #include "native/pack.h"
 #include "native/tblk.h"
@@ -63,7 +64,7 @@ struct Ffn {
     float *dw = nullptr, *dwb = nullptr;
 };
 
-class FrTiny : public ImgNet {
+class FrTiny : public ImgNet, public RecBackbone {
 public:
     ~FrTiny() override
     {
@@ -83,6 +84,24 @@ public:
     size_t weight_bytes() const override { return res.weight_bytes; }
     // half-resolution grids of 32+ (the W32 windows' and the dictionary tiles' reflections stay inside)
     bool accepts(int w, int h) const override { return w >= 64 && h >= 64 && w <= maxw && h <= maxh; }
+
+    // The recurrent split (RVSR, recbackbone.h) at the size built for (a multiple of 4): the shallow features are
+    // the stem's (0, 0) stream (FIRST: the first block's input and conv_after's residual, so the fused features are
+    // both, as traiNNer's forward_body), the deep ones the trunk's g (before the synthesis crossing).
+    int channels() const override { return D; }
+    int feat_stride() const override { return D; }
+    int trunk_stride() const override { return 2; }
+    cudaError_t rec_shallow(const void *in, cudaStream_t s) override
+    {
+        rec_in = in;
+        return exec(in, false, nullptr, false, maxw, maxh, s, nullptr, 0, 1);
+    }
+    cudaError_t rec_body(cudaStream_t s) override { return exec(rec_in, false, nullptr, false, maxw, maxh, s, nullptr, 1, 2); }
+    cudaError_t rec_tail(void *out, cudaStream_t s) override { return exec(rec_in, false, out, false, maxw, maxh, s, nullptr, 2, 3); }
+    void *feat() override { return FIRST; }
+    const void *deep() override { return GS; }
+    std::string rec_describe() const override { return what; }
+    size_t rec_device_bytes() const override { return res.bytes; }
 
 private:
     DevRes res;
@@ -114,9 +133,11 @@ private:
     size_t ws_floats = 0;
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
+    const void *rec_in = nullptr;
 
+    // phases [p0, p1) of: 0 the stem (1-3), 1 the trunk and synthesis (4-8), 2 the tail (9-23)
     cudaError_t exec(const void *in, bool in_f32, void *out, bool out_f32, int w, int h, cudaStream_t s,
-                     std::vector<std::pair<GOp *, GConvArgs>> *collect);
+                     std::vector<std::pair<GOp *, GConvArgs>> *collect, int p0 = 0, int p1 = 3);
 };
 
 struct Loader {
@@ -472,8 +493,9 @@ std::unique_ptr<ImgNet> FrTiny::build(const OnnxGraph &g, int max_w, int max_h, 
 }
 
 cudaError_t FrTiny::exec(const void *in, bool in_f32, void *out, bool out_f32, int w_in, int h_in, cudaStream_t s,
-                         std::vector<std::pair<GOp *, GConvArgs>> *collect)
+                         std::vector<std::pair<GOp *, GConvArgs>> *collect, int p0, int p1)
 {
+    const bool ph0 = p0 <= 0 && 0 < p1, ph1 = p0 <= 1 && 1 < p1, ph2 = p0 <= 2 && 2 < p1;
     const int Wp = (w_in + 3) / 4 * 4, Hp = (h_in + 3) / 4 * 4, w = Wp / 2, h = Hp / 2, M = w * h;
     StepProf pr(s, !collect);
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) return e_; } while (0)
@@ -595,10 +617,13 @@ cudaError_t FrTiny::exec(const void *in, bool in_f32, void *out, bool out_f32, i
 
     // 1-3: stem and the two packed streams
     void *xs = XA, *xo = XB;
+    if (ph0) {
     K(fr_stem_pack(in, in_f32, w_in, h_in, Wp, Hp, stem, XF, P00, P11, s));
     CK(conv16(stem_pack, P00, 80, FIRST, D, h, w, GAct::None));
     CK(conv16(stem_pack, P11, 80, SS, D, h, w, GAct::None));
     pr.mark(P_CONV);
+    }
+    if (ph1) {
     // 4: trunk
     const int last = (int)groups.size() - 1;
     for (int gi = 0; gi <= last; gi++) {
@@ -649,6 +674,8 @@ cudaError_t FrTiny::exec(const void *in, bool in_f32, void *out, bool out_f32, i
     CK(lin16(*synth_proj, xs, Z0, X5, X5, D));
     CK(conv16(conv_synth, X5, D, GS, D, h, w, GAct::None, X5, D, !acc16, v2));  // g_state
     pr.mark(P_CONV);
+    }
+    if (ph2) {
     CK(crossing(csynth, GS));
     // 10-14: dual-origin tail
     CK(conv16(conv_after, GS, D, BODY, D, h, w, GAct::None, FIRST, D, true, v2));
@@ -681,6 +708,7 @@ cudaError_t FrTiny::exec(const void *in, bool in_f32, void *out, bool out_f32, i
     CK(conv16(out_conv, V, 48, TO, 16, Hp, Wp, GAct::None, TL, 16));
     K(fr_out(TO, 16, Wp, in, in_f32, w_in, h_in, out, out_f32, s));
     pr.mark(P_UP);
+    }
 #undef K
 #undef CK
     if (!collect) {

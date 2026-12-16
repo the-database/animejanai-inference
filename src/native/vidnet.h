@@ -10,10 +10,14 @@
  * encoder) can also keep it per frame: cache_entries() > 0 slots, encode() fills one from a frame
  * (fp16 [3][h][w]), and run_cached() runs a window from the slots that sel (on the device, one per
  * window position, oldest first) names. Which frame is in which slot is the caller's bookkeeping.
+ * Recurrent models (traiNNer-redux's RVSR: rec_lookahead() >= 0) carry a memory from frame to frame instead
+ * of reading a past window: run_rec() steps the model to the next output frame (see RecStep). Their declared
+ * frame count is 2 max(k, 1) + 1 for look-ahead k, so the stage's radius covers the frames they read ahead.
  */
 #ifndef AJI_NATIVE_VIDNET_H
 #define AJI_NATIVE_VIDNET_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -22,6 +26,27 @@
 namespace ajinative {
 
 struct OnnxGraph;
+
+// One recurrent step (VidNet::run_rec): the output frame and the frames after it the model reads ahead, as the
+// stage's ring holds them (3 fp16 planes at vw x vh; the model pads them). gen: the ring store that put the frame
+// there (never reused), which keys the model's per-frame work. cont: the model's memory continues from the last
+// frame it stepped (no seek, no gap, no reset since); without it the frame starts a new scene. The scene metrics
+// (device floats, against the frame before) of the frames since the last step (cut_cur) and of the look-ahead
+// frames (cut_fut[i]: frame i + 1 after the output) decide resets on the device: a metric above thr (> 0) is a cut.
+constexpr int kRecMaxAhead = 4, kRecMaxCuts = 40;
+struct RecStep {
+    const void *cur = nullptr;
+    uint64_t cur_gen = 0;
+    const void *fut[kRecMaxAhead] = {};
+    uint64_t fut_gen[kRecMaxAhead] = {};
+    int nfut = 0;
+    bool cont = false;
+    const float *cut_cur[kRecMaxCuts] = {};
+    int ncut = 0;
+    const float *cut_fut[kRecMaxAhead] = {};
+    float thr = 0.f;
+    int vw = 0, vh = 0;
+};
 
 class VidNet {
 public:
@@ -40,6 +65,13 @@ public:
     virtual cudaError_t run_cached(const int *sel, void *out, cudaStream_t s)
     {
         (void)sel, (void)out, (void)s;
+        return cudaErrorNotSupported;
+    }
+    // Recurrent models: the look-ahead (>= 0), and one step into out (3 fp16 planes, scale x the padded size).
+    virtual int rec_lookahead() const { return -1; }
+    virtual cudaError_t run_rec(const RecStep &st, void *out, cudaStream_t s)
+    {
+        (void)st, (void)out, (void)s;
         return cudaErrorNotSupported;
     }
 
