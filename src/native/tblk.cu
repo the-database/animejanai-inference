@@ -46,9 +46,9 @@ struct BlkP {
     float eps0;
     int np0;
     int rev;  // blocks in reverse order (the prefetch looks back)
-    // EX 1 (FlashRelay v2's bounded Q/K norm): heads, and the q runs' 1 / scale^2 (q is stored pre-scaled)
+    // EX 1 (FlashRelay v2's bounded Q/K norm): heads, and each head's q run's 1 / scale^2 (q is stored pre-scaled)
     int qkh;
-    float qkf;
+    float qkf[4];
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(
                     nc0 = c0, nc1 = c1;
                     continue;
                 }
-                const float qf = rs % 10 == 0 ? p.qkf : 1.f;  // a q run
+                const float qf = rs % 10 == 0 ? p.qkf[rs / 10] : 1.f;  // a q run (head rs / 10)
                 if (rs < pb) {
                     c0 += qcr0, c1 += qcr1;
                     const int pp = pb - 4 + t;  // the lane's piece of the last chunk, held
@@ -1208,8 +1208,9 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         if (b.qk_heads && b.rms_in) return cudaErrorNotSupported;
         if (pre || nh || act || b.unz_w || b.gw || b.w2_c0) return cudaErrorNotSupported;
         if (b.qk_heads) {
-            p.qkh = b.qk_heads, p.qkf = b.qk_qf;
-            if (b.asub || b.add1 || b.qk_heads < 1 || 80 * (b.qk_heads - 1) + 48 > ncols) return cudaErrorNotSupported;
+            if (b.asub || b.add1 || b.qk_heads < 1 || b.qk_heads > 4 || 80 * (b.qk_heads - 1) + 48 > ncols) return cudaErrorNotSupported;
+            p.qkh = b.qk_heads;
+            for (int h = 0; h < 4; h++) p.qkf[h] = b.qk_qf[h];
             if (kt == 8 && nc2 == 7) return launch<8, false, 7, 0, 0, 1>(p, b.acc16, s);
             if (kt == 8 && nc2 == 5) return launch<8, false, 5, 0, 0, 1>(p, b.acc16, s);
             if (kt == 4 && nc2 == 3) return launch<4, false, 3, 0, 0, 1>(p, b.acc16, s);

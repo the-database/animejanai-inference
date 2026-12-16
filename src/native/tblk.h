@@ -57,11 +57,11 @@ struct TBlk {
     const float *g_ln_g = nullptr, *g_ln_b = nullptr;
     float g_ln_eps = 1e-5f;
     // FlashRelay v2. qk_heads > 0: the Q/K norm on the output (qkvg's store, w2_c0 0: per head h [q 24 | k 24 | v 32] at
-    // 80 h; each q and k run times sqrt(2) / sqrt(1 + mean(run^2)), q's mean taken as stored times qk_qf, 1 / its
-    // pre-scale squared). rms_in: a plain GEMM's A (no asub) is x / sqrt(1 + mean(x^2)) over its C channels first;
-    // tblk_cross: g16 is that of gelu(sso).
+    // 80 h; each q and k run times sqrt(2) / sqrt(1 + mean(run^2)), head h's q mean taken as stored times qk_qf[h],
+    // 1 / its pre-scale squared: the attention scale, times a Q/K gain's 4^tanh(p) where the model has one). rms_in: a
+    // plain GEMM's A (no asub) is x / sqrt(1 + mean(x^2)) over its C channels first; tblk_cross: g16 is that of gelu(sso).
     int qk_heads = 0;
-    float qk_qf = 1.f;
+    float qk_qf[4] = {1.f, 1.f, 1.f, 1.f};
     bool rms_in = false;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be

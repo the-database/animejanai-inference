@@ -76,6 +76,7 @@ struct Blk {
     int nn = 0, nshift = 0, fshift = 0;
     Role role = STD;
     void *nq = nullptr, *nk = nullptr, *fq = nullptr, *fk = nullptr;  // lane tables
+    float qf[4] = {1.f, 1.f, 1.f, 1.f};  // v2: each head's q pre-scale's 1 / square (the Q/K norm's mean factor)
     float *ffreq = nullptr;                                            // tile mode
 };
 struct Cross {
@@ -155,6 +156,7 @@ struct Loader {
     const Reader &rd;
     DevRes &r;
     std::string *why;
+    bool v2 = false;
     bool get(const std::string &n, std::vector<int64_t> dims, std::vector<float> *v)
     {
         const OnnxTensor *t = rd.tensor(n);
@@ -297,6 +299,20 @@ struct Loader {
         if (freq_out) *freq_out = r.dfl(f, (size_t)heads * 8);
         return *q && (!k || *k);
     }
+    // a block's Q/K gain (`qk_gain`): its per-head 4^tanh(p) into g, if the model has one (v2 only: it follows the Q/K norm)
+    bool qgain(const std::string &P, float *g)
+    {
+        const OnnxTensor *t = rd.tensor(P + "q_gain");
+        if (!t) return true;
+        std::vector<float> p;
+        if (!v2) return refuse(why, "FlashRelay: a Q/K gain needs v2"), false;
+        if (!t->floats(&p) || p.size() != 4) return refuse(why, "FlashRelay: " + P + "q_gain must have one value per head"), false;
+        for (int h = 0; h < 4; h++) {
+            g[h] = std::pow(4.f, std::tanh(p[h]));
+            if (!std::isfinite(g[h])) return refuse(why, "FlashRelay: non-finite " + P + "q_gain"), false;
+        }
+        return true;
+    }
     bool block(const std::string &P, const Spec &sp, Role role, Blk *b)
     {
         b->nn = sp.nn;
@@ -305,8 +321,13 @@ struct Loader {
         b->role = role;
         const int nf = 4 - sp.nn;
         std::vector<float> cs(QS, 1.f);
+        // q pre-scaled by the attention scale times log2(e), and by the Q/K gain 4^tanh(p) per head where the model
+        // has one (it scales the normalised q's content only; the routing reads the same q, as the model's does)
+        float g[4] = {1.f, 1.f, 1.f, 1.f};
+        if (!qgain(P, g)) return false;
         const float qs = kLog2e / std::sqrt(24.f);
-        for (int i = 0; i < 96; i++) cs[i] = qs;
+        for (int i = 0; i < 96; i++) cs[i] = qs * g[i / 24];
+        for (int hh = 0; hh < 4; hh++) b->qf[hh] = 1.f / (qs * g[hh] * qs * g[hh]);
         // qkvg's columns by head, [q 24 | k 24 | v 32] at 80 h (each head's run sector-aligned for the
         // attention's loads), then the gates as the model has them
         std::vector<int> om(QS);
@@ -351,7 +372,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
         cudaEventCreateWithFlags(&f->join, cudaEventDisableTiming) != cudaSuccess)
         return refuse(why, "cannot create a CUDA stream"), nullptr;
     DevRes &r = f->res;
-    Loader L{rd, r, why};
+    Loader L{rd, r, why, f->v2};
     std::vector<float> v, v2;
     if (!L.get("stem_full.weight", {16, 3, 3, 3}, &v) || !L.get("stem_full.bias", {16}, &v2)) return nullptr;
     std::copy(v.begin(), v.end(), f->stem.w);
@@ -600,9 +621,9 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             TBlk q;  // qkvg = LN1(x) W
             q.x = xin ? xin : x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QW; q.acc16 = acc16;
             if (gk) q.w2_n = 320;
-            if (v2) {  // the bounded Q/K norm on the store (q is stored times the attention scale times log2(e))
-                const float qs = kLog2e / std::sqrt(24.f);
-                q.qk_heads = 4, q.qk_qf = 1.f / (qs * qs);
+            if (v2) {  // the bounded Q/K norm on the store (q is stored times the attention scale times log2(e), and the gain)
+                q.qk_heads = 4;
+                for (int hh = 0; hh < 4; hh++) q.qk_qf[hh] = b.qf[hh];
             }
             CK(tblk(q, s));
         }

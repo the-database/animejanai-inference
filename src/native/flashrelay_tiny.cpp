@@ -50,6 +50,7 @@ struct Blk {
     float *dw = nullptr, *dwb = nullptr;
     int nn = 0, nf = 0, nshift = 0, fshift = 0;
     void *nq = nullptr, *nk = nullptr, *fq = nullptr, *fk = nullptr;  // lane tables
+    float qf[2] = {1.f, 1.f};  // v2: each head's q pre-scale's 1 / square (the Q/K norm's mean factor)
 };
 struct Cross {
     Ln n;
@@ -122,6 +123,7 @@ struct Loader {
     const Reader &rd;
     DevRes &r;
     std::string *why;
+    bool v2 = false;
     bool get(const std::string &n, std::vector<int64_t> dims, std::vector<float> *v)
     {
         const OnnxTensor *t = rd.tensor(n);
@@ -229,6 +231,20 @@ struct Loader {
         return ln(norm, D, &f->n2) && ln(P + "norm_g", D, &f->ng) && (f->fc1 = lin(P + "fc1", D, 2 * D, 2 * D, true, nullptr, 1.f, true)) &&
                (f->fc2p = lin(P + "fc2", D, D, D, true, nullptr, 1.f, true)) && dw(P + "dw", D, &f->dw, &f->dwb);
     }
+    // a block's Q/K gain (`qk_gain`): its per-head 4^tanh(p) into g, if the model has one (v2 only: it follows the Q/K norm)
+    bool qgain(const std::string &P, int heads, float *g)
+    {
+        const OnnxTensor *t = rd.tensor(P + "q_gain");
+        if (!t) return true;
+        std::vector<float> p;
+        if (!v2) return refuse(why, "FlashRelay tiny: a Q/K gain needs v2"), false;
+        if (!t->floats(&p) || (int)p.size() != heads) return refuse(why, "FlashRelay tiny: " + P + "q_gain must have one value per head"), false;
+        for (int h = 0; h < heads; h++) {
+            g[h] = std::pow(4.f, std::tanh(p[h]));
+            if (!std::isfinite(g[h])) return refuse(why, "FlashRelay tiny: non-finite " + P + "q_gain"), false;
+        }
+        return true;
+    }
     // block i of a stack: near heads shifted by 4 and the far head by 16 in the odd ones
     bool block(const std::string &P, int i, int nf, Blk *b)
     {
@@ -236,11 +252,15 @@ struct Loader {
         b->nn = 2 - nf;
         b->nshift = 4 * (i % 2);
         b->fshift = i % 2 ? 16 : 0;
-        // the model's rows: q (2 x 24), k (2 x 24), v (64), gates (64); q pre-scaled by the attention scale times log2(e)
+        // the model's rows: q (2 x 24), k (2 x 24), v (64), gates (64); q pre-scaled by the attention scale times log2(e),
+        // and by the Q/K gain 4^tanh(p) per head where the model has one (it scales the normalised q's content only)
         constexpr int NM = 2 * 48 + 2 * D;
         std::vector<float> cs(NM, 1.f);
+        float g[2] = {1.f, 1.f};
+        if (!qgain(P, 2, g)) return false;
         const float qs = kLog2e / std::sqrt(24.f);
-        for (int c = 0; c < 48; c++) cs[c] = qs;
+        for (int c = 0; c < 48; c++) cs[c] = qs * g[c / 24];
+        for (int hh = 0; hh < 2; hh++) b->qf[hh] = 1.f / (qs * g[hh] * qs * g[hh]);
         std::vector<int> om(QS, -1);
         for (int hh = 0; hh < 2; hh++)
             for (int c = 0; c < 80; c++) om[80 * hh + c] = c < 24 ? 24 * hh + c : c < 48 ? 48 + 24 * hh + c - 24 : 96 + 32 * hh + c - 48;
@@ -287,7 +307,7 @@ std::unique_ptr<ImgNet> FrTiny::build(const OnnxGraph &g, int max_w, int max_h, 
         cudaEventCreateWithFlags(&f->join, cudaEventDisableTiming) != cudaSuccess)
         return refuse(why, "cannot create a CUDA stream"), nullptr;
     DevRes &r = f->res;
-    Loader L{rd, r, why};
+    Loader L{rd, r, why, f->v2};
     const OnnxTensor *fp = rd.tensor("groups.0.blocks.0.far_pos.frequency");
     const int nf = fp && !fp->dims.empty() ? (int)fp->dims[0] : 0;
     if (nf > 1) return refuse(why, "FlashRelay tiny: at most one far head"), nullptr;
@@ -500,8 +520,7 @@ cudaError_t FrTiny::exec(const void *in, bool in_f32, void *out, bool out_f32, i
             q.x = xin ? xin : x; q.sx = D; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = D; q.w2 = b.qkvg; q.out = QKVG; q.so = QG;
             q.w2_n = QG; q.acc16 = acc16;
             if (v2) {  // the bounded Q/K norm on the store (q stored times the attention scale times log2(e))
-                const float qs = kLog2e / std::sqrt(24.f);
-                q.qk_heads = 2, q.qk_qf = 1.f / (qs * qs);
+                q.qk_heads = 2, q.qk_qf[0] = b.qf[0], q.qk_qf[1] = b.qf[1];
             }
             CK(tblk(q, s));
         }
