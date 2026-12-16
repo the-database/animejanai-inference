@@ -12,6 +12,13 @@
 // LN(x)'s qkvg projection, every head's relative Fourier bias as 8 position lanes (lane_attn); then
 // x += fc2((dw(LN_g(g)) + b) * a), [a, g] = gelu(fc1(LN(x))) (tdwgemm, DAT's SGFN path). The streams
 // are fp32; activations fp16 with fp32 sums.
+//
+// FlashRelay v2 (upstream's _flashrelay_schema [2, ...] among the weights): each block's q and k content per head
+// times sqrt(2) / sqrt(1 + mean(q^2)) before the position lanes and the tile routing (in qkvg's GEMM epilogue), and
+// the RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) on the inputs of the groups' convs, the crossings' convs (after
+// their GELU), mid_conv_g5, conv_g5, conv_after, tail_unpack and side_unpack (fused: the crossing kernel writes
+// R(gelu), side_unpack's GEMM conditions its A, the 3x3 convs scale their halo by per-pixel factors from fr_rms).
+// Its other changes (bounded LayerNorm gains, spectral conv bounds, bounded Q/K gains) fold into the weights.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -130,6 +137,8 @@ private:
     // the side maps, fp16 as the streams: the first features, the (1,1) stream, the synthesis state and its taps' bases, ...
     void *FIRST = nullptr, *SS = nullptr, *X5 = nullptr, *Z0 = nullptr, *U = nullptr, *GS = nullptr, *BODY = nullptr, *SRC = nullptr;
     float *LST = nullptr, *wsp = nullptr;
+    bool v2 = false;          // FlashRelay v2 (see the top)
+    float *RSC = nullptr;     // v2: the RMS conditioning's per-pixel factors [M]
     float *DQ = nullptr, *DK = nullptr, *MASS = nullptr;
     int *IDS_SEED = nullptr, *IDS_EXP = nullptr;
     size_t ws_floats = 0;
@@ -331,6 +340,13 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     if (!rd.tensor("groups.0.blocks.0.qkvg.weight") || !rd.tensor("atd_g4.dict_key_init") || !rd.tensor("priv_block_2.qkvg.weight"))
         return refuse(why, "not a FlashRelay graph"), nullptr;
     std::unique_ptr<FlashRelay> f(new FlashRelay);
+    if (const OnnxTensor *t = rd.tensor("_flashrelay_schema")) {  // upstream's version marker [version, folds...] (v1: none)
+        std::vector<float> sv;
+        if (!t->floats(&sv) || sv.empty()) return refuse(why, "FlashRelay: unreadable _flashrelay_schema"), nullptr;
+        const int ver = (int)std::lround(sv[0]);
+        if (ver != 1 && ver != 2) return refuse(why, "FlashRelay: unsupported version " + std::to_string(ver)), nullptr;
+        f->v2 = ver == 2;
+    }
     if (cudaStreamCreateWithFlags(&f->side, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&f->fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&f->join, cudaEventDisableTiming) != cudaSuccess)
         return refuse(why, "cannot create a CUDA stream"), nullptr;
@@ -482,6 +498,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->MASS = (float *)r.alloc(3 * nt * 4 * 4);
     f->IDS_SEED = (int *)r.alloc(3 * nt * 4 * 4);
     f->IDS_EXP = (int *)r.alloc(3 * nt * 4 * 4);
+    if (f->v2) f->RSC = (float *)r.alloc(M * 4);
     if (r.failed) return refuse(why, "out of GPU memory"), nullptr;
     std::vector<std::pair<GOp *, GConvArgs>> ops;
     // gconv's split-K room for the size the net is built for (a smaller run whose split doesn't fit runs unsplit; sizing
@@ -494,7 +511,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
     if (!gprepare(ops, s, why)) return nullptr;
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
-    f->what = "FlashRelay 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, Haar phase head, fp16 streams";
+    f->what = std::string(f->v2 ? "FlashRelay v2" : "FlashRelay") + " 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, Haar phase head, fp16 streams";
     return std::unique_ptr<ImgNet>(f.release());
 }
 
@@ -516,11 +533,17 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     };
     // AJI_FR_GCONV=1: the 128 -> 128 convs on gconv too
     static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
+    // rcond (v2): the input RMS-conditioned (fr_rms's factors into RSC, fr_conv128 scales its halo; 128 -> 128 only)
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
-                      bool a32 = true, bool frag = true) -> cudaError_t {
+                      bool a32 = true, bool frag = true, bool rcond = false) -> cudaError_t {
+        if (rcond && (!frag || !op.frag128 || act != GAct::None || no_c128 || op.frag_k != C || ss != C)) return cudaErrorNotSupported;
         if (frag && op.frag128 && act == GAct::None && !no_c128) {
             // (planning: fr_conv128 refuses only misaligned strides or buffers, none of which this net has)
             if (collect) return cudaSuccess;
+            if (rcond) {
+                CK(fr_rms(src, ss, C, ww * hh, RSC, nullptr, 0, s));
+                return fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k, RSC);
+            }
             const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k);
             if (e != cudaErrorNotSupported || !op.w->frag) return e;
         }
@@ -577,6 +600,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
             TBlk q;  // qkvg = LN1(x) W
             q.x = xin ? xin : x; q.sx = C; q.M = M; q.ln_g = b.n1.g; q.ln_b = b.n1.b; q.ln_eps = b.n1.eps; q.C = C; q.w2 = b.qkvg; q.out = QKVG; q.so = QW; q.acc16 = acc16;
             if (gk) q.w2_n = 320;
+            if (v2) {  // the bounded Q/K norm on the store (q is stored times the attention scale times log2(e))
+                const float qs = kLog2e / std::sqrt(24.f);
+                q.qk_heads = 4, q.qk_qf = 1.f / (qs * qs);
+            }
             CK(tblk(q, s));
         }
         pr.mark(P_QKV);
@@ -689,13 +716,23 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     };
     // fp16 stream x -> y = x + conv(x)
     auto resconv16 = [&](GOp &op, const void *x, void *y) -> cudaError_t {
-        CK(conv16(op, x, C, y, C, h, w, GAct::None, x, C, !acc16));
+        CK(conv16(op, x, C, y, C, h, w, GAct::None, x, C, !acc16, true, v2));
         pr.mark(P_CONV);
         return cudaSuccess;
     };
     // PhaseCrossing: ss += pack11(d2s(proj(LN(x)))); ss += conv(gelu(ss)); x fp16
     void *J = QKVG, *G16 = (uint16_t *)QKVG + (size_t)M * C;
     auto crossing = [&](Cross &c, void *x) -> cudaError_t {
+        if (v2) {  // ss += pack11(...) and g16 = R(gelu(ss)) in one kernel; ss += conv(g16)
+            if (!collect) {
+                TBlk q;
+                q.x = x; q.sx = C; q.M = M; q.ln_g = c.n.g; q.ln_b = c.n.b; q.ln_eps = c.n.eps; q.C = C; q.w2 = c.proj; q.out = J; q.so = C; q.acc16 = acc16;
+                q.rms_in = true;
+                CK(tblk_cross(q, SS, SS, G16, w, h, s));
+            }
+            CK(conv16(c.conv, G16, C, SS, C, h, w, GAct::None, SS, C, !acc16));
+            return cudaSuccess;
+        }
         if (!collect) {
             TBlk q;
             q.x = x; q.sx = C; q.M = M; q.ln_g = c.n.g; q.ln_b = c.n.b; q.ln_eps = c.n.eps; q.C = C; q.w2 = c.proj; q.out = J; q.so = C; q.acc16 = acc16;
@@ -721,10 +758,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         return cudaSuccess;
     };
     // out = (a - sub) W + bias (+ add), the C x C linears (weights permuted for tblk), fp32 sums
-    auto lin16 = [&](const TMat &m, const void *a, const void *sub, const void *add, void *out) -> cudaError_t {
+    auto lin16 = [&](const TMat &m, const void *a, const void *sub, const void *add, void *out, bool rcond = false) -> cudaError_t {
         if (collect) return cudaSuccess;
         TBlk q;
-        q.x = const_cast<void *>(a); q.sx = C; q.M = M; q.C = C; q.w2 = &m; q.out = out; q.so = C; q.asub = sub; q.add1 = add; q.s1 = C;
+        q.x = const_cast<void *>(a); q.sx = C; q.M = M; q.C = C; q.w2 = &m; q.out = out; q.so = C; q.asub = sub; q.add1 = add; q.s1 = C; q.rms_in = rcond;
         return tblk(q, s);
     };
     // x += unpack_shift(ss) W: the packed (1, 1) stream unpacked and shifted in the GEMM's loads (fr_unpack_zero's map)
@@ -794,15 +831,15 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     }
     // the trunk's 3x3 convs sum in fp16 (as TensorRT's), the stems per tap; everything from conv_after on keeps fp32 sums
     // (fp16 there: -0.1 to -0.17 dB a conv at 640x480), but for in_conv and the second tail_mix (no loss)
-    CK(conv16(conv_g5, X5, C, GS, C, h, w, GAct::None, X5, C, !acc16));  // g_state
+    CK(conv16(conv_g5, X5, C, GS, C, h, w, GAct::None, X5, C, !acc16, true, v2));  // g_state
     pr.mark(P_CONV);
     CK(crossing(cross[3], GS));
     // 10-14: dual-origin tail
-    CK(conv16(conv_after, GS, C, BODY, C, h, w, GAct::None, FIRST, C));
-    CK(conv16(tail_unpack, BODY, C, O, C, h, w, GAct::None));
+    CK(conv16(conv_after, GS, C, BODY, C, h, w, GAct::None, FIRST, C, true, true, v2));
+    CK(conv16(tail_unpack, BODY, C, O, C, h, w, GAct::None, nullptr, 0, true, true, v2));
     K(fr_tail_tm(O, nullptr, C, XF, TM0, w, h, s));
     CK(conv16(tail_mix, TM0, 48, T0, 32, Hp, Wp, GAct::Gelu));
-    CK(lin16(*side_unpack, SS, nullptr, nullptr, R16));
+    CK(lin16(*side_unpack, SS, nullptr, nullptr, R16, v2));
     K(fr_tail_tm(O, R16, C, XF, TM1, w, h, s));
     {  // TACT = (T0 + gelu(conv(TM1))) / 2, in the conv's epilogue
         GConvArgs a = ga(TM1, 48, Hp, Wp, TACT, 32, Hp, Wp);

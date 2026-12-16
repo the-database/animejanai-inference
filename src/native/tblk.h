@@ -56,17 +56,25 @@ struct TBlk {
     int gw_c0 = 0;
     const float *g_ln_g = nullptr, *g_ln_b = nullptr;
     float g_ln_eps = 1e-5f;
+    // FlashRelay v2. qk_heads > 0: the Q/K norm on the output (qkvg's store, w2_c0 0: per head h [q 24 | k 24 | v 32] at
+    // 80 h; each q and k run times sqrt(2) / sqrt(1 + mean(run^2)), q's mean taken as stored times qk_qf, 1 / its
+    // pre-scale squared). rms_in: a plain GEMM's A (no asub) is x / sqrt(1 + mean(x^2)) over its C channels first;
+    // tblk_cross: g16 is that of gelu(sso).
+    int qk_heads = 0;
+    float qk_qf = 1.f;
+    bool rms_in = false;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
 // permuted with tblk_permute before tmat_upload; streams and outputs 16-byte aligned, strides multiples of 8.
 cudaError_t tblk(const TBlk &b, cudaStream_t s);
 // FlashRelay's PhaseCrossing update in one kernel: J = LN(x) W2 + b2 (b: ln_g, ln_b, w2 128 -> 128, x [w * h][128]),
 // then sso (fp16 [w * h][128]) = ss + pack11(depth-to-space(J)) and g16 = gelu(sso) (g16 null: none), as tblk then
-// fr_cross_add (sso may be ss).
+// fr_cross_add (sso may be ss); with b.rms_in, g16 = R(gelu(sso)) (FlashRelay v2's RMS conditioning, TBlk::rms_in).
 // FlashRelay's FFN after tblk wrote g' = LN_g(gelu(fc1_g(LN2(z)))) to g (w2_c0 = w2_n = 128):
 // out = z + fc2((dw(g') + dwb) * gelu(fc1_a(LN2(z)))), with the a half in registers (never stored). z and g [M][128]
 // fp16 (out may be z); fc1 the block's (tblk layout, N 256: its first 128 columns), fc2 in tblk layout (K = N = 128);
-// dw [128][9] then [8][9][16] fp32 (Loader::dw's), C 128, W % 16 == 0. cudaErrorNotSupported otherwise.
+// dw [128][9] then [8][9][16] fp32 (Loader::dw's), C 128, W % 16 == 0; or (FlashRelay tiny) C 64 (fc1 N 128, fc2 64 -> 64), any W.
+// cudaErrorNotSupported otherwise.
 struct TFfn2 {
     const void *z = nullptr, *g = nullptr;
     void *out = nullptr;

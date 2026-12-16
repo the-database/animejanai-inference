@@ -27,10 +27,10 @@ cudaError_t fr_cross_add(const void *j, int sj, void *ss, bool ss_f32, void *g16
 // a [h*w][sb] map (4C channels) like src, read in place.
 cudaError_t fr_unpack_fill(const void *src, int ss, int C, const void *base, int sb, bool base_packed, void *dst, int sd, bool avg, int w, int h,
                            cudaStream_t s);
-// The exit tower's source ([h*w][128]; g and src fp32, or both fp16): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
+// The exit tower's source ([h*w][C], C 128 or (fp16 only) 64; g and src fp32, or both fp16): sqrt(7/8) LN(g) + sqrt(1/8) perm(LN(haar(k))), k the LR map
 // [t_act 0..15 | p_bar 0..7 | full 0..7] (full: xf channels 16..23), LNs without affine (eps 1e-5).
 cudaError_t fr_src(const void *g, const void *tact, int st, const void *pb, int sp, const void *xf, int sx, const int *perm, const float *sgn, void *src,
-                   bool f32, int w, int h, cudaStream_t s);
+                   bool f32, int w, int h, cudaStream_t s, int C = 128);
 // d16 = a - b ([M][C], both fp32 or both fp16; fp16 out).
 cudaError_t fr_sub(const void *a, const void *b, bool f32, void *d16, int M, int C, cudaStream_t s);
 // fr_gate with C = 48 and bln = LN(bin) (gamma lg, beta lb; bin [Wp*Hp][sbn], channels 0..47) made in the kernel.
@@ -50,8 +50,12 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 
 // out = conv3x3(in) + bias (+ r1): kin (128 or 80) -> 128 channels, zero padding, fp16 sums (acc32: fp32, bias and r1 added in fp32); wfrag from
 // fr_conv128_pack (device), bias gconv's half2[64]. NHWC fp16, strides multiples of 8.
+// rs (kin 128, not with gelu_in): the input times rs[pixel] ([h*w] floats, fr_rms's), FlashRelay v2's RMS conditioning.
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
-                       cudaStream_t s, bool gelu_in = false, int kin = 128);
+                       cudaStream_t s, bool gelu_in = false, int kin = 128, const float *rs = nullptr);
+// FlashRelay v2's RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) (fp32 of the fp16 values) of x [M][sx] fp16, C (64 or 128)
+// channels: r[pixel] = 1 / sqrt(1 + mean(x^2)) (or null), out [M][so] = R(x) fp16 (or null).
+cudaError_t fr_rms(const void *x, int sx, int C, int M, float *r, void *out, int so, cudaStream_t s);
 
 // The tail's LR inputs (strides multiples of 8). TM [Hp*Wp][48]: [0, 32) = d2s(o), or with r16 d2s(r16) one pixel up and
 // left (d2s(o) in the first row and column); [32, 48) = xf's channels [16, 32) (xf [Hp*Wp][32]). o, r16: [h*w][ss].

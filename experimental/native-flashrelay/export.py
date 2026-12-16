@@ -1,12 +1,14 @@
-"""FlashRelay (github.com/Rift73/FlashRelay, MIT; flashrelay_arch.py vendored from commit 74b4081)
+"""FlashRelay (github.com/Rift73/FlashRelay, MIT; flashrelay_arch.py vendored from commit 2b94794, v1 and v2)
 for libaji's native path.
 
-  python export.py OUT.onnx [--ckpt PATH] [--seed N]
+  python export.py OUT.onnx [--ckpt PATH] [--seed N] [--arch-version 1|2]
       Writes the folded weights (prepare_for_export) as named fp32 initializers of a stub ONNX
       (input -> Identity -> output) that native/flashrelay.cpp recognises by its parameter names.
       Without --ckpt the weights are seeded and every parameter is randomised (the stock init zeroes
       most residual branches, so a parity test on it would only check the bicubic skip); --strong
-      gives every branch an O(1) share of the output, for parity tests.
+      gives every branch an O(1) share of the output, for parity tests. A checkpoint's version (v1 or v2) is
+      detected; --arch-version (default 1) picks the seeded model's. A v2 export carries upstream's
+      _flashrelay_schema marker, by which native/flashrelay.cpp runs v2.
   python export.py OUT.onnx ... --ref IN.f16 W H OUT.f16
       Also writes the PyTorch fp32 reference output (TF32 off) for a raw fp16 NCHW RGB input.
   python export.py --make-input OUT.f16 W H [--seed N]
@@ -27,7 +29,7 @@ from onnx import TensorProto, helper, numpy_helper
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flashrelay_arch import flashrelay, normalize_state_dict  # noqa: E402
+from flashrelay_arch import FlashRelay, flashrelay, normalize_state_dict  # noqa: E402
 
 
 def randomise(model: torch.nn.Module, seed: int, strong: bool = False) -> None:
@@ -62,9 +64,8 @@ def randomise(model: torch.nn.Module, seed: int, strong: bool = False) -> None:
                 b.add_(torch.randn(b.shape, generator=g) * (0.3 if strong else 0.02))
 
 
-def build(ckpt: str | None, seed: int, strong: bool = False) -> torch.nn.Module:
+def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int = 1) -> torch.nn.Module:
     torch.manual_seed(seed)
-    m = flashrelay(2)
     if ckpt:
         if ckpt.endswith(".safetensors"):
             from safetensors.torch import load_file
@@ -76,8 +77,9 @@ def build(ckpt: str | None, seed: int, strong: bool = False) -> torch.nn.Module:
                 if isinstance(sd, dict) and k in sd:
                     sd = sd[k]
                     break
-        m.load_state_dict(normalize_state_dict(sd))
+        m = FlashRelay.from_state_dict(normalize_state_dict(sd))
     else:
+        m = flashrelay(2, arch_version=arch_version)
         randomise(m, seed, strong)
     m = copy.deepcopy(m).eval()
     m.prepare_for_export()
@@ -148,6 +150,7 @@ def main() -> None:
     p.add_argument("--ckpt")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--strong", action="store_true", help="random weights with every branch O(1) (parity tests)")
+    p.add_argument("--arch-version", type=int, default=1, choices=(1, 2), help="the seeded model's version (a checkpoint's is detected)")
     p.add_argument("--qk-scale", type=float, default=1.0, help="scale q / k content (a small value makes the position lanes dominate)")
     p.add_argument("--ref", nargs=4, metavar=("IN", "W", "H", "OUT"))
     p.add_argument("--make-input", nargs=3, metavar=("OUT", "W", "H"))
@@ -155,7 +158,8 @@ def main() -> None:
     if a.make_input:
         make_input(a.make_input[0], int(a.make_input[1]), int(a.make_input[2]), a.seed)
         return
-    m = build(a.ckpt, a.seed, a.strong)
+    m = build(a.ckpt, a.seed, a.strong, a.arch_version)
+    print(f"FlashRelay v{m.arch_version}")
     if a.qk_scale != 1.0:
         with torch.no_grad():
             for mod in m.modules():

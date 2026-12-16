@@ -413,6 +413,7 @@ std::unique_ptr<ImgNet> build_hat(const OnnxGraph &g, int max_w, int max_h, cuda
 std::unique_ptr<ImgNet> build_dat(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 std::unique_ptr<ImgNet> build_sst(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 std::unique_ptr<ImgNet> build_flashrelay(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
+std::unique_ptr<ImgNet> build_flashrelay_tiny(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 std::unique_ptr<ImgNet> build_lowered(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why);
 
 std::unique_ptr<ImgNet> ImgNet::create(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why, int tail_rows)
@@ -429,6 +430,9 @@ std::unique_ptr<ImgNet> ImgNet::create(const OnnxGraph &g, int max_w, int max_h,
     std::string w7;
     if (auto n = build_flashrelay(g, max_w, max_h, s, &w7)) return n;
     if (w7.rfind("not a", 0)) w6 = w7;
+    std::string w8;
+    if (auto n = build_flashrelay_tiny(g, max_w, max_h, s, &w8)) return n;
+    if (w8.rfind("not a", 0)) w6 = w8;
     // the conv nets the video path lowers (SPAN, SPANF3, Compact), on the executor
     std::string w5;
     if (auto n = build_lowered(g, max_w, max_h, s, &w5)) return n;
