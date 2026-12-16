@@ -33,6 +33,11 @@ __device__ __forceinline__ void mma32(float (&d)[4], const uint32_t (&a)[4], uin
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma16a(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ void cp16(void *s, const void *g, int bytes)
 {
     const uint32_t a = (uint32_t)__cvta_generic_to_shared(s);
@@ -1094,22 +1099,16 @@ __global__ void __launch_bounds__(128) k_gemm_rs(GemmP p)  // with p.lng: LayerN
         if (pp + 1 < npair) load_pair(2 * pp + 2, (pp + 1) & 1);
         const uint4 *sw = smw + (size_t)(pp & 1) * 2 * CH;
         const bool two = 2 * pp + 1 < nch;
-        float h[2][2][4];
-#pragma unroll
-        for (int c = 0; c < 2; c++)
-#pragma unroll
-            for (int n = 0; n < 2; n++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) h[c][n][e] = 0.f;
+        uint32_t hq[2][2][2] = {};  // EXPERIMENT: fp16 accumulation
 #pragma unroll
         for (int kc = 0; kc < KC1; kc++) {
             const uint4 b0 = sw[kc * 32 + lane];
-            mma32(h[0][0], a[kc], b0.x, b0.y);
-            mma32(h[0][1], a[kc], b0.z, b0.w);
+            mma16a(hq[0][0], a[kc], b0.x, b0.y);
+            mma16a(hq[0][1], a[kc], b0.z, b0.w);
             if (two) {
                 const uint4 b1 = sw[CH + kc * 32 + lane];
-                mma32(h[1][0], a[kc], b1.x, b1.y);
-                mma32(h[1][1], a[kc], b1.z, b1.w);
+                mma16a(hq[1][0], a[kc], b1.x, b1.y);
+                mma16a(hq[1][1], a[kc], b1.z, b1.w);
             }
         }
 #pragma unroll
@@ -1124,7 +1123,8 @@ __global__ void __launch_bounds__(128) k_gemm_rs(GemmP p)  // with p.lng: LayerN
 #pragma unroll
                 for (int hh = 0; hh < 2; hh++) {
                     const int r = hh ? r1 : r0;
-                    float v0 = h[c][n][2 * hh] + bb.x, v1 = h[c][n][2 * hh + 1] + bb.y;
+                    const float2 hv = __half22float2(*reinterpret_cast<const half2 *>(&hq[c][n][hh]));
+                    float v0 = hv.x + bb.x, v1 = hv.y + bb.y;
                     if (p.act == 1) {
                         v0 = gelu(v0);
                         v1 = gelu(v1);
@@ -1474,22 +1474,16 @@ __global__ void __launch_bounds__(NW * 32, 8 / NW) k_mlp(MlpP p)
         if (pp + 1 < npair) load_pair(2 * pp + 2, (pp + 1) & 1);
         const uint4 *sw = smw + (size_t)(pp & 1) * 2 * CH;
         const bool two = 2 * pp + 1 < p.nh;
-        float h[2][2][4];
-#pragma unroll
-        for (int c = 0; c < 2; c++)
-#pragma unroll
-            for (int n = 0; n < 2; n++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) h[c][n][e] = 0.f;
+        uint32_t hq[2][2][2] = {};  // EXPERIMENT: fc1 with fp16 accumulation
 #pragma unroll
         for (int kc = 0; kc < KC1; kc++) {
             const uint4 b0 = sw[kc * 32 + lane];
-            mma32(h[0][0], a[kc], b0.x, b0.y);
-            mma32(h[0][1], a[kc], b0.z, b0.w);
+            mma16a(hq[0][0], a[kc], b0.x, b0.y);
+            mma16a(hq[0][1], a[kc], b0.z, b0.w);
             if (two) {
                 const uint4 b1 = sw[CH + kc * 32 + lane];
-                mma32(h[1][0], a[kc], b1.x, b1.y);
-                mma32(h[1][1], a[kc], b1.z, b1.w);
+                mma16a(hq[1][0], a[kc], b1.x, b1.y);
+                mma16a(hq[1][1], a[kc], b1.z, b1.w);
             }
         }
 #pragma unroll
@@ -1503,7 +1497,10 @@ __global__ void __launch_bounds__(NW * 32, 8 / NW) k_mlp(MlpP p)
             for (int n = 0; n < 2; n++)
 #pragma unroll
                 for (int hh = 0; hh < 2; hh++)
-                    pa[n * 2 + hh] = h2u(__floats2half2_rn(gelu(h[c][n][2 * hh] + bb[2 * n]), gelu(h[c][n][2 * hh + 1] + bb[2 * n + 1])));
+                    {
+                        const float2 hv = __half22float2(*reinterpret_cast<const half2 *>(&hq[c][n][hh]));
+                        pa[n * 2 + hh] = h2u(__floats2half2_rn(gelu(hv.x + bb[2 * n]), gelu(hv.y + bb[2 * n + 1])));
+                    }
             const uint4 *s2 = sw + c * CH + KC1 * 32;
 #pragma unroll
             for (int n = 0; n < NJ2; n++) {
