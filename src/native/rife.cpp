@@ -360,7 +360,7 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
         if (st.kind != Step::GCONV) continue;
         std::string w;
         if (!gsupported(*st.w, st.a, &w)) return refuse(why, "kernel: " + w), nullptr;
-        const int v = gvariant_for(*st.w, st.a);
+        const int v = st.a.nchw ? gvariant_for(*st.w, st.a) : gpick_log(*st.w, st.a, s);
         if (!st.a.nchw) st.variant = v;
         else st.a.sy = st.variant, st.variant = v;  // remember the frame index in sy (unused for NHWC output)
     }

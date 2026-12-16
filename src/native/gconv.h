@@ -82,6 +82,7 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
 int gvariant_for(const GWeights &w, const GConvArgs &a);
 // Time the variants on a (writes a.dst) and return the fastest, or -1. For benchmarks and tests.
 int gpick(const GWeights &w, const GConvArgs &a, cudaStream_t s, float *best_ms = nullptr);
+int gpick_log(const GWeights &w, const GConvArgs &a, cudaStream_t s);
 
 }  // namespace ajinative
 

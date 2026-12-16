@@ -212,7 +212,7 @@ inline bool gprepare(std::vector<std::pair<GOp *, GConvArgs>> &ops, cudaStream_t
         std::string w2;
         if (!o.first->w) return onnxread::refuse(why, "weight upload failed");
         if (!gsupported(*o.first->w, o.second, &w2)) return onnxread::refuse(why, "kernel: " + w2);
-        o.first->variant = gvariant_for(*o.first->w, o.second);
+        o.first->variant = gpick_log(*o.first->w, o.second, s);
         // AJI_NATIVE_GVARIANT=n: every gconv step on variant n; with AJI_NATIVE_GVARIANT_OP=i only step
         // i (the others on variant 2); AJI_NATIVE_GDEBUG lists the steps (for testing the variants)
         static const char *fv = std::getenv("AJI_NATIVE_GVARIANT"), *fo = std::getenv("AJI_NATIVE_GVARIANT_OP");

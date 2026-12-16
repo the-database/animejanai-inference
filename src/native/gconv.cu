@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 // native/gconv.cu — see gconv.h. Instantiates k_gconv for a fixed set of shapes.
 #include "native/gconv.h"
 #include "native/gconv.cuh"
@@ -270,6 +272,36 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
     const size_t n = (size_t)a.H * a.W * (w.cout_pad / 2);
     gdev::k_gconv_reduce<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(p);
     return cudaGetLastError();
+}
+
+int gpick_log(const GWeights &w, const GConvArgs &a, cudaStream_t s)
+{
+    const int rule = gvariant_for(w, a);
+    const char *env = std::getenv("AJI_TMP_GPICK");
+    if (!env || !*env) return rule;
+    const GEntry *e = gfind(w, a, nullptr);
+    if (!e) return rule;
+    float tv[kGVariants] = {};
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    int best = 0;
+    for (int v = 0; v < kGVariants; v++) {
+        for (int i = 0; i < 2; i++) glaunch(w, a, v, s);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < 5; i++) glaunch(w, a, v, s);
+        cudaEventRecord(e1, s);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&tv[v], e0, e1);
+        if (tv[v] < tv[best]) best = v;
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    const GKey &k = e->key;
+    std::fprintf(stderr, "GP g cls %d.%d.%d.%d.%d cin %d cout %d H %d W %d sm %d k %d/%d/%d rule %d timed %d : %.4f %.4f %.4f\n", k.kch, k.coutp, k.s,
+                 k.in, k.out, w.cin_pad, w.cout_pad, a.H, a.W, sm_count(), ksplit_for(w, a, kWarps[0]), ksplit_for(w, a, kWarps[1]),
+                 ksplit_for(w, a, kWarps[2]), rule, best, tv[0] / 5, tv[1] / 5, tv[2] / 5);
+    return env[0] == '1' ? best : rule;
 }
 
 int gpick(const GWeights &w, const GConvArgs &a, cudaStream_t s, float *best_ms)
