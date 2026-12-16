@@ -22,7 +22,6 @@ bool FdatBody::parse(const Reader &rd, const std::string &prefix, int C_, std::s
     C = C_;
     CP = pad16(C);
     QS = pad16(3 * C);
-    HS = pad16(2 * C);
     const std::string P = prefix + "groups/groups.";
     while (rd.node(P + std::to_string(ngroups) + "/conv/Conv")) ngroups++;
     while (rd.node(P + "0/blocks." + std::to_string(nblk) + "/n1/LayerNormalization")) nblk++;
@@ -120,15 +119,19 @@ bool FdatBody::parse(const Reader &rd, const std::string &prefix, int C_, std::s
             } else {
                 return refuse(why, B + "attention type");
             }
-            if (!tensor_floats(rd, rd.node(B + "ffn/fc1/MatMul"), 1, &v, &d) || d != std::vector<int64_t>{C, 2 * C}) return refuse(why, B + "fc1");
-            b.fc1 = res.mat(v, nullptr, C, 2 * C);
-            if (!tensor_floats(rd, rd.node(B + "ffn/fc2/MatMul"), 1, &v, &d) || d != std::vector<int64_t>{2 * C, C}) return refuse(why, B + "fc2");
-            b.fc2 = res.mat(v, nullptr, 2 * C, C);
-            if (!tensor_floats(rd, rd.node(B + "ffn/smix/Conv"), 1, &v, &d) || d != std::vector<int64_t>{2 * C, 1, 3, 3}) return refuse(why, B + "smix");
-            b.smix = res.dfl(v, (size_t)18 * C);
+            // the MLP's hidden width F: 2C (FDAT M, XL) or 1.5C (FDAT tiny), the same in every block
+            if (!tensor_floats(rd, rd.node(B + "ffn/fc1/MatMul"), 1, &v, &d) || d.size() != 2 || d[0] != C || (F && d[1] != F)) return refuse(why, B + "fc1");
+            F = (int)d[1];
+            if (F % 2 || F > 3 * C) return refuse(why, B + "fc1 width");
+            b.fc1 = res.mat(v, nullptr, C, F);
+            if (!tensor_floats(rd, rd.node(B + "ffn/fc2/MatMul"), 1, &v, &d) || d != std::vector<int64_t>{F, C}) return refuse(why, B + "fc2");
+            b.fc2 = res.mat(v, nullptr, F, C);
+            if (!tensor_floats(rd, rd.node(B + "ffn/smix/Conv"), 1, &v, &d) || d != std::vector<int64_t>{F, 1, 3, 3}) return refuse(why, B + "smix");
+            b.smix = res.dfl(v, (size_t)9 * F);
             blocks.push_back(b);
         }
     }
+    HS = pad16(F);
     if (!heads || C % heads) return refuse(why, "FDAT heads");
     hd = C / heads;
     if (hd > 32 || hd % 2 || ws * ws % 16 || ws * ws > 256) return refuse(why, "FDAT head size / window");
@@ -152,7 +155,7 @@ void FdatBody::carve(Bump &b, size_t M)
         if (b.base) *bufs[i] = p;
     }
     // H1 (the MLP's hidden layer) lives in QKV: a block's attention is done with QKV before fc1
-    // writes H1, both are written whole by their GEMMs each block, and QS >= HS (3C vs 2C channels).
+    // writes H1, both are written whole by their GEMMs each block, and QS >= HS (3C vs at most 3C channels).
     if (b.base) H1 = QKV;
 }
 
@@ -325,7 +328,7 @@ cudaError_t FdatBody::run(const void *x0, int bw, int bh, cudaStream_t s, StepPr
                 CK(e2);
                 mark(P_FC2);
             } else {
-                CK(tdwconv(H1, HS, H2, HS, bh, bw, 2 * C, b.smix, false, s));
+                CK(tdwconv(H1, HS, H2, HS, bh, bw, F, b.smix, false, s));
                 mark(P_SMIX);
                 TGemm f2;
                 f2.a = H2; f2.sa = HS; f2.M = M; f2.out = X; f2.so = CP; f2.add1 = X; f2.s1 = CP;

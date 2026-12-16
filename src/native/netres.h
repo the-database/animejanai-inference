@@ -87,14 +87,14 @@ public:
         if (p) cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
         return p;
     }
-    GWeights *gup(const std::vector<uint16_t> &w, const std::vector<float> &b, int cin, int cin_pad, int cout, int cout_pad)
+    GWeights *gup(const std::vector<uint16_t> &w, const std::vector<float> &b, int cin, int cin_pad, int cout, int cout_pad, int group = 0)
     {
         if (cin <= 0 || cout <= 0 || w.size() < (size_t)9 * cin * cout || (!b.empty() && b.size() < (size_t)cout)) {
             failed = true;
             return nullptr;
         }
         GWeights *g = new GWeights;
-        if (gupload(*g, w.data(), b.empty() ? nullptr : b.data(), cin, cin_pad, cout, cout_pad) != cudaSuccess) {
+        if (gupload(*g, w.data(), b.empty() ? nullptr : b.data(), cin, cin_pad, cout, cout_pad, group) != cudaSuccess) {
             delete g;
             failed = true;
             return nullptr;

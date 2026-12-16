@@ -185,13 +185,13 @@ gdev::GParams params(const GWeights &w, const GConvArgs &a, int ksplit, int cap)
 
 }  // namespace
 
-cudaError_t gupload(GWeights &out, const uint16_t *w, const float *bias, int cin, int cin_pad, int cout, int cout_pad)
+cudaError_t gupload(GWeights &out, const uint16_t *w, const float *bias, int cin, int cin_pad, int cout, int cout_pad, int group)
 {
     out = GWeights{};
     if (cin_pad % 16 || cout_pad % 16 || cin > cin_pad || cout > cout_pad) return cudaErrorInvalidValue;
     int coutp = 16;
     for (int c : {64, 48, 32})
-        if (cout_pad % c == 0) { coutp = c; break; }
+        if (cout_pad % c == 0 && (!group || group % c == 0 || c % group == 0)) { coutp = c; break; }
     const int chunks = cout_pad / coutp;
     std::vector<uint32_t> all;
     std::vector<uint16_t> part((size_t)9 * cin * coutp);

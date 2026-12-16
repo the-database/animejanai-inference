@@ -51,7 +51,7 @@ private:
         int shift = 0;  // spatial: cyclic window shift (torch.roll by -shift before, +shift after; no mask)
     };
     DevRes res;
-    int QS = 0, HS = 0, heads = 0, hd = 0, ws = 8, cgr = 0, ngroups = 0, nblk = 0, maxm = 0;
+    int QS = 0, HS = 0, F = 0, heads = 0, hd = 0, ws = 8, cgr = 0, ngroups = 0, nblk = 0, maxm = 0;
     std::vector<Block> blocks;
     std::vector<GOp> gconvs;
     TMat foldm;

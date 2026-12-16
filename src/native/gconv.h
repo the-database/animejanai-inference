@@ -37,9 +37,10 @@ struct GWeights {
 
 // w: [9][cin][cout] fp16 bits (taps ky*3+kx; ONNX OIHW transposed). bias: cout floats or null.
 // cin_pad: a multiple of 16 (the input buffer's channels that are read); cout_pad: a multiple of
-// 16; output launches of min(cout_pad, 64) channels.
+// 16; output launches of min(cout_pad, 64) channels. group (a phase scatter's channels per phase,
+// or 0): the launch width is one that divides group or that group divides.
 cudaError_t gupload(GWeights &out, const uint16_t *w, const float *bias, int cin, int cin_pad, int cout,
-                    int cout_pad);
+                    int cout_pad, int group = 0);
 void grelease(GWeights &w);
 
 struct GConvArgs {

@@ -101,7 +101,7 @@ std::unique_ptr<ImgNet> Fdat::build(const OnnxGraph &g, int max_w, int max_h, cu
         std::vector<uint16_t> w;
         std::vector<float> b;
         phase_weights(cu0, 2, py, CP, &w, &b);
-        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * CP, 2 * CP);
+        f->up0[py].w = f->res.gup(w, b, C, CP, 2 * CP, 2 * CP, CP);  // CP channels per phase (96 for FDAT tiny)
         phase_weights(cu2, 2, py, 16, &w, &b);
         f->up2[py].w = f->res.gup(w, b, C, CP, 32, 32);
     }
