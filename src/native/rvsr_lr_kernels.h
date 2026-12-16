@@ -25,8 +25,8 @@ cudaError_t rl_flag(const RlCuts &c, int *flag, cudaStream_t s);
 // pad reaches the frame's size.
 cudaError_t rl_pad(const void *src, int w, int h, void *dst, int W, int H, cudaStream_t s);
 
-// dst[t][0, C) = (flag && *flag ? b : a)[t][C, 2C) at stride st, M pixels (the flow's coarsest concat).
-cudaError_t rl_cat_sel(const void *a, const void *b, const int *flag, int C, int st, void *dst, int M, cudaStream_t s);
+// dst[t][0, C) (stride ds) = (flag && *flag ? b : a)[t][0, C) (stride ss), M pixels (a flow concat's slice).
+cudaError_t rl_cat_sel(const void *a, const void *b, const int *flag, int C, int ss, void *dst, int ds, int M, cudaStream_t s);
 // tf_up_warp with the source chosen as rl_cat_sel's.
 cudaError_t rl_up_warp_sel(const float *F, int h, int w, const void *fa, const void *fb, const int *flag, int fs, int C, void *dst,
                            int ds, int uoff, float *U, cudaStream_t s);

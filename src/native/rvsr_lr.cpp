@@ -54,7 +54,7 @@ public:
 private:
     struct Entry {
         uint64_t gen = 0, pair = 0, used = 0;  // the frame's store, the next frame's for BF/BO, last use
-        void *X = nullptr, *C1 = nullptr, *C2 = nullptr, *C3 = nullptr, *LE = nullptr, *BO = nullptr;
+        void *X = nullptr, *P1 = nullptr, *P2 = nullptr, *P3 = nullptr, *LE = nullptr, *BO = nullptr;  // P: its flow pyramid
         float *BF = nullptr;
     };
     DevRes res;
@@ -71,7 +71,7 @@ private:
     uint64_t tick = 0;
     int anchor = -1, hp = 0;
     // scratch
-    void *E1a, *E2a, *E3a, *D3a, *D3b, *D3, *D2a, *D2b, *D2, *D1a, *D1b, *D1, *LEa;
+    void *C1, *C2, *C3, *E1a, *E2a, *E3a, *D3a, *D3b, *D3, *D2a, *D2b, *D2, *D1a, *D1b, *D1, *LEa;
     float *F3, *U2, *F2, *U1, *F1m, *FF, *wsp = nullptr;
     size_t ws_floats = 0;
     void *XN, *Q, *AA, *AB, *HS[2], *FIN, *TL, *LC, *LG, *LR, *LGZ, *LS[2];
@@ -117,16 +117,15 @@ cudaError_t RvsrLr::encode(const Ctx &c, Entry &e, const void *frame, int vw, in
         a.stride = 2;
         return a;
     };
-    auto off_ = [](void *p, int halfs) { return (void *)((uint16_t *)p + halfs); };
     KR(rl_pad(frame, vw, vh, e.X, W, H, c.s));
     GConvArgs a = s2(act(ga(e.X, W * H, H, W, E1a, 32, h1, w1)));
     a.nchw = true;
     CK(gc(c, enc[0], a));
-    CK(gc(c, enc[1], act(ga(E1a, 32, h1, w1, off_(e.C1, 32), CS1, h1, w1))));
-    CK(gc(c, enc[2], s2(act(ga(off_(e.C1, 32), CS1, h1, w1, E2a, 64, h2, w2)))));
-    CK(gc(c, enc[3], act(ga(E2a, 64, h2, w2, off_(e.C2, 64), CS2, h2, w2))));
-    CK(gc(c, enc[4], s2(act(ga(off_(e.C2, 64), CS2, h2, w2, E3a, 96, h3, w3)))));
-    CK(gc(c, enc[5], act(ga(E3a, 96, h3, w3, off_(e.C3, 96), CS3, h3, w3))));
+    CK(gc(c, enc[1], act(ga(E1a, 32, h1, w1, e.P1, 32, h1, w1))));
+    CK(gc(c, enc[2], s2(act(ga(e.P1, 32, h1, w1, E2a, 64, h2, w2)))));
+    CK(gc(c, enc[3], act(ga(E2a, 64, h2, w2, e.P2, 64, h2, w2))));
+    CK(gc(c, enc[4], s2(act(ga(e.P2, 64, h2, w2, E3a, 96, h3, w3)))));
+    CK(gc(c, enc[5], act(ga(E3a, 96, h3, w3, e.P3, 96, h3, w3))));
     if (K) {
         GConvArgs l = s2(act(ga(e.X, W * H, H, W, LEa, 32, h1, w1)));
         l.nchw = true;
@@ -138,7 +137,8 @@ cudaError_t RvsrLr::encode(const Ctx &c, Entry &e, const void *frame, int vw, in
     return cudaSuccess;
 }
 
-// The flow from source sa (sb where *fl) to tgt into out (F1, the trunk size), into tgt's concat buffers.
+// The flow from source sa (sb where *fl) to tgt into out (F1, the trunk size), through the concat buffers
+// [source (warped) | target | up flow, zeros].
 cudaError_t RvsrLr::flow(const Ctx &c, Entry &tgt, const Entry &sa, const Entry &sb, const int *fl, float *out)
 {
     const int w1 = W / 2, h1 = H / 2, w2 = W / 4, h2 = H / 4, w3 = W / 8, h3 = H / 8, M1 = w1 * h1, M2 = w2 * h2, M3 = w3 * h3;
@@ -155,14 +155,17 @@ cudaError_t RvsrLr::flow(const Ctx &c, Entry &tgt, const Entry &sa, const Entry 
         CK(gc(c, ops[2], x));
         return cudaSuccess;
     };
-    KR(rl_cat_sel(sa.C3, sb.C3, fl, 96, CS3, tgt.C3, M3, c.s));
-    CK(dec(dec3, tgt.C3, CS3, D3a, D3b, D3, 96, h3, w3));
+    KR(rl_cat_sel(sa.P3, sb.P3, fl, 96, 96, C3, CS3, M3, c.s));
+    KR(rl_cat_sel(tgt.P3, nullptr, nullptr, 96, 96, off_(C3, 96), CS3, M3, c.s));
+    CK(dec(dec3, C3, CS3, D3a, D3b, D3, 96, h3, w3));
     KR(tf_flow_add(nullptr, D3, 16, F3, M3, c.s));
-    KR(rl_up_warp_sel(F3, h3, w3, off_(sa.C2, 64), off_(sb.C2, 64), fl, CS2, 64, tgt.C2, CS2, 128, U2, c.s));
-    CK(dec(dec2, tgt.C2, CS2, D2a, D2b, D2, 64, h2, w2));
+    KR(rl_up_warp_sel(F3, h3, w3, sa.P2, sb.P2, fl, 64, 64, C2, CS2, 128, U2, c.s));
+    KR(rl_cat_sel(tgt.P2, nullptr, nullptr, 64, 64, off_(C2, 64), CS2, M2, c.s));
+    CK(dec(dec2, C2, CS2, D2a, D2b, D2, 64, h2, w2));
     KR(tf_flow_add(U2, D2, 16, F2, M2, c.s));
-    KR(rl_up_warp_sel(F2, h2, w2, off_(sa.C1, 32), off_(sb.C1, 32), fl, CS1, 32, tgt.C1, CS1, 64, U1, c.s));
-    CK(dec(dec1, tgt.C1, CS1, D1a, D1b, D1, 32, h1, w1));
+    KR(rl_up_warp_sel(F2, h2, w2, sa.P1, sb.P1, fl, 32, 32, C1, CS1, 64, U1, c.s));
+    KR(rl_cat_sel(tgt.P1, nullptr, nullptr, 32, 32, off_(C1, 32), CS1, M1, c.s));
+    CK(dec(dec1, C1, CS1, D1a, D1b, D1, 32, h1, w1));
     KR(tf_flow_add(U1, D1, 16, out, M1, c.s));
     return cudaSuccess;
 }
@@ -478,14 +481,15 @@ std::unique_ptr<VidNet> RvsrLr::build(const OnnxGraph &g, int w, int h, cudaStre
     const size_t M = (size_t)w * h, M1 = M / 4, M2 = M / 16, M3 = M / 64;
     auto B = [&](size_t n, int ch) { return r.alloc(n * ch * 2); };
     auto Fl = [&](size_t n) { return (float *)r.alloc(n * 8); };
-    f->ent.resize(k + 3);
+    f->ent.resize(k + 2);  // the anchor, the frame and its look-ahead (each step encodes one new frame)
     for (auto &e : f->ent) {
         e.X = B(M, 3);
-        e.C1 = B(M1, CS1);
-        e.C2 = B(M2, CS2);
-        e.C3 = B(M3, CS3);
+        e.P1 = B(M1, 32);
+        e.P2 = B(M2, 64);
+        e.P3 = B(M3, 96);
         if (k) e.LE = B(M1, CB), e.BO = B(M1, 4), e.BF = Fl(M1);
     }
+    f->C1 = B(M1, CS1); f->C2 = B(M2, CS2); f->C3 = B(M3, CS3);
     f->E1a = B(M1, 32); f->E2a = B(M2, 64); f->E3a = B(M3, 96);
     f->D3a = B(M3, 96); f->D3b = B(M3, 96); f->D3 = B(M3, 16);
     f->D2a = B(M2, 64); f->D2b = B(M2, 64); f->D2 = B(M2, 16);

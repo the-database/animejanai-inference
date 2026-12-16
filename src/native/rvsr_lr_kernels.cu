@@ -124,14 +124,14 @@ __global__ void k_pad(const half *src, int w, int h, half *dst, int W, int H, bo
     for (int c = 0; c < 3; c++) dst[(size_t)c * W * H + q] = src[(size_t)c * w * h + si];
 }
 
-__global__ void k_cat_sel(const half *a, const half *b, const int *flag, int C, int st, half *dst, int M)
+__global__ void k_cat_sel(const half *a, const half *b, const int *flag, int C, int ss, half *dst, int ds, int M)
 {
     const int G = C / 8;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M * G) return;
     const half *src = (flag && *flag) ? b : a;
     const int p = i / G, c = (i % G) * 8;
-    *reinterpret_cast<uint4 *>(dst + (size_t)p * st + c) = *reinterpret_cast<const uint4 *>(src + (size_t)p * st + C + c);
+    *reinterpret_cast<uint4 *>(dst + (size_t)p * ds + c) = *reinterpret_cast<const uint4 *>(src + (size_t)p * ss + c);
 }
 
 __global__ void k_up_warp_sel(const float *F, int h, int w, const half *fa, const half *fb, const int *flag, int fs, int C, half *dst,
@@ -231,17 +231,19 @@ __global__ void __launch_bounds__(256, 2) k_dcn(const half *h, const int *flag, 
     half *A = reinterpret_cast<half *>(smem);
     half *B = reinterpret_cast<half *>(smem + kA);
     float *Cs = reinterpret_cast<float *>(smem);
-    const int tid = threadIdx.x, wid = tid / 32, base = blockIdx.x * kDP;
+    // the block's pixels: a 16 x 8 tile (what its taps read stays compact, for the L1)
+    const int tid = threadIdx.x, wid = tid / 32, tiles_x = W / 16, ty0 = (blockIdx.x / tiles_x) * 8, tx0 = (blockIdx.x % tiles_x) * 16;
+    auto pix = [&](int q) { return (ty0 + q / 16) * W + tx0 + q % 16; };
     half *Os = reinterpret_cast<half *>(smem + kA + kB);  // the offset net's outputs of a tap, [2][128][24]
     // the tap's 48 bytes of offsets and masks a pixel, 3 copies of 16 bytes
     auto loadO = [&](int k, half *dst) {
         for (int i = tid; i < kDP * 3; i += 256) {
             const int q = i / 3, part = i % 3;
-            cp16(dst + q * 24 + part * 8, OFF + (size_t)(base + q) * os + 24 * k + part * 8);
+            cp16(dst + q * 24 + part * 8, OFF + (size_t)pix(q) * os + 24 * k + part * 8);
         }
     };
     const float keep = *flag ? 0.f : 1.f;
-    const int px = tid % kDP, p = base + px, y = p / W, x = p % W, g0 = tid / kDP;
+    const int px = tid % kDP, p = pix(px), y = ty0 + px / 16, x = tx0 + px % 16, g0 = tid / kDP;
     const float2 fl = FF[p];
     loadO(0, Os);
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -321,7 +323,7 @@ __global__ void __launch_bounds__(256, 2) k_dcn(const half *h, const int *flag, 
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int idx = tid + 256 * j, qx = idx / 8, c = (idx % 8) * 8;
-        const int pp = base + qx, yq = pp / W, xq = pp % W;
+        const int pp = pix(qx), yq = ty0 + qx / 16, xq = tx0 + qx % 16;
         const bool val = yq < vh && xq < vw;
         float a[8];
 #pragma unroll
@@ -480,10 +482,10 @@ cudaError_t rl_pad(const void *src, int w, int h, void *dst, int W, int H, cudaS
     return cudaGetLastError();
 }
 
-cudaError_t rl_cat_sel(const void *a, const void *b, const int *flag, int C, int st, void *dst, int M, cudaStream_t s)
+cudaError_t rl_cat_sel(const void *a, const void *b, const int *flag, int C, int ss, void *dst, int ds, int M, cudaStream_t s)
 {
-    if (C % 8 || st % 8) return cudaErrorInvalidValue;
-    k_cat_sel<<<nb((long long)M * (C / 8), 256), 256, 0, s>>>((const half *)a, (const half *)b, flag, C, st, (half *)dst, M);
+    if (C % 8 || ss % 8 || ds % 8) return cudaErrorInvalidValue;
+    k_cat_sel<<<nb((long long)M * (C / 8), 256), 256, 0, s>>>((const half *)a, (const half *)b, flag, C, ss, (half *)dst, ds, M);
     return cudaGetLastError();
 }
 
@@ -520,7 +522,7 @@ cudaError_t rl_mask_copy(void *Q, int qs, int qi, int qo, int C, int H, int W, i
 cudaError_t rl_dcn(const void *h, const int *flag, const float *FF, const void *OFF, int os, const void *wt, const float *bias, float maxres,
                    int H, int W, int vh, int vw, void *Q, int qs, int qo, cudaStream_t s)
 {
-    if (((long long)H * W) % kDP || qs % 8 || qo % 8 || os % 8) return cudaErrorInvalidValue;
+    if (W % 16 || H % 8 || qs % 8 || qo % 8 || os % 8) return cudaErrorInvalidValue;
     k_dcn<<<(unsigned)((long long)H * W / kDP), 256, 0, s>>>((const half *)h, flag, (const float2 *)FF, (const half *)OFF, os, (const half *)wt,
                                                              bias, maxres, H, W, vh, vw, (half *)Q, qs, qo);
     return cudaGetLastError();
