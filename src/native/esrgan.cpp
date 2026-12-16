@@ -262,7 +262,7 @@ std::unique_ptr<ImgNet> Esrgan::build(const OnnxGraph &g, int max_w, int max_h, 
     for (auto &o : ops) {
         std::string w2;
         if (!gsupported(*o.first->w, o.second, &w2)) return refuse(why, "kernel: " + w2), nullptr;
-        o.first->variant = gvariant_for(*o.first->w, o.second);
+        o.first->variant = gpick_log(*o.first->w, o.second, s);
     }
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
     char buf[160];

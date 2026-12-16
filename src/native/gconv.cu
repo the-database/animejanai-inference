@@ -1,3 +1,6 @@
+#include <string>
+#include <cstdio>
+#include <cstdlib>
 // native/gconv.cu — see gconv.h. Instantiates k_gconv for a fixed set of shapes.
 #include "native/gconv.h"
 #include "native/gconv.cuh"
@@ -380,6 +383,53 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
     const size_t n = (size_t)a.H * a.W * (w.cout_pad / 2);
     gdev::k_gconv_reduce<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(p);
     return cudaGetLastError();
+}
+
+int gpick_log(const GWeights &w, const GConvArgs &a, cudaStream_t s)
+{
+    static int layer = 0;
+    const int li = layer++;
+    if (const char *l = std::getenv("AJI_TMP_GLIST"); l && *l) {  // "i:v,i:v": pin layer i to variant v, else the rule
+        const std::string ls = std::string(",") + l;
+        const std::string key = "," + std::to_string(li) + ":";
+        const size_t p = ls.find(key);
+        return p == std::string::npos ? gvariant_for(w, a) : ls[p + key.size()] - '0';
+    }
+    const int rule = gvariant_for(w, a);
+    const char *env = std::getenv("AJI_TMP_GPICK");
+    if (!env || !*env) return rule;
+    const GEntry *e = gfind(w, a, nullptr);
+    if (!e) return rule;
+    float tv[kGVariants] = {};
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    int best = 0;
+    for (int v = 0; v < kGVariants; v++) {
+        for (int i = 0; i < 2; i++) glaunch(w, a, v, s);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < 5; i++) glaunch(w, a, v, s);
+        cudaEventRecord(e1, s);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&tv[v], e0, e1);
+        if (tv[v] < tv[best]) best = v;
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    const GKey &k = e->key;
+    std::fprintf(stderr, "GP g %d cls %d.%d.%d.%d.%d cin %d cout %d H %d W %d sm %d k %d/%d/%d rule %d timed %d : %.4f %.4f %.4f\n", li, k.kch, k.coutp, k.s,
+                 k.in, k.out, w.cin_pad, w.cout_pad, a.H, a.W, sm_count(), ksplit_for(w, a, kWarps[0]), ksplit_for(w, a, kWarps[1]),
+                 ksplit_for(w, a, kWarps[2]), rule, best, tv[0] / 5, tv[1] / 5, tv[2] / 5);
+    if (env[0] != '1') return rule;
+    if (const char *f = std::getenv("AJI_TMP_GCLS"); f && *f) {
+        char cls[64];
+        std::snprintf(cls, sizeof cls, ",%d.%d.%d.%d.%d/%d,", k.kch, k.coutp, k.s, k.in, k.out, a.H);
+        char cls2[64];
+        std::snprintf(cls2, sizeof cls2, ",%d.%d.%d.%d.%d,", k.kch, k.coutp, k.s, k.in, k.out);
+        const std::string fl = std::string(",") + f + ",";
+        if (fl.find(cls) == std::string::npos && fl.find(cls2) == std::string::npos) return rule;
+    }
+    return best;
 }
 
 int gpick(const GWeights &w, const GConvArgs &a, cudaStream_t s, float *best_ms)
