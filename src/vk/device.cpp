@@ -51,7 +51,8 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
     d.index = index;
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
     const bool has_pci = has_ext(p, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
-    VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, has_pci ? &pci : nullptr};
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, has_pci ? &pci : nullptr};
+    VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &drv};
     VkPhysicalDeviceSubgroupSizeControlProperties ssp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES, &idp};
     VkPhysicalDeviceSubgroupProperties sp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &ssp};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sp};
@@ -101,6 +102,7 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
     else if (base.empty() && !(sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) base = "no subgroup operations in compute shaders";
 
     // cm16: 16x16x16 fp16 x fp16 + fp16 at subgroup scope
+    bool amd_hw_wmma = false;
     if (!base.empty()) d.cm16_why = base;
     else if (!cm_ext || !f.cm.cooperativeMatrix) d.cm16_why = "no VK_KHR_cooperative_matrix";
     else {
@@ -108,15 +110,23 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
         vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(p, &n, nullptr);
         std::vector<VkCooperativeMatrixPropertiesKHR> cm(n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
         vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(p, &n, cm.data());
-        bool shape = false;
-        for (const auto &c : cm)
+        constexpr int kComponentBFloat16 = 1000141000;  // VK_COMPONENT_TYPE_BFLOAT16_KHR (also builds on older Vulkan SDKs)
+        bool shape = false, has_bf16 = false;
+        for (const auto &c : cm) {
             shape |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                      c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                      c.ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
-        for (const auto &c : cm)
             d.cm16_acc32 |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                             c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                             c.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+            has_bf16 |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && (int)c.AType == kComponentBFloat16 &&
+                        (int)c.BType == kComponentBFloat16 && c.scope == VK_SCOPE_SUBGROUP_KHR;
+        }
+        // AMD RDNA3/4 have hardware WMMA (RADV only exposes cooperative matrix on hardware WMMA;
+        // AMD's Windows driver emulates f16/i8 cooperative matrix on RDNA2 without bf16, and RDNA2's
+        // proprietary compiler breaks elementwise accumulator indexing). Gate AMD cm16 default to
+        // hardware WMMA (bf16 cooperative matrix or RADV).
+        amd_hw_wmma = d.vendor == kVendorAmd && (has_bf16 || drv.driverID == VK_DRIVER_ID_MESA_RADV);
         if (!shape) d.cm16_why = "no 16x16x16 fp16-accumulate cooperative matrix";
         // Intel Arc reports other shapes only; RDNA2 and older emulate the extension (plan
         // section 3: gate on the architecture). Until the device tables land, only NVIDIA and AMD.
@@ -137,9 +147,12 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
     if (!core.empty()) d.plain_why = core;
     else d.plain = true;
 
-    // cm16 on AMD hasn't run on an AMD GPU yet (stride-0 matrix loads, element indexing, wave32):
-    // only on request, AJI_VK_FAMILY=cm16, until it has
-    const bool cm16_default = d.cm16 && d.vendor == kVendorNvidia;
+    // On AMD, enable cm16 by default only on hardware WMMA GPUs (RDNA3/4); RDNA2 emulates the
+    // extension and stays on plain unless AJI_VK_FAMILY=cm16 is forced.
+    // AMD WMMA loads B column-major along K and runs f16*f16->f32 at full rate, so use column-major
+    // B packing, 32 KiB-friendly tiles, and fp32 WMMA accumulation in gconv (requires cm16_acc32).
+    const bool cm16_default = d.cm16 && (d.vendor == kVendorNvidia || amd_hw_wmma);
+    d.cm16_col_b = d.cm16 && d.cm16_acc32 && d.vendor == kVendorAmd;
     d.family = cm16_default ? Family::CM16 : d.sg16 ? Family::SG16 : d.plain ? Family::PLAIN : Family::None;
     if (d.cm16 && !cm16_default && d.family == Family::None) d.cm16_why = "untested on this vendor (AJI_VK_FAMILY=cm16 enables it)";
     if (const char *e = std::getenv("AJI_VK_FAMILY")) {
@@ -211,6 +224,7 @@ const char *component_name(VkComponentTypeKHR t)
     case VK_COMPONENT_TYPE_UINT8_KHR: return "u8";
     case VK_COMPONENT_TYPE_UINT16_KHR: return "u16";
     case VK_COMPONENT_TYPE_UINT32_KHR: return "u32";
+    case (VkComponentTypeKHR)1000141000: return "bf16";  // VK_COMPONENT_TYPE_BFLOAT16_KHR
     default: return "other";
     }
 }
@@ -568,6 +582,7 @@ std::unique_ptr<Device> Device::create_external(const ExternalDevice &e, std::st
                      has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))) {
         in.cm16 = false;
         in.cm16_acc32 = false;
+        in.cm16_col_b = false;
         in.cm16_why = "cooperative matrices (with subgroup size control and the memory model) not enabled on the caller's device";
     }
     if (in.family == Family::CM16 && !in.cm16) in.family = in.sg16 ? Family::SG16 : in.plain ? Family::PLAIN : Family::None;

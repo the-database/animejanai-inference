@@ -24,6 +24,7 @@ struct Tile {
     int a, b;  // cm16: subgroups, rows per subgroup; sg16 / plain: rows, rows per group
 };
 const Tile kCm1[kConvVariants] = {{"w8r2", 8, 2}, {"w4r4", 4, 4}}, kCm2[kConvVariants] = {{"w4r2", 4, 2}, {"w2r4", 2, 4}};
+const Tile kCmCb[kConvVariants] = {{"cb_w4r2", 4, 2}, {"cb_w8r1", 8, 1}};
 const Tile kSg[kConvVariants] = {{"t8r1", 8, 1}, {"t4r1", 4, 1}};
 
 }  // namespace
@@ -39,13 +40,14 @@ bool gconv_dispatch(const Device &dev, const GConvShape &s, int cinp, int v, Dis
     int kmax = 64;
     switch (dev.family()) {
     case Family::CM16: {
-        const Tile &t = (s.stride == 2 ? kCm2 : kCm1)[v];
+        const bool cb = dev.info().cm16_col_b;
+        const Tile &t = (cb ? kCmCb : (s.stride == 2 ? kCm2 : kCm1))[v];
         d->module = std::string("g3_cm16") + ops + "_" + t.name;
         d->subgroup = 32;
         d->local_size = (uint32_t)t.a * 32;
         d->threads = d->local_size;
         d->tile_h = t.a * t.b;
-        kmax = s.stride == 2 ? 32 : 64;
+        kmax = s.stride == 2 ? (cb ? 16 : 32) : 64;
         break;
     }
     case Family::SG16:
@@ -85,7 +87,7 @@ bool gconv_dispatch(const Device &dev, const GConvShape &s, int cinp, int v, Dis
     return true;
 }
 
-std::vector<uint16_t> gconv_pack(Family f, const uint16_t *w, int cin, int cinp, int cout, int co0, int coutp)
+std::vector<uint16_t> gconv_pack(Family f, const uint16_t *w, int cin, int cinp, int cout, int co0, int coutp, bool col_b)
 {
     // the slice of output channels [co0, co0 + coutp), as a conv of its own
     const int n = cout - co0 < coutp ? cout - co0 : coutp;
@@ -93,7 +95,7 @@ std::vector<uint16_t> gconv_pack(Family f, const uint16_t *w, int cin, int cinp,
     for (int t = 0; t < 9; t++)
         for (int i = 0; i < cin; i++)
             for (int o = 0; o < n; o++) sub[((size_t)t * cin + i) * n + o] = w[((size_t)t * cin + i) * cout + co0 + o];
-    return pack_weights(f, sub.data(), 9, cin, cinp, n, coutp);
+    return pack_weights(f, sub.data(), 9, cin, cinp, n, coutp, col_b);
 }
 
 int gconv_slice_width(int cout, int W, int H, int stride, std::initializer_list<int> widths)
@@ -114,11 +116,12 @@ int gconv_slice_width(int cout, int W, int H, int stride, std::initializer_list<
     return narrow ? narrow : 16;
 }
 
-std::vector<uint16_t> gconv_pack_slices(Family f, const uint16_t *w, int cin, int cinp, int cout, int coutp, int nz)
+std::vector<uint16_t> gconv_pack_slices(Family f, const uint16_t *w, int cin, int cinp, int cout, int coutp, int nz,
+                                        bool col_b)
 {
     std::vector<uint16_t> all;
     for (int z = 0; z < nz; z++) {
-        const std::vector<uint16_t> p = gconv_pack(f, w, cin, cinp, cout, z * coutp, coutp);
+        const std::vector<uint16_t> p = gconv_pack(f, w, cin, cinp, cout, z * coutp, coutp, col_b);
         all.insert(all.end(), p.begin(), p.end());
     }
     return all;

@@ -110,7 +110,8 @@ bool run_case(Device &dev, const Case &k, double max_err, int *runs)
     Buffer bin, bout, bres, bw, bb, bp;
     std::vector<uint16_t> hin(in.size());
     for (size_t i = 0; i < in.size(); i++) hin[i] = float_to_half_bits(in[i]);
-    const std::vector<uint16_t> pw = gconv_pack_slices(dev.family(), taps.data(), nin, k.cinp, k.cout, s.coutp, k.nz);
+    const std::vector<uint16_t> pw =
+        gconv_pack_slices(dev.family(), taps.data(), nin, k.cinp, k.cout, s.coutp, k.nz, dev.info().cm16_col_b);
     const std::vector<uint16_t> pb = gconv_bias_slices(bias.data(), k.cout, s.coutp, k.nz);
     std::vector<uint16_t> hres(res.size());
     for (size_t i = 0; i < res.size(); i++) hres[i] = float_to_half_bits(res[i]);

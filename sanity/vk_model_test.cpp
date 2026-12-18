@@ -741,6 +741,7 @@ int main(int argc, char **argv)
     }
     std::printf("vulkan %dx%d -> %dx%d: %.3f ms per frame (model only), create %.3f s (first in this process), %.3f s (again), %.1f MB on the device\n", w, h,
                 ex->out_w(), ex->out_h(), best, cold, warm, ex->device_bytes() / 1048576.0);
+    if (std::getenv("AJI_VK_PROFILE")) std::printf("%s", ex->profile().c_str());
     if (seconds > 0 && qp) {
         // sustained: batches back to back; per wall-clock second, the mean and the slowest batch
         const auto start = std::chrono::steady_clock::now();

@@ -224,7 +224,8 @@ std::unique_ptr<ImgNet> Esrgan::build(Device &dev, const ajinative::OnnxGraph &g
         const int nz = 1;
         std::vector<float> sc(c.cout, scale);
         const std::vector<uint16_t> taps = conv_taps(c, scale == 1.f ? nullptr : &sc);
-        const std::vector<uint16_t> pw = gconv_pack_slices(fam, taps.data(), c.cin, cinp, c.cout, s.coutp, nz);
+        const std::vector<uint16_t> pw =
+            gconv_pack_slices(fam, taps.data(), c.cin, cinp, c.cout, s.coutp, nz, dev.info().cm16_col_b);
         std::vector<float> b(c.cout);
         for (int o = 0; o < c.cout; o++) b[o] = c.b[o] * scale;
         const std::vector<uint16_t> pb = gconv_bias_slices(b.data(), c.cout, s.coutp, nz);

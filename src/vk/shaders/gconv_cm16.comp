@@ -16,12 +16,23 @@
 
 layout(local_size_x_id = 0) in;
 
+#ifndef COLB
+#define COLB 0
+#endif
+
 const int TH = WARPS * WR;
 #include "gconv_common.glsl"
 
 layout(std430, binding = 3) readonly buffer Wt { uvec4 wt[]; };  // [9][cinp][COUTP]
 
+#if COLB
+// AMD RDNA3/4 run f16*f16->f32 WMMA at full rate with zero extra LDS when cast to fp16 on store,
+// avoiding fp16 accumulation drift across deep ESRGAN/RIFE/TemporalFix stacks.
+#define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACC_OUT_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#else
 #define ACC_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#endif
 #define A_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 
@@ -44,6 +55,26 @@ void main()
         if (ch > 0) barrier();  // the previous chunk is no longer read
         fill_chunk(ch, kch, tid, nth, tx0, ty0);
         barrier();
+#if COLB
+        [[dont_unroll]] for (int dy = 0; dy < 3; dy++) {
+            [[dont_unroll]] for (int kc = 0; kc < kcc; kc++) {
+                const int k0 = ch * kch + kc * 16;
+                [[unroll]] for (int dx = 0; dx < 3; dx++) {
+                    const int t = dy * 3 + dx;
+                    B_T b[NT];
+                    [[unroll]] for (int n = 0; n < NT; n++)
+                        coopMatLoad(b[n], wt, uint(wz + ((t * COUTP + n * 16) * cinp + k0) / 8), uint(cinp / 8),
+                                    gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (int i = 0; i < WR; i++) {
+                        A_T a;
+                        coopMatLoad(a, sm, uint(halo_px(row0 + i, 0, dy, dx) * kp8 + kc * 2), uint(S * kp8),
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (int n = 0; n < NT; n++) acc[i][n] = coopMatMulAdd(a, b[n], acc[i][n]);
+                    }
+                }
+            }
+        }
+#else
         [[dont_unroll]] for (int t = 0; t < 9; t++) {
             const int dy = t / 3, dx = t % 3;
             [[dont_unroll]] for (int kc = 0; kc < kcc; kc++) {
@@ -60,11 +91,23 @@ void main()
                 }
             }
         }
+#endif
     }
     barrier();  // the halo is no longer read: shared memory becomes the staging tile [TH*TW][SP]
     [[unroll]] for (int i = 0; i < WR; i++)
         [[unroll]] for (int n = 0; n < NT; n++)
+#if COLB
+            coopMatStore(ACC_OUT_T(acc[i][n]), sm, uint((row0 + i) * TW * (SP / 8) + n * 2), uint(SP / 8),
+                         gl_CooperativeMatrixLayoutRowMajor);
+#else
             coopMatStore(acc[i][n], sm, uint((row0 + i) * TW * (SP / 8) + n * 2), uint(SP / 8), gl_CooperativeMatrixLayoutRowMajor);
+#endif
+#if COLB && OUT != 3
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    write_out_sg(row0, WR, tx0, ty0, H, W);
+#else
     barrier();
     write_out(tid, nth, tx0, ty0, H, W);
+#endif
 }

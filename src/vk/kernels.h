@@ -46,9 +46,11 @@ bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::strin
 const char *conv_variant_name(Family f, int v);
 
 // Weights [taps][cin][cout] (fp16 bits, ONNX OIHW transposed) packed for family f, zero-padded
-// to cin_pad x cout_pad: cm16 row-major [taps][cin_pad][cout_pad]; sg16
+// to cin_pad x cout_pad: cm16 row-major [taps][cin_pad][cout_pad] (or column-major
+// [taps][cout_pad][cin_pad] when col_b is true, for AMD RDNA3/4 WMMA); sg16
 // [taps][cin_pad/16][cout_pad/16][16 lanes][16 k], lane l of group g holding w[t][16kc+k][16g+l].
-std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int cin, int cin_pad, int cout, int cout_pad);
+std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int cin, int cin_pad, int cout, int cout_pad,
+                                   bool col_b = false);
 // n floats as fp16 bits, zero-padded to npad.
 std::vector<uint16_t> pack_vector(const float *v, int n, int npad);
 

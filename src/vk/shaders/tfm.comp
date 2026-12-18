@@ -31,6 +31,15 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifndef AMD_OPT
+#define AMD_OPT 0
+#endif
+#ifndef COLB
+#define COLB 0
+#endif
+#if AMD_OPT && PASS == 2
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #if PASS == 1
 layout(local_size_x = 256) in;
@@ -142,12 +151,21 @@ float a_elem(Map A, int r, int k, int M)
 #if PASS == 1
 // 64 x 64 outputs per workgroup, each thread a 4 x 4 block; K in steps of 16 through shared memory
 shared float sa_[16][64 + 1], sb_[16][64 + 1];
-#elif PASS == 2
+#elif PASS == 2 && !AMD_OPT
 shared float sln[8][32];
 #elif PASS == 3
+#if AMD_OPT
+// Reuse 2304 floats (9,216 B): holds C*9 depthwise weights when C<=256, then 256*8 partial sums.
+shared float ssum[2304];
+#else
 shared float ssum[256 * 8];
+#endif
 #elif PASS == 5
+#if AMD_OPT
+shared f16vec4 sk[32][8], sv[32][8];
+#else
 shared vec4 sk[32][8], sv[32][8];
+#endif
 #elif PASS == 6
 shared float sq[64][33], skk[64][33];
 #elif PASS == 10
@@ -248,6 +266,49 @@ void main()
     const float eps = prmf(21);
     const Map I = map(0), O = map(1);
     const bool live = t < M;
+#if AMD_OPT
+    // Vectorized 128-bit load/store (8 contiguous channels per lane: 32 * 8 = 256) + wave32
+    // subgroupAdd: zero LDS, zero barriers, 8x fewer global memory transactions for fp16 maps.
+    const int c0 = lane * 8;
+    const bool vi = vec8at(I, c0), vo = vec8at(O, c0);
+    float v[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float s = 0.0;
+    if (live && c0 < C) {
+        if (vi) {
+            ld8(I, uint(t), c0, v);
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                if (c0 + j < C) s += v[j];
+                else v[j] = 0.0;
+            }
+        } else {
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                if (c0 + j < C) {
+                    v[j] = ld(I, uint(t), c0 + j);
+                    s += v[j];
+                }
+            }
+        }
+    }
+    const float mean = subgroupAdd(s) / float(C);
+    float q = 0.0;
+    if (live && c0 < C) {
+        [[unroll]] for (int j = 0; j < 8; j++)
+            if (c0 + j < C) q += (v[j] - mean) * (v[j] - mean);
+    }
+    const float rs = inversesqrt(subgroupAdd(q) / float(C) + eps);
+    if (!live || c0 >= cpad) return;
+    float o[8];
+    [[unroll]] for (int j = 0; j < 8; j++) {
+        const int c = c0 + j;
+        o[j] = c < C ? (v[j] - mean) * rs * wf[go + c] + wf[bo + c] : 0.0;
+    }
+    if (vo && c0 + 8 <= cpad) {
+        st8(O, uint(t), c0, o);
+    } else {
+        [[unroll]] for (int j = 0; j < 8; j++)
+            if (c0 + j < cpad) st(O, uint(t), c0 + j, o[j]);
+    }
+#else
     float v[8];
     int n = 0;
     float s = 0.0;
@@ -282,6 +343,7 @@ void main()
         if (c < C) st(O, uint(t), c, (v[i] - mean) * rs * wf[go + c] + wf[bo + c]);
         else if (c < cpad) st(O, uint(t), c, 0.0);
     }
+#endif
 #elif PASS == 3
     // 16 H, 17 W, 18 C (<= 2048; the last group of 8 may be partial), 19 w (wf, [C][9]), 20 bias (wf, < 0 none), 21 gelu,
     // 22 sums (part offset, < 0 none: then [workgroups][C] partials there); m0 in, m1 out, m2 a
@@ -299,6 +361,113 @@ void main()
     const int nc = min(8, C - c0);  // channels of this group
     const bool vi = vec8at(I, c0), vo = vec8at(O, c0) && nc == 8;
     float part8[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+#if AMD_OPT
+    // Stage the tiny 3x3 depthwise weights [C][9] into LDS once per workgroup when C <= 256
+    // (covers FDAT 120, HAT/DAT 180) so the y-loop reads 4-cycle LDS instead of 576 global loads
+    // while keeping 0 bytes of scratch spill.
+    const bool cached_w = C <= 256;
+    if (cached_w) {
+        for (int i = lid; i < C * 9; i += 256) ssum[i] = wf[wo + i];
+        barrier();
+    }
+    if (live) {
+        const int x = pidx % W, y0 = (pidx / W) * 8;
+        if (vi) {
+            uvec4 r[3][3];
+            [[unroll]] for (int rr = 0; rr < 2; rr++)
+                [[unroll]] for (int dx = 0; dx < 3; dx++) {
+                    const int yy = y0 + rr - 1, xx = x + dx - 1;
+                    const bool inb = yy >= 0 && yy < H && xx >= 0 && xx < W;
+                    r[rr][dx] = inb ? arv[(I.base + uint(yy * W + xx) * uint(I.stride) + uint(I.off + c0)) >> 3] : uvec4(0);
+                }
+            float bv[8];
+            [[unroll]] for (int j = 0; j < 8; j++) bv[j] = (bo >= 0 && j < nc) ? wf[bo + c0 + j] : 0.0;
+            const bool vmu = !MU.none && vec8at(MU, c0);
+            for (int y = y0; y < min(H, y0 + 8); y++) {
+                [[unroll]] for (int dx = 0; dx < 3; dx++) {
+                    const int yy = y + 1, xx = x + dx - 1;
+                    const bool inb = yy < H && xx >= 0 && xx < W;
+                    r[2][dx] = inb ? arv[(I.base + uint(yy * W + xx) * uint(I.stride) + uint(I.off + c0)) >> 3] : uvec4(0);
+                }
+                float a[8] = float[8](bv[0], bv[1], bv[2], bv[3], bv[4], bv[5], bv[6], bv[7]);
+                [[unroll]] for (int dx = 0; dx < 3; dx++) {
+                    [[unroll]] for (int j = 0; j < 4; j++) {
+                        const vec2 h0 = unpackHalf2x16(r[0][dx][j]);
+                        const vec2 h1 = unpackHalf2x16(r[1][dx][j]);
+                        const vec2 h2 = unpackHalf2x16(r[2][dx][j]);
+                        const int c_a = c0 + 2 * j, c_b = c_a + 1;
+                        if (2 * j < nc) {
+                            const int wb = c_a * 9 + dx;
+                            const float w0 = cached_w ? ssum[wb] : wf[wo + wb];
+                            const float w1 = cached_w ? ssum[wb + 3] : wf[wo + wb + 3];
+                            const float w2 = cached_w ? ssum[wb + 6] : wf[wo + wb + 6];
+                            a[2 * j] += h0.x * w0 + h1.x * w1 + h2.x * w2;
+                        }
+                        if (2 * j + 1 < nc) {
+                            const int wb = c_b * 9 + dx;
+                            const float w0 = cached_w ? ssum[wb] : wf[wo + wb];
+                            const float w1 = cached_w ? ssum[wb + 3] : wf[wo + wb + 3];
+                            const float w2 = cached_w ? ssum[wb + 6] : wf[wo + wb + 6];
+                            a[2 * j + 1] += h0.y * w0 + h1.y * w1 + h2.y * w2;
+                        }
+                    }
+                }
+                uvec4 muq = uvec4(0);
+                if (vmu) muq = arv[(MU.base + uint(y * W + x) * uint(MU.stride) + uint(MU.off + c0)) >> 3];
+                [[unroll]] for (int j = 0; j < 8; j++) {
+                    if (ge != 0) a[j] = gelu(a[j]);
+                    if (!MU.none && j < nc) {
+                        const float mv = vmu ? unpackHalf2x16(muq[j >> 1])[j & 1] : ld(MU, uint(y * W + x), c0 + j);
+                        a[j] *= mv;
+                    }
+                    if (j < nc) part8[j] += a[j];
+                }
+                if (vo) st8(O, uint(y * W + x), c0, a);
+                else [[unroll]] for (int j = 0; j < 8; j++)
+                    if (j < nc) st(O, uint(y * W + x), c0 + j, a[j]);
+                [[unroll]] for (int dx = 0; dx < 3; dx++) {
+                    r[0][dx] = r[1][dx];
+                    r[1][dx] = r[2][dx];
+                }
+            }
+        } else {
+            for (int y = y0; y < min(H, y0 + 8); y++) {
+                float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (int ry = 0; ry < 3; ry++) {
+                    const int yy = y + ry - 1;
+                    if (yy < 0 || yy >= H) continue;
+                    for (int dx = 0; dx < 3; dx++) {
+                        const int xx = x + dx - 1;
+                        if (xx < 0 || xx >= W) continue;
+                        const int k = ry * 3 + dx;
+                        [[unroll]] for (int j = 0; j < 8; j++)
+                            if (j < nc) a[j] += ld(I, uint(yy * W + xx), c0 + j) * wf[wo + (c0 + j) * 9 + k];
+                    }
+                }
+                [[unroll]] for (int j = 0; j < 8; j++) {
+                    if (bo >= 0 && j < nc) a[j] += wf[bo + c0 + j];
+                    if (ge != 0) a[j] = gelu(a[j]);
+                    if (!MU.none && j < nc) a[j] *= ld(MU, uint(y * W + x), c0 + j);
+                    if (j < nc) part8[j] += a[j];
+                }
+                if (vo) st8(O, uint(y * W + x), c0, a);
+                else [[unroll]] for (int j = 0; j < 8; j++)
+                    if (j < nc) st(O, uint(y * W + x), c0 + j, a[j]);
+            }
+        }
+    }
+    if (so >= 0) {
+        if (cached_w) barrier();  // ssum is no longer read as weights
+        [[unroll]] for (int j = 0; j < 8; j++) ssum[lid * 8 + j] = part8[j];
+        barrier();
+        if (lid < G) {
+            float t8[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for (int k = 0; k < NP; k++) [[unroll]] for (int j = 0; j < 8; j++) t8[j] += ssum[(k * G + lid) * 8 + j];
+            [[unroll]] for (int j = 0; j < 8; j++)
+                if (lid * 8 + j < C) part[so + wgi * C + lid * 8 + j] = t8[j];
+        }
+    }
+#else
     if (live) {
         const int x = pidx % W, y0 = (pidx / W) * 8;
         float wt[9][8];
@@ -353,6 +522,7 @@ void main()
                 if (lid * 8 + j < C) part[so + wgi * C + lid * 8 + j] = t8[j];
         }
     }
+#endif
 #elif PASS == 4
     // 16 C, 17 groups, 18 partials (part), 19 out (arena floats)
     const int c = int(gl_GlobalInvocationID.x), C = prm(16), ng = prm(17), po = prm(18), oo = prm(19);
@@ -401,6 +571,143 @@ void main()
     TOKPIX(tid, qp);
     const int qy = tid / ww, qx = tid % ww;
     const int qreg = msk != 0 ? SWIN_RID(wy * wh_ + qy, Hp, wh_, sy) * 3 + SWIN_RID(wx * ww + qx, Wp, ww, sx) : 0;
+#if AMD_OPT
+    // Keep q, sk, sv in fp16 (half the VGPRs and LDS) and process keys in 8-key sub-blocks with
+    // non-unrolled outer loops: eliminates 144 B/thread scratch spill and shrinks code from 61 KB.
+    f16vec4 q4[8];
+    vec4 o4[8];
+    [[unroll]] for (int d4 = 0; d4 < 8; d4++) {
+        f16vec4 v = f16vec4(0.0);
+        if (tid < T && qp >= 0) {
+            const uint rowq = QKV.base + uint(qp) * uint(QKV.stride) + uint(QKV.off + qo + h * hd + d4 * 4);
+            if (!QKV.f32 && ((rowq & 1u) == 0u)) {
+                if (d4 * 4 < hd) {
+                    const f16vec2 p0 = unpackFloat2x16(aru[rowq >> 1]);
+                    v.x = p0.x;
+                    v.y = p0.y;
+                }
+                if (d4 * 4 + 2 < hd) {
+                    const f16vec2 p1 = unpackFloat2x16(aru[(rowq + 2u) >> 1]);
+                    v.z = p1.x;
+                    v.w = p1.y;
+                }
+            } else {
+                [[unroll]] for (int e = 0; e < 4; e++)
+                    v[e] = d4 * 4 + e < hd ? float16_t(ld(QKV, uint(qp), qo + h * hd + d4 * 4 + e)) : float16_t(0.0);
+            }
+        }
+        q4[d4] = v;
+        o4[d4] = vec4(0.0);
+    }
+    float mrow = -1e30, lrow = 0.0;
+    for (int kb = 0; kb < Tk; kb += 32) {
+        barrier();
+        [[unroll]] for (int r = 0; r < 4; r++) {
+            const int i = lid + r * 64, kt = kb + (i >> 3), d4 = i & 7;
+            int kp = -1;
+            if (kt < Tk) {
+                if (kwh > 0) {
+                    const int y_ = wy * wh_ - kpad + kt / kw, x_ = wx * ww - kpad + kt % kw;
+                    if (y_ >= 0 && y_ < H && x_ >= 0 && x_ < W) kp = y_ * W + x_;
+                } else {
+                    TOKPIX(kt, kp);
+                }
+            }
+            f16vec4 kv = f16vec4(0.0), vv = f16vec4(0.0);
+            if (kp >= 0) {
+                const uint rowk = QKV.base + uint(kp) * uint(QKV.stride) + uint(QKV.off + ko + h * hd + d4 * 4);
+                const uint rowv = QKV.base + uint(kp) * uint(QKV.stride) + uint(QKV.off + vo + h * hd + d4 * 4);
+                if (!QKV.f32 && ((rowk & 1u) == 0u) && ((rowv & 1u) == 0u)) {
+                    if (d4 * 4 < hd) {
+                        const f16vec2 ak = unpackFloat2x16(aru[rowk >> 1]), av = unpackFloat2x16(aru[rowv >> 1]);
+                        kv.x = ak.x;
+                        kv.y = ak.y;
+                        vv.x = av.x;
+                        vv.y = av.y;
+                    }
+                    if (d4 * 4 + 2 < hd) {
+                        const f16vec2 bk = unpackFloat2x16(aru[(rowk + 2u) >> 1]), bv = unpackFloat2x16(aru[(rowv + 2u) >> 1]);
+                        kv.z = bk.x;
+                        kv.w = bk.y;
+                        vv.z = bv.x;
+                        vv.w = bv.y;
+                    }
+                } else {
+                    [[unroll]] for (int e = 0; e < 4; e++) {
+                        if (d4 * 4 + e < hd) {
+                            kv[e] = float16_t(ld(QKV, uint(kp), ko + h * hd + d4 * 4 + e));
+                            vv[e] = float16_t(ld(QKV, uint(kp), vo + h * hd + d4 * 4 + e));
+                        }
+                    }
+                }
+            }
+            sk[i >> 3][d4] = kv;
+            sv[i >> 3][d4] = vv;
+        }
+        barrier();
+        if (tid >= T) continue;
+        const int nk = min(32, Tk - kb);
+        [[dont_unroll]] for (int jb = 0; jb < nk; jb += 8) {
+            const int nj = min(8, nk - jb);
+            float s[8];
+            float mx = mrow;
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                const int jj = jb + j;
+                float v = -1e30;
+                if (j < nj) {
+                    v = 0.0;
+                    [[unroll]] for (int d4 = 0; d4 < 8; d4++) v += dot(vec4(q4[d4]), vec4(sk[jj][d4]));
+                    v *= scale;
+                    const int cc = kb + jj;
+                    if (rto >= 0) {
+                        const int ky = cc / kw - (kwh > 0 ? kpad : 0), kx = cc % kw - (kwh > 0 ? kpad : 0);
+                        v += wf[rto + h * rtn + (ky - qy + roy) * rtw + (kx - qx + rox)];
+                    } else if (bo >= 0) {
+                        v += wf[bo + (h * T + tid) * Tk + cc];
+                    }
+                    if (msk != 0 && SWIN_RID(wy * wh_ + cc / ww, Hp, wh_, sy) * 3 + SWIN_RID(wx * ww + cc % ww, Wp, ww, sx) != qreg)
+                        v -= 100.0;
+                }
+                s[j] = v;
+                mx = max(mx, v);
+            }
+            const float al = exp(mrow - mx);
+            mrow = mx;
+            float ls = 0.0;
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                s[j] = j < nj ? exp(s[j] - mx) : 0.0;
+                ls += s[j];
+            }
+            lrow = lrow * al + ls;
+            [[unroll]] for (int d4 = 0; d4 < 8; d4++) o4[d4] *= al;
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                if (j < nj) {
+                    const float pj = float(float16_t(s[j]));
+                    const int jj = jb + j;
+                    [[unroll]] for (int d4 = 0; d4 < 8; d4++) o4[d4] += pj * vec4(sv[jj][d4]);
+                }
+            }
+        }
+    }
+    if (tid < T && qp >= 0) {
+        const float inv = 1.0 / lrow;
+        // Static indexing of o4[8] so LLPC keeps o4 in VGPRs instead of spilling 144 B to scratch!
+        if (!O.f32 && ((O.base + uint(O.off + h * hd)) & 1u) == 0u && (O.stride & 1) == 0 && (hd & 1) == 0) {
+            const uint rowo = O.base + uint(qp) * uint(O.stride) + uint(O.off + h * hd);
+            [[unroll]] for (int d4 = 0; d4 < 8; d4++) {
+                const vec4 ov = o4[d4] * inv;
+                if (d4 * 4 < hd) aru[(rowo + uint(d4 * 4)) >> 1] = packFloat2x16(f16vec2(ov.x, ov.y));
+                if (d4 * 4 + 2 < hd) aru[(rowo + uint(d4 * 4 + 2)) >> 1] = packFloat2x16(f16vec2(ov.z, ov.w));
+            }
+        } else {
+            [[unroll]] for (int d4 = 0; d4 < 8; d4++) {
+                const vec4 ov = o4[d4] * inv;
+                [[unroll]] for (int e = 0; e < 4; e++)
+                    if (d4 * 4 + e < hd) st(O, uint(qp), h * hd + d4 * 4 + e, ov[e]);
+            }
+        }
+    }
+#else
     // q, the output and the shared k / v rows as vec4s (8 of them: hd <= 32, zero beyond)
     vec4 q4[8], o4[8];
     [[unroll]] for (int d4 = 0; d4 < 8; d4++) {
@@ -484,6 +791,7 @@ void main()
         const float inv = 1.0 / lrow;
         for (int d = 0; d < hd; d++) st(O, uint(qp), h * hd + d, o4[d / 4][d % 4] * inv);
     }
+#endif
 #elif PASS == 6
     // 16 M, 17 heads, 18 hd, 19 qo, 20 ko, 21 tokens per chunk, 22 partials (part, [chunks][S]),
     // S = heads*hd*hd + 2*heads*hd; m0 qkv. One workgroup per (chunk, head): gram [hd][hd] of the head,
@@ -497,6 +805,43 @@ void main()
     float g4[4] = float[4](0.0, 0.0, 0.0, 0.0), nq = 0.0, nk = 0.0;
     for (int tb = t0; tb < t1; tb += 64) {
         barrier();
+#if AMD_OPT
+        if (!QKV.f32 && ((QKV.base + uint(QKV.off + qo + h * hd)) & 1u) == 0u &&
+            ((QKV.base + uint(QKV.off + ko + h * hd)) & 1u) == 0u && (QKV.stride & 1) == 0 && (hd & 1) == 0) {
+            [[unroll]] for (int i = tid; i < 64 * 16; i += 256) {
+                const int rr = i >> 4, d = (i & 15) << 1, tt = tb + rr;
+                vec2 q2 = vec2(0.0), k2 = vec2(0.0);
+                if (tt < t1 && d < hd) {
+                    const uint rowq = QKV.base + uint(tt) * uint(QKV.stride) + uint(QKV.off + qo + h * hd + d);
+                    const uint rowk = QKV.base + uint(tt) * uint(QKV.stride) + uint(QKV.off + ko + h * hd + d);
+                    q2 = unpackHalf2x16(aru[rowq >> 1]);
+                    k2 = unpackHalf2x16(aru[rowk >> 1]);
+                }
+                sq[rr][d] = q2.x;
+                sq[rr][d + 1] = q2.y;
+                skk[rr][d] = k2.x;
+                skk[rr][d + 1] = k2.y;
+            }
+        } else {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int tt = tb + (i >> 5), d = i & 31;
+                const bool ok = tt < t1 && d < hd;
+                sq[i >> 5][d] = ok ? ld(QKV, uint(tt), qo + h * hd + d) : 0.0;
+                skk[i >> 5][d] = ok ? ld(QKV, uint(tt), ko + h * hd + d) : 0.0;
+            }
+        }
+        barrier();
+        [[unroll]] for (int r = 0; r < 4; r++) {
+            const int idx = tid + r * 256;
+            if (idx >= hd * hd) continue;
+            const int d = idx / hd, e = idx - d * hd;
+            float acc = g4[r];
+            for (int k = 0; k < 64; k += 4)
+                acc += sq[k][d] * skk[k][e] + sq[k + 1][d] * skk[k + 1][e] +
+                       sq[k + 2][d] * skk[k + 2][e] + sq[k + 3][d] * skk[k + 3][e];
+            g4[r] = acc;
+        }
+#else
         for (int i = tid; i < 64 * 32; i += 256) {
             const int tt = tb + i / 32, d = i % 32;
             const bool ok = tt < t1 && d < hd;
@@ -510,6 +855,7 @@ void main()
             const int d = idx / hd, e = idx % hd;
             for (int k = 0; k < 64; k++) g4[r] += sq[k][d] * skk[k][e];
         }
+#endif
         if (tid < hd)
             for (int k = 0; k < 64; k++) nq += sq[k][tid] * sq[k][tid];
         else if (tid >= 128 && tid - 128 < hd)
@@ -556,7 +902,11 @@ void main()
     const int k = i / C, n = i % C, h = k / hd, e = k % hd;
     float s = 0.0;
     for (int d = 0; d < hd; d++) s += part[ao + (h * hd + d) * hd + e] * wf[wpo + (h * hd + d) * C + n];
+#if COLB
+    wh[oo + n * np_ + k] = float16_t(s);
+#else
     wh[oo + k * np_ + n] = float16_t(s);
+#endif
 #elif PASS == 10
     // 16 sums (arena floats), 17 M, 18 C, 19 r, 20 w1 (wf [r][C]), 21 w2 (wf [C][r]), 22 cm out (arena
     // floats), 23 cpad, 24 b1 (wf, < 0 none), 25 b2 (wf, < 0 none), 26 act (0 GELU, 1 ReLU), 27 the mean's

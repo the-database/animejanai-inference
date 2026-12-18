@@ -144,7 +144,8 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
     // norm: a step reading the normalized model input, whose mean and scale follow the bias
     auto upload_conv = [&](const PlanWeights &pw, int cin_pad, int cout_pad, VkBuffer *w, VkBuffer *bias, VkBuffer *slope,
                            const PlanStep *norm = nullptr) -> bool {
-        if (!upload(pack_weights(fam, pw.w.data(), pw.taps, pw.cin, cin_pad, pw.cout, cout_pad), w)) return false;
+        if (!upload(pack_weights(fam, pw.w.data(), pw.taps, pw.cin, cin_pad, pw.cout, cout_pad, dev.info().cm16_col_b), w))
+            return false;
         std::vector<uint16_t> bv = pack_vector(pw.bias.data(), pw.cout, cout_pad);
         if (norm) {
             bv.resize((size_t)cout_pad + 8, 0);
@@ -363,6 +364,57 @@ bool Executor::run(int w, int h, std::string *why) const
     if (!dev_.submit_wait(cb, why)) return false;
     if (!ok && why) *why = "unsupported input size";
     return ok;
+}
+
+std::string Executor::profile() const
+{
+    const double tick_ns = dev_.info().timestamp_ns;
+    if (tick_ns <= 0 || steps_.empty()) return {};
+    const uint32_t n = (uint32_t)steps_.size();
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = n + 1;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(dev_.device(), &qpi, nullptr, &qp) != VK_SUCCESS) return {};
+    std::string why;
+    // warm up first so GPU clocks are boosted
+    {
+        VkCommandBuffer cb = dev_.begin();
+        for (int k = 0; k < 5; k++) record(cb, in_w(), in_h());
+        dev_.submit_wait(cb, &why);
+    }
+    VkCommandBuffer cb = dev_.begin();
+    vkCmdResetQueryPool(cb, qp, 0, n + 1);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+    for (uint32_t i = 0; i < n; i++) {
+        record_step(cb, steps_[i], steps_[i].variant, W_, H_);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, i + 1);
+    }
+    std::string out;
+    if (dev_.submit_wait(cb, &why)) {
+        std::vector<uint64_t> ts(n + 1, 0);
+        vkGetQueryPoolResults(dev_.device(), qp, 0, n + 1, ts.size() * 8, ts.data(), 8,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        std::map<std::string, std::pair<int, double>> by_mod;
+        double total = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const double ms = (double)(ts[i + 1] - ts[i]) * tick_ns * 1e-6;
+            total += ms;
+            auto &e = by_mod[steps_[i].disp[steps_[i].variant].module];
+            e.first++;
+            e.second += ms;
+        }
+        char buf[192];
+        for (const auto &kv : by_mod) {
+            std::snprintf(buf, sizeof buf, "  %-42s x%2d  %7.3f ms (%5.3f each)\n", kv.first.c_str(), kv.second.first,
+                          kv.second.second, kv.second.second / kv.second.first);
+            out += buf;
+        }
+        std::snprintf(buf, sizeof buf, "  total %.3f ms\n", total);
+        out += buf;
+    }
+    vkDestroyQueryPool(dev_.device(), qp, nullptr);
+    return out;
 }
 
 }  // namespace ajivk
