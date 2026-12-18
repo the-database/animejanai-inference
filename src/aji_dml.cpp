@@ -259,7 +259,8 @@ struct aji_ctx {
     int pre_key[4] = {0}, post_key[4] = {0};
     ComPtr<ID3D12Resource> in_y, in_uv, out_y, out_uv;  // plane staging
     uint32_t in_pitch = 0, out_pitch = 0;
-    int stage_key[4] = {0};     // in format, out format, in dims valid for staging
+    int in_stage_key[3] = {0};   // in format, in dims valid for in_y / in_uv
+    int out_stage_key[3] = {0};  // out format, out dims valid for out_y / out_uv
     // the caller's frame size for packed RGB frames (aji_configure_any pads odd
     // sizes to the even in_w x in_h and crops back to user_out_*)
     int user_in_w = 0, user_in_h = 0, user_out_w = 0, user_out_h = 0;
@@ -1307,7 +1308,8 @@ void chain_teardown(aji_ctx *c)
     c->in_uv.Reset();
     c->out_y.Reset();
     c->out_uv.Reset();
-    memset(c->stage_key, 0, sizeof(c->stage_key));
+    memset(c->in_stage_key, 0, sizeof(c->in_stage_key));
+    memset(c->out_stage_key, 0, sizeof(c->out_stage_key));
     c->pre_resize_plan.reset();
     c->pr_pre_plan.reset();
     c->pr_post_plan.reset();
@@ -2753,8 +2755,12 @@ static int check_in_frame(aji_ctx *c, const aji_frame *in)
 
 static int check_out_frame(aji_ctx *c, const aji_frame *out, int in_format)
 {
-    // the post path assumes out format == in format
-    if (out->format != in_format) {
+    // allow NV12 <-> P010 conversion on the GPU (e.g. 8-bit D3D11VA decode into
+    // 10-bit P010 AMF encode without a CPU readback or swscale pass)
+    const bool yuv_pair =
+        (in_format == AJI_FMT_NV12 || in_format == AJI_FMT_P010) &&
+        (out->format == AJI_FMT_NV12 || out->format == AJI_FMT_P010);
+    if (out->format != in_format && !yuv_pair) {
         c->set_error("output format must match input");
         return AJI_ERR_FORMAT;
     }
@@ -2791,23 +2797,19 @@ static int check_packed_frames(aji_ctx *c, const aji_frame *in, const aji_frame 
 static int run_pre(aji_ctx *c, const aji_frame *in)
 {
     // RGB10 round-trips as a single 4-byte packed plane (no chroma, no
-    // matrix); NV12 luma is 1 byte, P010 2. out == in format.
+    // matrix); NV12 luma is 1 byte, P010 2.
     const bool packed = aji_format_is_packed_rgb(in->format);
     const bool in_rgb = in->format == AJI_FMT_RGB10A2 || packed;  // one 4-byte plane
     const int bpp = in_rgb ? 4 : (in->format == AJI_FMT_P010 ? 2 : 1);
     const aji_csp csp = packed ? aji_csp{}
                                : aji_resample::make_csp(in->format, in->matrix, in->range);
-    // packed frames are the caller's size (odd sizes padded on the GPU)
-    const int out_fw = packed ? c->user_out_w : c->out_w;
-    const int out_fh = packed ? c->user_out_h : c->out_h;
 
-    // (re)build staging + plans on format/dim changes
-    const int skey[4] = {in->format, out_fw, in->width, in->height};
-    if (memcmp(skey, c->stage_key, sizeof(skey)) != 0) {
-        if (c->stage_key[0])  // frames still queued may use the old buffers
+    // (re)build input staging + pre plan on format/dim changes
+    const int iskey[3] = {in->format, in->width, in->height};
+    if (memcmp(iskey, c->in_stage_key, sizeof(iskey)) != 0) {
+        if (c->in_stage_key[0])  // frames still queued may use the old buffers
             drain_queue(c, 10000);
         c->in_pitch = align256((uint32_t)(in->width * bpp));
-        c->out_pitch = align256((uint32_t)(out_fw * bpp));
         c->in_y = make_buffer(c->dev.Get(),
                               (uint64_t)c->in_pitch * in->height, false);
         // RGB input is a single packed plane; no chroma plane buffer.
@@ -2815,17 +2817,11 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
                           : make_buffer(c->dev.Get(),
                                         (uint64_t)c->in_pitch * (in->height / 2),
                                         false);
-        c->out_y = make_buffer(c->dev.Get(),
-                               (uint64_t)c->out_pitch * out_fh, false);
-        c->out_uv = in_rgb ? nullptr
-                           : make_buffer(c->dev.Get(),
-                                         (uint64_t)c->out_pitch * (c->out_h / 2),
-                                         false);
-        if (!c->in_y || !c->out_y || (!in_rgb && (!c->in_uv || !c->out_uv))) {
-            c->set_error("plane staging allocation failed");
+        if (!c->in_y || (!in_rgb && !c->in_uv)) {
+            c->set_error("input plane staging allocation failed");
             return AJI_ERR;
         }
-        memcpy(c->stage_key, skey, sizeof(skey));
+        memcpy(c->in_stage_key, iskey, sizeof(iskey));
     }
     const int pkey[4] = {in->format, in->width, in->height, in->siting};
     if (!c->pre_plan || memcmp(pkey, c->pre_key, sizeof(pkey)) != 0) {
@@ -2836,17 +2832,6 @@ static int run_pre(aji_ctx *c, const aji_frame *in)
             return AJI_ERR;
         }
         memcpy(c->pre_key, pkey, sizeof(pkey));
-    }
-    // the reference pipeline's final 4:2:0 subsample is always LEFT-sited
-    const int qkey[4] = {in->format, c->out_w, c->out_h, AJI_SITING_LEFT};
-    if (!c->post_plan || memcmp(qkey, c->post_key, sizeof(qkey)) != 0) {
-        c->post_plan = post_plan_create(c, in->format, c->out_w, c->out_h,
-                                        AJI_SITING_LEFT, AJI_FILTER_SPLINE36);
-        if (!c->post_plan) {
-            c->set_error("post plan allocation failed");
-            return AJI_ERR;
-        }
-        memcpy(c->post_key, qkey, sizeof(qkey));
     }
 
     ID3D12Resource *in_tex = open_shared(c, in->plane[0]);
@@ -2971,6 +2956,37 @@ static int run_post(aji_ctx *c, int format, int matrix, int range, int cur,
 {
     const bool packed = aji_format_is_packed_rgb(format);
     const bool in_rgb = format == AJI_FMT_RGB10A2 || packed;
+    const int out_bpp = in_rgb ? 4 : (format == AJI_FMT_P010 ? 2 : 1);
+    const int out_fw = packed ? c->user_out_w : c->out_w;
+    const int out_fh = packed ? c->user_out_h : c->out_h;
+    const int oskey[3] = {format, out_fw, out_fh};
+    if (memcmp(oskey, c->out_stage_key, sizeof(oskey)) != 0) {
+        if (c->out_stage_key[0])
+            drain_queue(c, 10000);
+        c->out_pitch = align256((uint32_t)(out_fw * out_bpp));
+        c->out_y = make_buffer(c->dev.Get(),
+                               (uint64_t)c->out_pitch * out_fh, false);
+        c->out_uv = in_rgb ? nullptr
+                           : make_buffer(c->dev.Get(),
+                                         (uint64_t)c->out_pitch * (c->out_h / 2),
+                                         false);
+        if (!c->out_y || (!in_rgb && !c->out_uv)) {
+            c->set_error("output plane staging allocation failed");
+            return AJI_ERR;
+        }
+        memcpy(c->out_stage_key, oskey, sizeof(oskey));
+    }
+    // the reference pipeline's final 4:2:0 subsample is always LEFT-sited
+    const int qkey[4] = {format, c->out_w, c->out_h, AJI_SITING_LEFT};
+    if (!c->post_plan || memcmp(qkey, c->post_key, sizeof(qkey)) != 0) {
+        c->post_plan = post_plan_create(c, format, c->out_w, c->out_h,
+                                        AJI_SITING_LEFT, AJI_FILTER_SPLINE36);
+        if (!c->post_plan) {
+            c->set_error("post plan allocation failed");
+            return AJI_ERR;
+        }
+        memcpy(c->post_key, qkey, sizeof(qkey));
+    }
     const aji_csp csp = packed ? aji_csp{} : aji_resample::make_csp(format, matrix, range);
     ID3D12Resource *out_tex = open_shared(c, out->plane[0]);
     if (!out_tex)
@@ -3088,7 +3104,7 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     if (err == AJI_OK)
         err = run_steps(c, 0, c->steps.size(), &cur);
     if (err == AJI_OK)
-        err = run_post(c, packed ? out->format : in->format, in->matrix, in->range, cur, out);
+        err = run_post(c, out->format, in->matrix, in->range, cur, out);
     // No CPU wait: the guard queues this frame's end-of-frame marker and
     // the caller synchronizes through the ticket API.
     return err;
@@ -3466,7 +3482,7 @@ extern "C" AJI_EXPORT int aji_infer_seq(aji_ctx *c, uint64_t seq,
     if (err == AJI_OK)
         err = run_steps(c, T.step_idx + 1, c->steps.size(), &cur);
     if (err == AJI_OK)
-        err = run_post(c, T.format[cslot], T.matrix[cslot], T.range[cslot],
+        err = run_post(c, out->format, T.matrix[cslot], T.range[cslot],
                        cur, out);
     return err;
 }

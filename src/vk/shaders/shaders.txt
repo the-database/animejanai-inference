@@ -1009,3 +1009,12 @@ tfm_ln_amd        tfm.comp  PASS=2 AMD_OPT=1
 tfm_dw_amd        tfm.comp  PASS=3 AMD_OPT=1
 tfm_winattn_amd   tfm.comp  PASS=5 AMD_OPT=1
 tfm_chanstats_amd tfm.comp  PASS=6 AMD_OPT=1
+
+# AMD RDNA3/4 16-row (TH=16, 25.9 KiB LDS) tile for 32-channel body convs (halves vertical halo over-read)
+c3_cm16_i32_o32_n0a0g0o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=0 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a1g0o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=1 GATE=0 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a2g0o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=2 GATE=0 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a3g0o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=3 GATE=0 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a0g1o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=1 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a0g2o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=2 OUT=0 WARPS=8 WR=2 COLB=1
+c3_cm16_i32_o32_n0a0g3o0_cb_w8r2  conv3x3_cm16.comp  CINP=32 COUTP=32 IN=0 ACT=0 GATE=3 OUT=0 WARPS=8 WR=2 COLB=1

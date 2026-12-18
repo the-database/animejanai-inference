@@ -14,10 +14,11 @@ bool fail(std::string *why, const std::string &m)
 }
 
 // cm16 tiles: (subgroups, rows per subgroup); sg16 tiles: rows (one per subgroup).
-// AMD RDNA3/4 reports 32 KiB max shared memory (TH=8 fits every channel width) and uses
-// column-major B loads (kCmCbTile).
+// AMD RDNA3/4 reports 32 KiB max shared memory (TH=8 fits every channel width; 32-channel body
+// convs also fit TH=16 w8r2 in 25.9 KiB to halve vertical halo over-read) and uses column-major B.
 const int kCmTile[kConvVariants][2] = {{8, 2}, {4, 4}};
 const int kCmCbTile[kConvVariants][2] = {{4, 2}, {8, 1}};
+const int kCmCb32Tile[kConvVariants][2] = {{4, 2}, {8, 2}};
 const int kSgRows[kConvVariants] = {8, 4};
 
 // Shared memory of a conv3x3 module (conv_common.glsl): max(halo, staging + extra).
@@ -56,7 +57,9 @@ bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std:
     switch (dev.family()) {
     case Family::CM16: {
         const bool cb = dev.info().cm16_col_b;
-        const int warps = (cb ? kCmCbTile : kCmTile)[v][0], wr = (cb ? kCmCbTile : kCmTile)[v][1];
+        const bool cb32 = cb && k.cinp == 32 && k.coutp == 32 && k.in == 0 && k.out == 0;
+        const auto &tbl = cb32 ? kCmCb32Tile : (cb ? kCmCbTile : kCmTile);
+        const int warps = tbl[v][0], wr = tbl[v][1];
         d->module = "c3_cm16" + ops + (cb ? "_cb_w" : "_w") + std::to_string(warps) + "r" + std::to_string(wr);
         d->subgroup = 32;
         d->local_size = (uint32_t)warps * d->subgroup;
