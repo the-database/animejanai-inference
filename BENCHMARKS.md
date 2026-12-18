@@ -409,3 +409,68 @@ Notes:
 | rife-4.26 | 15.72 | 63.6 | 561 | 13.82 | 72.4 | 1597 | 2.02 | 495.7 | 390 |
 | rife-4.26-heavy | 18.01 | 55.5 | 752 | 23.83 | 42.0 | 2622 | 2.57 | 389.0 | 584 |
 | rife-4.22-lite | 16.28 | 61.4 | 558 | 11.73 | 85.3 | 1595 | 2.01 | 498.4 | 388 |
+
+## AMD Radeon RX 9070 XT (Vulkan cm16 — RDNA4 tuning, 2026-12-18)
+
+Same RX 9070 XT (RDNA4, `1002:7550`, stock Adrenalin clocks, 16 GiB VRAM), Windows 11 Pro (build
+26300), Adrenalin 26.12.1 (`32.0.32031.5009`, Vulkan 1.4.367, LLPC). Video path
+(`bench/release_bench.py --backend vulkan`), NV12 in/out, median of 3 fresh processes per case with
+fresh `.variants`/`.vkcache`, next to the `plain` baseline above, DirectML on the same GPU, and the
+RTX 5090 CUDA-native reference. Recorded in `bench/baseline-rx9070xt-vulkan.json` (`rdna4-cm16`).
+
+What changed (all gated to AMD `0x1002` hardware-WMMA GPUs via `DeviceInfo::cm16_col_b` in
+`src/vk/device.cpp`; RDNA2 stays on `plain` and non-AMD shaders/defaults are untouched):
+- Enabled `cm16` by default on AMD RDNA3/4 (`bf16` cooperative matrix or RADV), with column-major
+  B weight packing (`[taps][COUTP][CINP]`) for coalesced `buffer_load_b64` WMMA loads and 32 KiB
+  shared-memory tile variants (`cb_w4r2`, `cb_w8r1`).
+- `conv3x3_cm16` / `concat1x1_cm16`: batched halo loads, unrolled horizontal taps, subgroup-local
+  coalesced writer and gate epilogue (128-bit residual loads, zero 2nd barrier), single-source
+  subgroup staging in `concat1x1_cm16` (4× less LDS, zero workgroup barriers, 8 warps).
+- `gconv_cm16`: full-rate `fp32` WMMA accumulation (cast to fp16 on store, zero extra LDS — cuts
+  `aji_vk_gconv_test` max error 18× from 0.0160 to 0.0009), power-of-2 shift/mask + 4× batched halo
+  loads, subgroup-local coalesced writer with 128-bit bias loads.
+- `vk/tnet` (`FDAT`, `HAT-L`, `DAT-2`): 8-warp `KC=64` column-major `tfm_gemm_cm16_cb` +
+  `tfm_chanfold_cb`, zero-scratch `tfm_dw_amd` (304→0 B scratch) and `tfm_winattn_amd` (144→0 B
+  scratch, 61→25 KB code), wave32 vectorized `tfm_ln_amd` (0 B LDS), vectorized `tfm_chanstats_amd`.
+
+640x480 input (run-to-run spread 0.1–4.9%, RIFE 6–11% at ~1.3 ms):
+
+| case | VK plain ms | VK cm16 ms | fps | speedup | MB | DirectML ms | vs DML | 5090 CUDA ms |
+|---|---|---|---|---|---|---|---|---|
+| span-hd-balanced | 10.27 | 1.61 | 619.3 | 6.38x | 146 | 2.03 | 1.26x | 0.66 |
+| span-hd-performance | 4.25 | 0.78 | 1278.3 | 5.45x | 127 | 1.00 | 1.28x | 0.32 |
+| compact-sd | 25.07 | 3.82 | 261.6 | 6.56x | 162 | 5.00 | 1.31x | 1.54 |
+| span-s-2x | 16.49 | 3.01 | 332.0 | 5.48x | 253 | 5.65 | 1.88x | 1.49 |
+| esrgan-2x | 200.44 | 36.49 | 27.4 | 5.49x | 412 | 31.17 | 0.85x | 15.59 |
+| esrgan-4x | 715.77 | 144.25 | 6.9 | 4.96x | 1436 | 145.67 | 1.01x | 60.95 |
+| fdat-m-2x | 118.68 | 37.68 | 26.5 | 3.15x | 467 | 98.16 | 2.60x | 11.56 |
+| fdat-m-4x | 441.46 | 152.60 | 6.6 | 2.89x | 1612 | 588.15 | 3.85x | 47.78 |
+| fdat-xl-4x | 2301.40 | 731.32 | 1.4 | 3.15x | 2330 | 2784.11 | 3.81x | 227.81 |
+| hat-l-4x | 4828.74 | 1254.44 | 0.8 | 3.85x | 1618 | - | - | 305.93 |
+| dat2-4x | 1567.16 | 520.56 | 1.9 | 3.01x | 2141 | - | - | 144.67 |
+| temporalfix-s3 | 8.15 | 3.83 | 261.1 | 2.13x | 211 | 4.36 | 1.14x | 0.63 |
+| rife-4.26 | 6.24 | 1.29 | 777.3 | 4.84x | 125 | 2.51 | 1.95x | 0.68 |
+| rife-4.26-heavy | 6.67 | 1.62 | 616.5 | 4.12x | 155 | 4.18 | 2.58x | 0.81 |
+| rife-4.22-lite | 5.90 | 1.26 | 795.4 | 4.68x | 123 | 2.13 | 1.69x | 0.63 |
+
+1920x1080 input (run-to-run spread 0.2–4.9%):
+
+| case | VK plain ms | VK cm16 ms | fps | speedup | MB | DirectML ms | vs DML | 5090 CUDA ms |
+|---|---|---|---|---|---|---|---|---|
+| span-hd-balanced | 69.60 | 10.35 | 96.6 | 6.72x | 739 | 17.45 | 1.69x | 4.75 |
+| span-hd-performance | 27.74 | 5.07 | 197.2 | 5.47x | 639 | 9.06 | 1.79x | 2.20 |
+| compact-sd | 173.87 | 25.16 | 39.7 | 6.91x | 862 | 36.45 | 1.45x | 12.12 |
+| span-s-2x | 115.37 | 20.07 | 49.8 | 5.75x | 1492 | 47.80 | 2.38x | 11.74 |
+| esrgan-2x | 1214.83 | 246.69 | 4.1 | 4.92x | 2408 | 279.49 | 1.13x | 109.85 |
+| esrgan-4x | 5027.51 | 946.07 | 1.1 | 5.31x | 9313 | 1105.10 | 1.17x | 442.58 |
+| fdat-m-2x | 789.92 | 256.16 | 3.9 | 3.08x | 2694 | - | - | 81.49 |
+| temporalfix-s3 | 33.47 | 18.09 | 55.3 | 1.85x | 1169 | 31.16 | 1.72x | 3.23 |
+| rife-4.26 | 15.72 | 4.40 | 227.2 | 3.57x | 560 | 13.82 | 3.14x | 2.02 |
+| rife-4.26-heavy | 18.01 | 5.71 | 175.1 | 3.15x | 752 | 23.83 | 4.17x | 2.57 |
+| rife-4.22-lite | 16.28 | 4.40 | 227.2 | 3.70x | 558 | 11.73 | 2.67x | 2.01 |
+
+Correctness (`aji_vk_conv_test` 118/118, `aji_vk_gconv_test` 34/34 max err <= 0.0010, `aji_image --backend vulkan`
+vs unmodified `plain` & DirectML): lowered models 61.9–65.7 dB (max 0.9–1.5 levels vs fp32 CPU ref),
+FDAT-M 62.5 dB / HAT-L 64.8 dB / DAT-2 64.4 dB (all max 1 level vs `plain`), RIFE 61.6–64.3 dB,
+TemporalFix 64.8 dB (max 2 levels), ESRGAN 45.7 dB vs `plain` (beats `plain` vs DirectML 43.7 dB on
+MangaJaNai halftone screentone). RDNA2 iGPU (`device 1`) stays on `plain` and passes 118/118 + 34/34.
