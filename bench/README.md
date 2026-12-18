@@ -53,6 +53,17 @@ python bench\release_bench.py --candidate build-win-release ... `
     --write-baseline bench\baseline-rtx5090.json --label v0.36.0
 ```
 
+Run on the Windows Vulkan (`aji_vk.dll`) or DirectML (`aji_dml.dll`) backend without CUDA:
+
+```powershell
+python bench\release_bench.py --backend vulkan --candidate build-win-x64-vk --models <model folders>
+python bench\release_bench.py --backend directml --candidate build-win-x64-vk --models <model folders>
+```
+
+Pass `--vk-family cm16|sg16|plain` to force `AJI_VK_FAMILY` on Vulkan, or `--adapter N` to select a
+DXGI adapter. On Vulkan and DirectML, VRAM is the peak process local video memory growth reported
+by `IDXGIAdapter3::QueryVideoMemoryInfo` after warmup and while timing.
+
 Each row prints as soon as its case finishes. The exit code is 1 if any case fails.
 
 ## What it measures

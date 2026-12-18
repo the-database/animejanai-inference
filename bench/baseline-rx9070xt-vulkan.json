@@ -1,0 +1,335 @@
+{
+  "label": "baseline-plain",
+  "date": "2026-12-18",
+  "gpu": {
+    "backend": "vulkan",
+    "os": "Windows 10.0.26300",
+    "name": "AMD Radeon RX 9070 XT",
+    "vendor": "0x1002",
+    "device": "0x7550",
+    "memory": "16191 MiB",
+    "driver": "32.0.32031.5009",
+    "vk_family": "plain",
+    "vulkan_driver": "AMD proprietary driver 26.12.1 (LLPC), Vulkan 1.4.367"
+  },
+  "method": {
+    "runs": 3,
+    "seconds": 3.0,
+    "path": "video (aji_vk), NV12 in",
+    "ms": "median wall time per output frame, batches of frames in flight"
+  },
+  "cases": {
+    "span-hd-balanced@640x480": {
+      "ms": 10.272,
+      "gpu_ms": 10.272,
+      "fps": 97.4,
+      "vram_mb": 144,
+      "spread_pct": 0.46,
+      "runs_ms": [
+        10.228,
+        10.272,
+        10.276
+      ]
+    },
+    "span-hd-performance@640x480": {
+      "ms": 4.25,
+      "gpu_ms": 4.25,
+      "fps": 235.3,
+      "vram_mb": 193,
+      "spread_pct": 1.63,
+      "runs_ms": [
+        4.191,
+        4.26,
+        4.25
+      ]
+    },
+    "compact-sd@640x480": {
+      "ms": 25.07,
+      "gpu_ms": 25.07,
+      "fps": 39.9,
+      "vram_mb": 236,
+      "spread_pct": 3.25,
+      "runs_ms": [
+        24.981,
+        25.795,
+        25.07
+      ]
+    },
+    "span-s-2x@640x480": {
+      "ms": 16.491,
+      "gpu_ms": 16.491,
+      "fps": 60.6,
+      "vram_mb": 317,
+      "spread_pct": 0.34,
+      "runs_ms": [
+        16.491,
+        16.493,
+        16.436
+      ]
+    },
+    "esrgan-2x@640x480": {
+      "ms": 200.441,
+      "gpu_ms": 200.441,
+      "fps": 5.0,
+      "vram_mb": 412,
+      "spread_pct": 2.12,
+      "runs_ms": [
+        197.166,
+        201.426,
+        200.441
+      ]
+    },
+    "esrgan-4x@640x480": {
+      "ms": 715.768,
+      "gpu_ms": 715.768,
+      "fps": 1.4,
+      "vram_mb": 1435,
+      "spread_pct": 3.64,
+      "runs_ms": [
+        710.515,
+        736.59,
+        715.768
+      ]
+    },
+    "fdat-m-2x@640x480": {
+      "ms": 118.678,
+      "gpu_ms": 118.678,
+      "fps": 8.4,
+      "vram_mb": 471,
+      "spread_pct": 2.22,
+      "runs_ms": [
+        117.342,
+        118.678,
+        119.982
+      ]
+    },
+    "fdat-m-4x@640x480": {
+      "ms": 441.462,
+      "gpu_ms": 441.462,
+      "fps": 2.3,
+      "vram_mb": 1616,
+      "spread_pct": 2.14,
+      "runs_ms": [
+        441.462,
+        435.748,
+        445.204
+      ]
+    },
+    "fdat-xl-4x@640x480": {
+      "ms": 2301.403,
+      "gpu_ms": 2301.403,
+      "fps": 0.4,
+      "vram_mb": 2334,
+      "spread_pct": 2.09,
+      "runs_ms": [
+        2254.95,
+        2301.403,
+        2302.99
+      ]
+    },
+    "hat-l-4x@640x480": {
+      "ms": 4828.737,
+      "gpu_ms": 4828.737,
+      "fps": 0.2,
+      "vram_mb": 1636,
+      "spread_pct": 3.46,
+      "runs_ms": [
+        4811.303,
+        4828.737,
+        4978.342
+      ]
+    },
+    "dat2-4x@640x480": {
+      "ms": 1567.165,
+      "gpu_ms": 1567.165,
+      "fps": 0.6,
+      "vram_mb": 2146,
+      "spread_pct": 2.82,
+      "runs_ms": [
+        1606.663,
+        1567.165,
+        1562.414
+      ]
+    },
+    "temporalfix-s3@640x480": {
+      "ms": 8.153,
+      "gpu_ms": 8.153,
+      "fps": 122.7,
+      "vram_mb": 205,
+      "spread_pct": 1.98,
+      "runs_ms": [
+        8.164,
+        8.003,
+        8.153
+      ]
+    },
+    "rife-4.26@640x480": {
+      "ms": 6.244,
+      "gpu_ms": 6.244,
+      "fps": 160.2,
+      "vram_mb": 124,
+      "spread_pct": 0.07,
+      "runs_ms": [
+        6.245,
+        6.241,
+        6.244
+      ]
+    },
+    "rife-4.26-heavy@640x480": {
+      "ms": 6.67,
+      "gpu_ms": 6.67,
+      "fps": 149.9,
+      "vram_mb": 155,
+      "spread_pct": 0.19,
+      "runs_ms": [
+        6.683,
+        6.67,
+        6.67
+      ]
+    },
+    "rife-4.22-lite@640x480": {
+      "ms": 5.903,
+      "gpu_ms": 5.903,
+      "fps": 169.4,
+      "vram_mb": 123,
+      "spread_pct": 0.79,
+      "runs_ms": [
+        5.873,
+        5.903,
+        5.92
+      ]
+    },
+    "span-hd-balanced@1920x1080": {
+      "ms": 69.601,
+      "gpu_ms": 69.601,
+      "fps": 14.4,
+      "vram_mb": 738,
+      "spread_pct": 0.15,
+      "runs_ms": [
+        69.53,
+        69.637,
+        69.601
+      ]
+    },
+    "span-hd-performance@1920x1080": {
+      "ms": 27.736,
+      "gpu_ms": 27.736,
+      "fps": 36.1,
+      "vram_mb": 703,
+      "spread_pct": 0.31,
+      "runs_ms": [
+        27.765,
+        27.736,
+        27.678
+      ]
+    },
+    "compact-sd@1920x1080": {
+      "ms": 173.873,
+      "gpu_ms": 173.873,
+      "fps": 5.8,
+      "vram_mb": 862,
+      "spread_pct": 0.31,
+      "runs_ms": [
+        174.144,
+        173.601,
+        173.873
+      ]
+    },
+    "span-s-2x@1920x1080": {
+      "ms": 115.373,
+      "gpu_ms": 115.373,
+      "fps": 8.7,
+      "vram_mb": 1558,
+      "spread_pct": 5.35,
+      "runs_ms": [
+        115.396,
+        115.373,
+        109.224
+      ]
+    },
+    "esrgan-2x@1920x1080": {
+      "ms": 1214.825,
+      "gpu_ms": 1214.825,
+      "fps": 0.8,
+      "vram_mb": 2407,
+      "spread_pct": 6.31,
+      "runs_ms": [
+        1214.825,
+        1212.32,
+        1288.963
+      ]
+    },
+    "esrgan-4x@1920x1080": {
+      "ms": 5027.508,
+      "gpu_ms": 5027.508,
+      "fps": 0.2,
+      "vram_mb": 9313,
+      "spread_pct": 0.25,
+      "runs_ms": [
+        5021.332,
+        5033.935,
+        5027.508
+      ]
+    },
+    "fdat-m-2x@1920x1080": {
+      "ms": 789.923,
+      "gpu_ms": 789.923,
+      "fps": 1.3,
+      "vram_mb": 2697,
+      "spread_pct": 0.11,
+      "runs_ms": [
+        789.735,
+        789.923,
+        790.605
+      ]
+    },
+    "temporalfix-s3@1920x1080": {
+      "ms": 33.473,
+      "gpu_ms": 33.473,
+      "fps": 29.9,
+      "vram_mb": 1169,
+      "spread_pct": 0.34,
+      "runs_ms": [
+        33.538,
+        33.473,
+        33.423
+      ]
+    },
+    "rife-4.26@1920x1080": {
+      "ms": 15.721,
+      "gpu_ms": 15.721,
+      "fps": 63.6,
+      "vram_mb": 561,
+      "spread_pct": 0.06,
+      "runs_ms": [
+        15.715,
+        15.724,
+        15.721
+      ]
+    },
+    "rife-4.26-heavy@1920x1080": {
+      "ms": 18.009,
+      "gpu_ms": 18.009,
+      "fps": 55.5,
+      "vram_mb": 752,
+      "spread_pct": 0.1,
+      "runs_ms": [
+        18.026,
+        18.009,
+        18.007
+      ]
+    },
+    "rife-4.22-lite@1920x1080": {
+      "ms": 16.279,
+      "gpu_ms": 16.279,
+      "fps": 61.4,
+      "vram_mb": 558,
+      "spread_pct": 0.12,
+      "runs_ms": [
+        16.279,
+        16.284,
+        16.265
+      ]
+    }
+  }
+}
