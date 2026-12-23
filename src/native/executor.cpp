@@ -283,7 +283,7 @@ cudaError_t Executor::run_steps(const void *in, void *out, int w, int h, cudaStr
         cudaError_t ce;
         if (i > 0 && i <= span_maps_.size() && W == W_ && H == H_) {
             const bool project = i == span_maps_.size();
-            ce = span_bulk(span_maps_[i - 1], st.op, H, W, s, project ? &steps_[i + 1].cop : nullptr);
+            ce = span_bulk(span_maps_[i - 1], st.op, H, W, s, project ? &steps_[i + 1].cop : nullptr, direct);
             if (project) ++i;
         } else if (st.concat) {
             const void *srcs[4];

@@ -29,7 +29,7 @@ __device__ __forceinline__ half *swizzled_span(half *tile, int pixel, int group)
     return tile + pixel * 64 + (group ^ ((base + pixel) & 7)) * 8;
 }
 
-template<int BYTES>
+template<int BYTES, bool DIRECT>
 __device__ __forceinline__ void load_span_tile(half *tile, const void *map, int x, int y, uint64_t *barrier)
 {
     const unsigned bar = unsigned(__cvta_generic_to_shared(barrier));
@@ -38,11 +38,21 @@ __device__ __forceinline__ void load_span_tile(half *tile, const void *map, int 
         // the per-thread CUDA stack and reserve gigabytes across the device.
         const unsigned dst = unsigned(__cvta_generic_to_shared(tile));
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
-                     "fence.proxy.async.shared::cta;\n"
-                     "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                     "[%1], [%2, {0, %3, %4}], [%0];\n"
-                     "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %5;"
-                     :: "r"(bar), "r"(dst), "l"(map), "r"(x), "r"(y), "n"(BYTES) : "memory");
+                     "fence.proxy.async.shared::cta;" :: "r"(bar) : "memory");
+        // Favor new output over input on the direct path. This is an L2 eviction
+        // preference, including for maps that a later residual or projection reuses.
+        if constexpr (DIRECT) {
+            asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+                         "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                         "[%1], [%2, {0, %3, %4}], [%0], policy; }"
+                         :: "r"(bar), "r"(dst), "l"(map), "r"(x), "r"(y) : "memory");
+        } else {
+            asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                         "[%1], [%2, {0, %3, %4}], [%0];"
+                         :: "r"(bar), "r"(dst), "l"(map), "r"(x), "r"(y) : "memory");
+        }
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                     :: "r"(bar), "n"(BYTES) : "memory");
     }
 }
 
@@ -57,6 +67,7 @@ __device__ __forceinline__ void wait_span_tile(uint64_t *barrier)
                  :: "r"(bar) : "memory");
 }
 
+template<bool DIRECT>
 __device__ __forceinline__ void store_span_tile(half *tile, const void *map, int x, int y)
 {
     // Each thread must publish its shared stores to the asynchronous proxy.
@@ -65,10 +76,16 @@ __device__ __forceinline__ void store_span_tile(half *tile, const void *map, int
     __syncthreads();
     if (threadIdx.x == 0) {
         const unsigned src = unsigned(__cvta_generic_to_shared(tile));
-        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group [%0, {0, %1, %2}], [%3];\n"
-                     "cp.async.bulk.commit_group;\n"
-                     "cp.async.bulk.wait_group.read 0;"
-                     :: "l"(map), "r"(x), "r"(y), "r"(src) : "memory");
+        if constexpr (DIRECT) {
+            asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_last.b64 policy, 1.0;\n"
+                         "cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint "
+                         "[%0, {0, %1, %2}], [%3], policy; }"
+                         :: "l"(map), "r"(x), "r"(y), "r"(src) : "memory");
+        } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group [%0, {0, %1, %2}], [%3];"
+                         :: "l"(map), "r"(x), "r"(y), "r"(src) : "memory");
+        }
+        asm volatile("cp.async.bulk.commit_group;\ncp.async.bulk.wait_group.read 0;" ::: "memory");
     }
 }
 
@@ -104,7 +121,7 @@ __device__ __forceinline__ void span_mma(half *sm, const uint4 *weights, int lan
 #endif
 
 // Keep maps as kernel parameter 0. Its base and each CUtensorMap must be 64-byte aligned.
-template<int C, int WR, bool GATED, bool REVERSE, bool PROJECT>
+template<int C, int WR, bool GATED, bool REVERSE, bool PROJECT, bool DIRECT = false>
 __global__ void __launch_bounds__(128) k_span_bulk(
     const __grid_constant__ SpanMaps maps, ConvParams p,
     const uint4 *project_w, const half2 *project_bias)
@@ -117,7 +134,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
     const int lane = threadIdx.x % 32, row = (threadIdx.x / 32) * WR;
     const int x0 = blockIdx.x * 16;
     const int y0 = (REVERSE ? gridDim.y - 1 - blockIdx.y : blockIdx.y) * TH;
-    load_span_tile<(TH + 2) * 18 * C * 2>(sm, &maps.item[0], x0 - 1, y0 - 1, &barrier[0]);
+    load_span_tile<(TH + 2) * 18 * C * 2, DIRECT>(sm, &maps.item[0], x0 - 1, y0 - 1, &barrier[0]);
     wait_span_tile(&barrier[0]);
 
     // The same tap order, K chunks and half accumulators as k_conv3x3.
@@ -126,7 +143,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
     __syncthreads();
     const int pair = lane % 4;
     if constexpr (GATED)
-        load_span_tile<TH * 16 * C * 2>(sm, &maps.item[2], x0, y0, &barrier[1]);
+        load_span_tile<TH * 16 * C * 2, DIRECT>(sm, &maps.item[2], x0, y0, &barrier[1]);
 #pragma unroll
     for (int i = 0; i < WR; ++i)
 #pragma unroll
@@ -181,7 +198,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
             const int external = src == 0 ? 0 : src == 3 ? 2 : 1;
             if (src != 2) {
                 __syncthreads();
-                load_span_tile<TH * 16 * C * 2>(sm, &maps.item[3 + external], x0, y0, &barrier[2 + external]);
+                load_span_tile<TH * 16 * C * 2, DIRECT>(sm, &maps.item[3 + external], x0, y0, &barrier[2 + external]);
             }
             if (src != 1) wait_span_tile(&barrier[2 + external]);
 #pragma unroll
@@ -229,7 +246,7 @@ __global__ void __launch_bounds__(128) k_span_bulk(
                          :: "r"(addr), "r"(out[i][n][0]), "r"(out[i][n][1]),
                             "r"(out[i][n + 1][0]), "r"(out[i][n + 1][1]) : "memory");
         }
-    store_span_tile(sm, &maps.item[1], x0, y0);
+    store_span_tile<DIRECT>(sm, &maps.item[1], x0, y0);
 #else
     __trap();
 #endif
@@ -273,7 +290,7 @@ __global__ void __launch_bounds__(128) k_tail444(
     half *sm = reinterpret_cast<half *>(raw);
     const int lane = threadIdx.x % 32, row = (threadIdx.x / 32) * tail_rows;
     const int x0 = blockIdx.x * 16, y0 = blockIdx.y * tail_height;
-    load_span_tile<(tail_height + 2) * 18 * 48 * 2>(sm, &p.tile, x0 - 1, y0 - 1, &barrier);
+    load_span_tile<(tail_height + 2) * 18 * 48 * 2, true>(sm, &p.tile, x0 - 1, y0 - 1, &barrier);
     wait_span_tile(&barrier);
     uint32_t acc[tail_rows][6][2] = {};
     span_mma<48, tail_rows, false>(sm, static_cast<const uint4 *>(p.weights), lane, row, acc);
@@ -335,7 +352,7 @@ auto span_encoder()
 
 constexpr int rows_per_warp(int channels, bool gated) { return channels == 48 && !gated ? 4 : 3; }
 
-template<int C, bool GATED, bool PROJECT = false>
+template<int C, bool GATED, bool PROJECT = false, bool DIRECT = false>
 cudaError_t run_span_bulk(const SpanMaps &maps, const dev::ConvParams &p, const Conv3x3 &op, cudaStream_t s,
                           const ConcatConv1x1 *project = nullptr)
 {
@@ -350,9 +367,9 @@ cudaError_t run_span_bulk(const SpanMaps &maps, const dev::ConvParams &p, const 
     }
     const dim3 grid((p.W + 15) / 16, (p.H + rows - 1) / rows);
     if (op.reverse_tile_rows)
-        k_span_bulk<C, WR, GATED, true, PROJECT><<<grid, 128, bytes, s>>>(maps, p, weights, bias);
+        k_span_bulk<C, WR, GATED, true, PROJECT, DIRECT><<<grid, 128, bytes, s>>>(maps, p, weights, bias);
     else
-        k_span_bulk<C, WR, GATED, false, PROJECT><<<grid, 128, bytes, s>>>(maps, p, weights, bias);
+        k_span_bulk<C, WR, GATED, false, PROJECT, DIRECT><<<grid, 128, bytes, s>>>(maps, p, weights, bias);
     return cudaGetLastError();
 }
 
@@ -444,7 +461,7 @@ bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int 
 }
 
 cudaError_t span_bulk(const SpanMaps &maps, const Conv3x3 &op, int h, int w, cudaStream_t stream,
-                      const ConcatConv1x1 *project)
+                      const ConcatConv1x1 *project, bool direct)
 {
     dev::ConvParams p{};
     p.w = static_cast<const uint4 *>(op.w->frag);
@@ -453,15 +470,18 @@ cudaError_t span_bulk(const SpanMaps &maps, const Conv3x3 &op, int h, int w, cud
     p.W = w;
     if (op.gate == Gate::None) {
         if (op.cin == 64) return run_span_bulk<64, false>(maps, p, op, stream);
+        if (direct) return run_span_bulk<48, false, false, true>(maps, p, op, stream);
         return run_span_bulk<48, false>(maps, p, op, stream);
     }
     p.watt = static_cast<const uint4 *>(op.att->frag);
     p.batt = static_cast<const half2 *>(op.att->bias);
     if (project) {
         if (op.cin == 64) return run_span_bulk<64, true, true>(maps, p, op, stream, project);
+        if (direct) return run_span_bulk<48, true, true, true>(maps, p, op, stream, project);
         return run_span_bulk<48, true, true>(maps, p, op, stream, project);
     }
     if (op.cin == 64) return run_span_bulk<64, true>(maps, p, op, stream);
+    if (direct) return run_span_bulk<48, true, false, true>(maps, p, op, stream);
     return run_span_bulk<48, true>(maps, p, op, stream);
 }
 

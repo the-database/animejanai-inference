@@ -33,6 +33,6 @@ bool span_bulk_available();
 bool prepare_span_maps(SpanMaps &maps, const Conv3x3 &op, const Tensors &t, int h, int w,
                        const void *const *features);
 cudaError_t span_bulk(const SpanMaps &maps, const Conv3x3 &op, int h, int w, cudaStream_t stream,
-                      const ConcatConv1x1 *project);
+                      const ConcatConv1x1 *project, bool direct);
 
 }  // namespace ajinative
