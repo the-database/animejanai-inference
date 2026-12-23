@@ -21,9 +21,6 @@
 #include <string.h>
 
 #include <algorithm>
-#include <tuple>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "aji.h"
@@ -720,25 +717,6 @@ extern "C" int aji_run_post(aji_plan *p, const void *src_f16,
 
 namespace ajigraph {
 
-template<int Arg, class Signature, size_t... J>
-constexpr bool has_plane_pitches(std::index_sequence<J...>)
-{
-    return ((std::is_pointer_v<std::tuple_element_t<Arg + 2 * J, Signature>> &&
-             std::is_same_v<std::tuple_element_t<Arg + 2 * J + 1, Signature>, ptrdiff_t>) && ...);
-}
-
-template<int Arg, int FirstPlane, int Planes, class... Args>
-static PlaneKernel plane_kernel(void (*fn)(Args...), bool output, bool expected)
-{
-    static_assert(Arg + 2 * Planes <= sizeof...(Args) && sizeof...(Args) <= KernelArgs{}.size());
-    static_assert(has_plane_pitches<Arg, std::tuple<Args...>>(std::make_index_sequence<Planes>{}),
-                  "Each caller plane must be a pointer followed by a ptrdiff_t byte pitch");
-    PlaneKernel kernel{reinterpret_cast<const void *>(fn), (int)sizeof...(Args), Arg, FirstPlane, Planes, output, expected};
-    kernel.size = {(unsigned short)sizeof(Args)...};
-    kernel.align = {(unsigned short)alignof(Args)...};
-    return kernel;
-}
-
 template<class T>
 static void add_420_kernels(std::vector<PlaneKernel> &kernels, bool input, bool output, bool fused)
 {
@@ -748,15 +726,17 @@ static void add_420_kernels(std::vector<PlaneKernel> &kernels, bool input, bool 
     kernels.push_back(plane_kernel<6, 1, 1>(k_uv_v_store<T>, true, output && !fused));
 }
 
-// These are all kernels that touch caller planes. The RGB/model kernels see only internal buffers.
-std::vector<PlaneKernel> conversion_kernels(int in_fmt, int out_fmt, const aji_plan *post)
+// A direct model output replaces the usual post444 conversion. All other model kernels use internal buffers.
+std::vector<PlaneKernel> conversion_kernels(int in_fmt, int out_fmt, const aji_plan *post,
+                                            const PlaneKernel *direct)
 {
     std::vector<PlaneKernel> kernels;
     const bool fused = post && post->fx;
     add_420_kernels<uint8_t>(kernels, in_fmt == AJI_FMT_NV12, out_fmt == AJI_FMT_NV12, fused);
     add_420_kernels<uint16_t>(kernels, in_fmt == AJI_FMT_P010, out_fmt == AJI_FMT_P010, fused);
     kernels.push_back(plane_kernel<0, 0, 3>(k_pre444, false, aji_format_is_444(in_fmt)));
-    kernels.push_back(plane_kernel<6, 0, 3>(k_post444, true, aji_format_is_444(out_fmt)));
+    kernels.push_back(plane_kernel<6, 0, 3>(k_post444, true, aji_format_is_444(out_fmt) && !direct));
+    if (direct) kernels.push_back(*direct);
     return kernels;
 }
 
