@@ -32,6 +32,8 @@ public:
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
     bool enable_span_bulk();
+    bool has_span444() const { return tail444_.weights != nullptr; }
+    cudaError_t run444(const void *in, const aji_frame &out, const aji_csp &csp, cudaStream_t s) const;
     void hd_frame_buffers(void *(&io)[2]) const;
     ~Executor();
     Executor(const Executor &) = delete;
@@ -52,6 +54,7 @@ public:
 
 private:
     Executor() = default;
+    cudaError_t run_steps(const void *in, void *out, int w, int h, cudaStream_t s, bool direct) const;
     struct Step {
         bool concat = false;
         bool packed_input = false, packed_output = false;
@@ -64,6 +67,7 @@ private:
     const void *ptr(int t, const void *in, void *out) const;
     std::vector<std::unique_ptr<Weights>> weights_;
     std::vector<Step> steps_;
+    Span444 tail444_{};
     std::vector<SpanMaps> span_maps_;  // Body steps 1 through the fused gate, at W_ x H_ only
     std::vector<void *> buffers_;  // owned
     std::vector<void *> tensor_;   // feature id -> buffer

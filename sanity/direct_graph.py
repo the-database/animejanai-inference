@@ -27,6 +27,8 @@ p.add_argument('--output', type=Path, required=True)
 p.add_argument('--fault-backend', type=Path, help='test DLL built with direct_graph_faults.h')
 faults = ('begin', 'body', 'end', 'nodes', 'instantiate', 'update', 'warmup', 'launch')
 p.add_argument('--worker', choices=('eager', 'updated', *faults), help=argparse.SUPPRESS)
+p.add_argument('--expect-direct444', action='store_true',
+               help='require direct YUV444P16 capture on an eligible HD Performance GPU')
 a = p.parse_args()
 if a.conf and not a.models:
     p.error('--conf requires --models')
@@ -110,6 +112,8 @@ def surface(w, h, fmt, index, input_frame):
     frame = Frame(w, h, fmt, 2, 1, 1)
     for j, (row, rows) in enumerate(geometry(w, h, fmt)):
         stride = row + 64 * (1 + (index + j) % 3)
+        if not input_frame and fmt == 3 and index == 1:
+            stride = row + 2  # 16-bit aligned rows alternate between scalar and paired stores.
         ptr = P()
         ck(alloc(C.byref(ptr), (row + 256) * rows))
         frame.planes[j], frame.strides[j] = ptr.value, stride
@@ -157,6 +161,7 @@ for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
     ck(sync(None))
     for batch, (shift, color_range) in enumerate(((0, 1), (1, 1), (2, 1), (0, 2), (1, 1))):
         before = captures()
+        start_log = len(messages)
         if a.conf and (infmt, outfmt) == (1, 2) and batch in (1, 2):
             # Slot selection takes effect at configure. These frames still use the active chain.
             if set_slot(ctx, 0 if batch == 1 else a.slot) != 0:
@@ -182,6 +187,10 @@ for infmt, outfmt in ((1, 2), (1, 1), (1, 3), (2, 2), (2, 3), (3, 3)):
         if a.worker == 'updated':
             expected_captures = int(batch in (0, 3, 4))
             capture_count = captures() - before
+            if a.expect_direct444 and expected_captures:
+                direct = any('direct YUV444P16' in m for m in messages[start_log:])
+                if direct != (outfmt == 3):
+                    raise RuntimeError(f'{infmt}->{outfmt} batch={batch}: unexpected direct output dispatch')
             if capture_count != expected_captures:
                 raise RuntimeError(f'{infmt}->{outfmt} batch={batch}: expected {expected_captures} capture(s), '
                                    f'observed {capture_count}')

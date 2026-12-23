@@ -1367,6 +1367,20 @@ extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
 
 static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int *out_h);
 
+static const ajinative::FrameNet *single_native(const aji_ctx *c)
+{
+    if (!c->conf_mode || c->steps.size() != 1 || c->steps[0].kind != Step::NATIVE ||
+        c->has_pre_resize || c->rife.enabled || !c->temporal.st.empty()) return nullptr;
+    return c->natives[c->steps[0].engine_idx].get();
+}
+
+static const ajinative::Executor *direct444(const aji_ctx *c, const aji_frame &out)
+{
+    if (out.format != AJI_FMT_YUV444P16 || out.width != 3840 || out.height != 2160) return nullptr;
+    const auto *net = single_native(c);
+    return net ? net->performance444() : nullptr;
+}
+
 // aji_configure: even sizes only, as always (YUV callers rely on the refusal
 // to pass odd-sized video through).
 extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
@@ -1877,10 +1891,9 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     }
 
     // A single native step reads source-sized RGB from buf[0] and writes its result to buf[1].
-    const bool single_native = c->steps.size() == 1 && c->steps[0].kind == Step::NATIVE &&
-                               !c->has_pre_resize && !c->rife.enabled && c->temporal.st.empty();
-    const size_t first_bytes = single_native ? (size_t)3 * w * h * 2 : max_bytes;
-    void *const *shared = single_native ? c->natives[c->steps[0].engine_idx]->frame_buffers() : nullptr;
+    const auto *single = single_native(c);
+    const size_t first_bytes = single ? (size_t)3 * w * h * 2 : max_bytes;
+    void *const *shared = single ? single->frame_buffers() : nullptr;
     if (shared) {
         release_owned_buffers(c);
         c->buf = shared;
@@ -1932,7 +1945,9 @@ static bool copy_plane(void *dst, size_t dpitch, const void *src,
 static bool find_frame_nodes(aji_ctx *c, const aji_frame &in, const aji_frame &out)
 {
     auto &graph = c->frame_graph;
-    const auto kernels = ajigraph::conversion_kernels(in.format, out.format, c->post_plan);
+    const bool direct = direct444(c, out) != nullptr;
+    const auto tail = direct ? ajinative::span444_kernel() : ajigraph::PlaneKernel{};
+    const auto kernels = ajigraph::conversion_kernels(in.format, out.format, c->post_plan, direct ? &tail : nullptr);
     std::vector<cudaFunction_t> functions(kernels.size());
     std::vector<bool> found(kernels.size());
     for (size_t i = 0; i < kernels.size(); ++i)
@@ -2021,7 +2036,8 @@ static bool infer_via_frame_graph(aji_ctx *c, const aji_frame *in, const aji_fra
     }
     if (ok && find_frame_nodes(c, *in, *out) &&
         cudaGraphInstantiate(&graph.exec, graph.source, 0) == cudaSuccess) {
-        c->verbose("captured updatable frame graph (%zu conversion nodes)", graph.nodes.size());
+        c->verbose("captured updatable frame graph (%zu conversion nodes)%s", graph.nodes.size(),
+                   direct444(c, *out) ? ", direct YUV444P16" : "");
     } else {
         disable();
         c->errbuf[0] = '\0';  // the optional capture failed after the warmup produced valid output
@@ -2767,6 +2783,14 @@ static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
     int err = run_pre(c, in, c->buf[cur], stream);
     if (err != AJI_OK)
         return err;
+
+    if (const auto *ex = direct444(c, *out)) {
+        const auto csp = aji_make_csp(out->format, in->matrix, in->range);
+        const auto status = ex->run444(c->buf[cur], *out, csp, stream);
+        if (status == cudaSuccess) return AJI_OK;
+        c->set_error("native HD Performance 4:4:4 output failed: %s", cudaGetErrorString(status));
+        return AJI_ERR_CUDA;
+    }
 
     // packed frames may be padded to the configured (even) size
     int cw = aji_format_is_packed_rgb(in->format) ? c->in_w : in->width;

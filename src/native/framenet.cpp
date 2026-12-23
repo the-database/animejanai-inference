@@ -59,6 +59,7 @@ public:
         ex->hd_frame_buffers(rgb_);
     }
     cudaError_t run(const void *in, void *out, cudaStream_t s) override { return ex->run(in, out, s); }
+    const Executor *performance444() const override { return ex->has_span444() ? ex.get() : nullptr; }
     int out_w() const override { return ex->out_w(); }
     int out_h() const override { return ex->out_h(); }
     std::string describe() const override { return what; }

@@ -21,6 +21,8 @@ p.add_argument('--models', type=Path, required=True)
 p.add_argument('--slot', type=int, default=1002)
 p.add_argument('--rounds', type=int, default=3)
 p.add_argument('--frames', type=int, default=12)
+p.add_argument('--expect-direct444', action='store_true',
+               help='require direct YUV444P16 capture on an eligible HD Performance GPU')
 a = p.parse_args()
 
 P, I, S = C.c_void_p, C.c_int, C.c_size_t
@@ -87,8 +89,11 @@ contexts = 0
 for rnd in range(a.rounds):
     for w, h in (sizes if rnd == 0 else rng.sample(sizes, len(sizes))):
         infmt, outfmt = formats[contexts % len(formats)]
+        if (w, h) == (1920, 1080):
+            outfmt = 3  # Cover direct 4K YUV444P16 output on HD Performance in every round.
         params = Params(version=9, slot=a.slot, log=callback, conf=os.fsencode(a.conf),
                         models=os.fsencode(a.models))
+        start_log = len(messages)
         ctx = P(create(C.byref(params)))
         if not ctx:
             raise RuntimeError('aji_create failed')
@@ -114,6 +119,9 @@ for rnd in range(a.rounds):
             for ptr in frame.planes:
                 if ptr:
                     ck(free(ptr))
+        if a.expect_direct444 and (w, h) == (1920, 1080):
+            if not any('direct YUV444P16' in m for m in messages[start_log:]):
+                raise RuntimeError('expected direct YUV444P16 after reload')
         contexts += 1
         print(f'context {contexts}: {w}x{h} fmt {infmt}->{outfmt} ok', flush=True)
 

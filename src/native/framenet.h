@@ -26,10 +26,13 @@ namespace ajinative {
 
 struct OnnxGraph;
 struct Plan;
+class Executor;
 
 class FrameNet {
 public:
     virtual ~FrameNet() = default;
+    // Only the full-size FP16 HD Performance executor can write directly to 4:4:4.
+    virtual const Executor *performance444() const { return nullptr; }
     virtual cudaError_t run(const void *in, void *out, cudaStream_t s) = 0;
     virtual int out_w() const = 0;
     virtual int out_h() const = 0;

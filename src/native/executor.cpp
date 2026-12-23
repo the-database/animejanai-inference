@@ -227,6 +227,11 @@ bool Executor::enable_span_bulk()
         if (!prepare_span_maps(maps[i - 1], op, t, H_, W_, i == maps.size() ? features : nullptr)) return false;
     }
     span_maps_ = std::move(maps);
+    // A failed output descriptor only disables direct output. All RGB and 4:2:0
+    // callers still use the existing body and tail.
+    const auto &tail = steps_.back();
+    if (steps_.size() == 18 && tail.src >= 0)
+        prepare_span444(tail444_, tail.op, tensor_[tail.src], H_, W_);
     return true;
 }
 
@@ -258,14 +263,27 @@ void Executor::hd_frame_buffers(void *(&io)[2]) const
 
 cudaError_t Executor::run(const void *in, void *out, int w, int h, cudaStream_t s) const
 {
+    return run_steps(in, out, w, h, s, false);
+}
+
+cudaError_t Executor::run444(const void *in, const aji_frame &out, const aji_csp &csp, cudaStream_t s) const
+{
+    if (!has_span444()) return cudaErrorInvalidValue;
+    const auto err = run_steps(in, nullptr, in_w(), in_h(), s, true);
+    return err == cudaSuccess ? span444(tail444_, out, csp, s) : err;
+}
+
+cudaError_t Executor::run_steps(const void *in, void *out, int w, int h, cudaStream_t s, bool direct) const
+{
     if (!accepts(w, h)) return cudaErrorInvalidValue;
     const int W = w / u_, H = h / u_;
-    for (size_t i = 0; i < steps_.size(); ++i) {
+    const size_t end = steps_.size() - (direct ? 1 : 0);
+    for (size_t i = 0; i < end; ++i) {
         const Step &st = steps_[i];
         cudaError_t ce;
         if (i > 0 && i <= span_maps_.size() && W == W_ && H == H_) {
             const bool project = i == span_maps_.size();
-            ce = span_bulk(span_maps_[i - 1], st.op, H, W, s, project ? &steps_[i + 1].cop : nullptr);
+            ce = span_bulk(span_maps_[i - 1], st.op, H, W, s, project ? &steps_[i + 1].cop : nullptr, direct);
             if (project) ++i;
         } else if (st.concat) {
             const void *srcs[4];
