@@ -3351,6 +3351,36 @@ encode:
     /* Clone before sending so the queued frame owns its own pts (callers
      * reuse frame objects across emits — e.g. RIFE scene-dup) and the
      * underlying buffer stays ref-counted for the encoder's lifetime. */
+#ifdef _WIN32
+    /* FFmpeg's amfenc asserts frame->hw_frames_ctx->data == avctx->hw_frames_ctx->data
+     * (e.g. RIFE-only chains emit source frames from src_pool and interpolated
+     * frames from aji_pool). GPU-copy into the encoder's pool when they differ. */
+    if (c->enc->hw_frames_ctx && to_encode->hw_frames_ctx &&
+        to_encode->format == AV_PIX_FMT_D3D11 &&
+        to_encode->hw_frames_ctx->data != c->enc->hw_frames_ctx->data) {
+        AVFrame *rebound = av_frame_alloc();
+        if (!rebound) { loge("av_frame_alloc failed"); goto done; }
+        if (av_hwframe_get_buffer(c->enc->hw_frames_ctx, rebound, 0) < 0) {
+            loge("hwframe_get_buffer (amf pool rebind) failed");
+            av_frame_free(&rebound);
+            goto done;
+        }
+        AVHWFramesContext *fc = (AVHWFramesContext *)c->enc->hw_frames_ctx->data;
+        AVD3D11VADeviceContext *dx = (AVD3D11VADeviceContext *)fc->device_ctx->hwctx;
+        dx->lock(dx->lock_ctx);
+        ID3D11DeviceContext_CopySubresourceRegion(
+            dx->device_context,
+            (ID3D11Resource *)rebound->data[0], (UINT)(intptr_t)rebound->data[1],
+            0, 0, 0,
+            (ID3D11Resource *)to_encode->data[0], (UINT)(intptr_t)to_encode->data[1],
+            NULL);
+        dx->unlock(dx->lock_ctx);
+        av_frame_copy_props(rebound, to_encode);
+        av_frame_free(&resized);
+        resized = rebound;
+        to_encode = rebound;
+    }
+#endif
     {
         AVFrame *sendf = av_frame_clone(to_encode);
         if (!sendf) { loge("av_frame_clone failed"); goto done; }
