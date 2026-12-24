@@ -51,8 +51,9 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 // out = conv3x3(in) + bias (+ r1): kin (128 or 80) -> 128 channels, zero padding, fp16 sums (acc32: fp32, bias and r1 added in fp32); wfrag from
 // fr_conv128_pack (device), bias gconv's half2[64]. NHWC fp16, strides multiples of 8.
 // rs (kin 128, not with gelu_in): the input times rs[pixel] ([h*w] floats, fr_rms's), FlashRelay v2's RMS conditioning.
+// rep: the border replicated instead of zero padding.
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
-                       cudaStream_t s, bool gelu_in = false, int kin = 128, const float *rs = nullptr);
+                       cudaStream_t s, bool gelu_in = false, int kin = 128, const float *rs = nullptr, bool rep = false);
 // FlashRelay v2's RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) (fp32 of the fp16 values) of x [M][sx] fp16, C (64 or 128)
 // channels: r[pixel] = 1 / sqrt(1 + mean(x^2)) (or null), out [M][so] = R(x) fp16 (or null).
 cudaError_t fr_rms(const void *x, int sx, int C, int M, float *r, void *out, int so, cudaStream_t s);

@@ -18,6 +18,8 @@
 // the RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) on the inputs of the groups' convs, the crossings' convs (after
 // their GELU), mid_conv_g5, conv_g5, conv_after, tail_unpack and side_unpack (fused: the crossing kernel writes
 // R(gelu), side_unpack's GEMM conditions its A, the 3x3 convs scale their halo by per-pixel factors from fr_rms).
+// Schema 12 (upstream e5c2fa6) keeps v2's trunk and synthesis stage, blends one head's queries with their window mean
+// (fr_smooth_q) and replaces everything after conv_after by two bifocal blocks and the contour head (fr_contour.h).
 // Its other changes (bounded LayerNorm gains, spectral conv bounds, bounded Q/K gains) fold into the weights.
 #include <algorithm>
 #include <cmath>
@@ -28,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "native/fr_contour.h"
 #include "native/fr_kernels.h"
 #include "native/imgnet.h"
 #include "native/lane_attn.h"
@@ -77,6 +80,7 @@ struct Blk {
     Role role = STD;
     void *nq = nullptr, *nk = nullptr, *fq = nullptr, *fk = nullptr;  // lane tables
     float qf[4] = {1.f, 1.f, 1.f, 1.f};  // v2: each head's q pre-scale's 1 / square (the Q/K norm's mean factor)
+    float *sq_a = nullptr, sq_asum = 0.f, sq_b0 = 0.f;                 // head 2's query smoothed (fr_smooth_q), or null
     float *ffreq = nullptr;                                            // tile mode
 };
 struct Cross {
@@ -90,6 +94,7 @@ struct Ffn {
     float *dw = nullptr, *dwb = nullptr;
 };
 
+struct Loader;
 class FlashRelay : public ImgNet {
 public:
     ~FlashRelay() override
@@ -125,6 +130,14 @@ private:
          *tap_h13 = nullptr, *side_unpack = nullptr, *priv_proj = nullptr;
     std::vector<Blk> g5;
     Blk priv[2];
+    // the contour head's (schema 12)
+    bool contour = false;
+    Blk refine[2];
+    GOp context, mix, control;
+    ContourBasis basis;
+    void *NAT = nullptr, *MIX = nullptr, *CMD = nullptr;
+    bool load_contour(Loader &L);
+    bool load_phase_head(Loader &L);
     float *atd_dk = nullptr, *atd_dv = nullptr, *atd_g = nullptr, spool = 0.f, sread = 0.f;
     Ln gate_norm;
     float *gate_dw = nullptr, *gate_dwb = nullptr;
@@ -355,18 +368,83 @@ struct Loader {
     }
 };
 
+// v1 / v2's tail: the dual-origin mix, the Haar exit tower and the phase head
+bool FlashRelay::load_phase_head(Loader &L)
+{
+    DevRes &r = res;
+    if (!L.conv("phase_head.side_tap", C, 64, C, 64, &side_tap) || !L.cross("cross_g5.", &cross[3])) return false;
+    if (!L.conv("tail_unpack", C, C, C, C, &tail_unpack) || !(side_unpack = L.lin("side_unpack", C, C, true, nullptr, 1.f, true)) ||
+        !L.conv("tail_mix", 48, 32, 48, 32, &tail_mix) || !L.conv("tail_last", 32, 12, 32, 16, &tail_last) || !L.conv("phase_head.in_conv", 64, 96, 64, 96, &in_conv) ||
+        !L.ln("phase_head.gate_norm", 48, &gate_norm) || !L.dw("phase_head.gate_dw", 48, &gate_dw, &gate_dwb))
+        return false;
+    {  // out_conv's 9 Haar details -> the 12 phase outputs (channel c * 4 + q), folded into its weights
+        std::vector<float> A((size_t)12 * 9, 0.f);
+        const float hv[4][3] = {{1, 1, 1}, {-1, 1, -1}, {1, -1, -1}, {-1, -1, 1}};  // p00 p01 p10 p11 from (dh, dv, dd)
+        for (int c = 0; c < 3; c++)
+            for (int q = 0; q < 4; q++)
+                for (int k = 0; k < 3; k++) A[(size_t)(c * 4 + q) * 9 + c * 3 + k] = 0.5f * hv[q][k];
+        if (!L.conv("phase_head.out_conv", 48, 9, 48, 16, &out_conv, &A)) return false;
+    }
+    if (!L.block("priv_block.", {2, 0, false}, STD, &priv[0]) || !L.block("priv_block_2.", {2, 4, true}, STD, &priv[1]) ||
+        !(priv_proj = L.lin("priv_proj", C, C, false, nullptr, 1.f, true)))
+        return false;
+    {
+        std::vector<float> pi, ps;
+        if (!L.get("perm_idx", {C}, &pi) || !L.get("perm_sgn", {C}, &ps)) return false;
+        std::vector<int> ip(C);
+        for (int c = 0; c < C; c++) {
+            ip[c] = (int)pi[c];
+            if (ip[c] < 0 || ip[c] >= C) return refuse(L.why, "FlashRelay: perm_idx");
+        }
+        perm = (int *)r.alloc(C * 4, AllocationKind::Weight);
+        if (perm) cudaMemcpy(perm, ip.data(), C * 4, cudaMemcpyHostToDevice);
+        sgn = r.dfl(ps, C);
+    }
+    return true;
+}
+
+// upstream e5c2fa6's (schema 12): two refinement blocks on the joint state, then the native-lattice contour head
+// (its folded kernels and sampling basis written by export.py)
+bool FlashRelay::load_contour(Loader &L)
+{
+    if (!L.block("refine.0.", {2, 0, false}, STD, &refine[0]) || !L.block("refine.1.", {2, 4, true}, STD, &refine[1]) ||
+        !L.conv("contour.context", C, C, C, C, &context) || !L.conv("contour.mix", 64, 96, 64, 96, &mix) ||
+        !L.conv("contour.control", 64, 136, 64, 144, &control))
+        return false;
+    std::vector<float> v, ln_g, ln_b, gw, gb;
+    if (!L.get("contour.basis", {16, 16}, &v)) return false;
+    std::copy(v.begin(), v.end(), &basis.b[0][0]);
+    for (int j = 8; j < 16; j++)
+        for (int k = 0; k < 8; k++)
+            if (basis.b[j][k] != 0.f) return refuse(L.why, "FlashRelay: contour.basis");
+    // group 1 block 2's far head 0 queries, blended with their window's mean
+    const std::string P = "groups.1.blocks.2.";
+    if (!L.get(P + "norm1.weight", {C}, &ln_g) || !L.get(P + "norm1.bias", {C}, &ln_b) || !L.get(P + "smooth_q_gate.weight", {1, C}, &gw) ||
+        !L.get(P + "smooth_q_gate.bias", {1}, &gb))
+        return false;
+    Blk &b = groups[1][2];
+    b.sq_b0 = gb[0];
+    for (int c = 0; c < C; c++) {
+        b.sq_b0 += ln_b[c] * gw[c];
+        b.sq_asum += (gw[c] *= ln_g[c]);
+    }
+    b.sq_a = res.dfl(gw, C);
+    return true;
+}
+
 std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max_h, cudaStream_t s, std::string *why)
 {
     Reader rd(g);
-    if (!rd.tensor("groups.0.blocks.0.qkvg.weight") || !rd.tensor("atd_g4.dict_key_init") || !rd.tensor("priv_block_2.qkvg.weight"))
+    if (!rd.tensor("groups.0.blocks.0.qkvg.weight") || !rd.tensor("atd_g4.dict_key_init") || (!rd.tensor("priv_block_2.qkvg.weight") && !rd.tensor("refine.1.qkvg.weight")))
         return refuse(why, "not a FlashRelay graph"), nullptr;
     std::unique_ptr<FlashRelay> f(new FlashRelay);
     if (const OnnxTensor *t = rd.tensor("_flashrelay_schema")) {  // upstream's version marker [version, folds...] (v1: none)
         std::vector<float> sv;
         if (!t->floats(&sv) || sv.empty()) return refuse(why, "FlashRelay: unreadable _flashrelay_schema"), nullptr;
         const int ver = (int)std::lround(sv[0]);
-        if (ver != 1 && ver != 2) return refuse(why, "FlashRelay: unsupported version " + std::to_string(ver)), nullptr;
-        f->v2 = ver == 2;
+        if (ver != 1 && ver != 2 && ver != 12) return refuse(why, "FlashRelay: unsupported version " + std::to_string(ver)), nullptr;
+        f->v2 = ver != 1;
+        f->contour = ver == 12;
     }
     if (cudaStreamCreateWithFlags(&f->side, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&f->fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&f->join, cudaEventDisableTiming) != cudaSuccess)
@@ -393,7 +471,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
         if (!L.conv(G + "conv", C, C, C, C, &f->gconv[gi])) return nullptr;
     }
     if (!L.cross("cross_g0.", &f->cross[0]) || !L.cross("cross_g2.", &f->cross[1]) || !L.cross("cross_g4.", &f->cross[2]) ||
-        !L.cross("cross_g5.", &f->cross[3]) || !L.ffn("side_ffn_g4.", "side_norm_g4", &f->side_ffn) || !(f->rev2 = L.lin("rev_proj_g2", C, C, true, nullptr, 1.f, true)) ||
+        !L.ffn("side_ffn_g4.", "side_norm_g4", &f->side_ffn) || !(f->rev2 = L.lin("rev_proj_g2", C, C, true, nullptr, 1.f, true)) ||
         !(f->rev4 = L.lin("rev_proj_g4", C, C, true, nullptr, 1.f, true)))
         return nullptr;
     {  // Flash-ATD: dk_hat = normalize(init + delta), dv = init + delta, temperatures 8 sigmoid(raw)
@@ -415,8 +493,9 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
         f->atd_dk = r.dfl(ki, 64 * C);
         f->atd_dv = r.dfl(vi, 64 * C);
         f->atd_g = r.dfl(ga, C);
-        f->spool = (float)(8.0 / (1.0 + std::exp(-(double)tp[0])));
-        f->sread = (float)(8.0 / (1.0 + std::exp(-(double)tr[0])));
+        const double tmax = f->contour ? 16.0 : 8.0;
+        f->spool = (float)(tmax / (1.0 + std::exp(-(double)tp[0])));
+        f->sread = (float)(tmax / (1.0 + std::exp(-(double)tr[0])));
     }
     if (!L.conv("mid_conv_g5", C, C, C, C, &f->mid_g5) || !(f->chart_d = L.lin("chart_d", C, C, false, nullptr, 1.f, true))) return nullptr;
     {  // z0 += pixel-unshuffle(chart_e(full)): over the packed stream p00 (channel (3 + j) * 4 + q is full[j] at phase q)
@@ -444,35 +523,8 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
             !(f->tap_u = L.lin("synth_1", C, C, false, nullptr, 0.5f * (0.5f + b), true)) || !(f->tap_h13 = L.lin("g5_proj13", C, C, false, nullptr, 0.25f, true)))
             return nullptr;
     }
-    if (!L.conv("conv_g5", C, C, C, C, &f->conv_g5) || !L.conv("conv_after", C, C, C, C, &f->conv_after) ||
-        !L.conv("tail_unpack", C, C, C, C, &f->tail_unpack) || !(f->side_unpack = L.lin("side_unpack", C, C, true, nullptr, 1.f, true)) ||
-        !L.conv("tail_mix", 48, 32, 48, 32, &f->tail_mix) || !L.conv("tail_last", 32, 12, 32, 16, &f->tail_last) ||
-        !L.conv("phase_head.side_tap", C, 64, C, 64, &f->side_tap) || !L.conv("phase_head.in_conv", 64, 96, 64, 96, &f->in_conv) ||
-        !L.ln("phase_head.gate_norm", 48, &f->gate_norm) || !L.dw("phase_head.gate_dw", 48, &f->gate_dw, &f->gate_dwb))
-        return nullptr;
-    {  // out_conv's 9 Haar details -> the 12 phase outputs (channel c * 4 + q), folded into its weights
-        std::vector<float> A((size_t)12 * 9, 0.f);
-        const float hv[4][3] = {{1, 1, 1}, {-1, 1, -1}, {1, -1, -1}, {-1, -1, 1}};  // p00 p01 p10 p11 from (dh, dv, dd)
-        for (int c = 0; c < 3; c++)
-            for (int q = 0; q < 4; q++)
-                for (int k = 0; k < 3; k++) A[(size_t)(c * 4 + q) * 9 + c * 3 + k] = 0.5f * hv[q][k];
-        if (!L.conv("phase_head.out_conv", 48, 9, 48, 16, &f->out_conv, &A)) return nullptr;
-    }
-    if (!L.block("priv_block.", {2, 0, false}, STD, &f->priv[0]) || !L.block("priv_block_2.", {2, 4, true}, STD, &f->priv[1]) ||
-        !(f->priv_proj = L.lin("priv_proj", C, C, false, nullptr, 1.f, true)))
-        return nullptr;
-    {
-        std::vector<float> pi, ps;
-        if (!L.get("perm_idx", {C}, &pi) || !L.get("perm_sgn", {C}, &ps)) return nullptr;
-        std::vector<int> ip(C);
-        for (int c = 0; c < C; c++) {
-            ip[c] = (int)pi[c];
-            if (ip[c] < 0 || ip[c] >= C) return refuse(why, "FlashRelay: perm_idx"), nullptr;
-        }
-        f->perm = (int *)r.alloc(C * 4, AllocationKind::Weight);
-        if (f->perm) cudaMemcpy(f->perm, ip.data(), C * 4, cudaMemcpyHostToDevice);
-        f->sgn = r.dfl(ps, C);
-    }
+    if (!L.conv("conv_g5", C, C, C, C, &f->conv_g5) || !L.conv("conv_after", C, C, C, C, &f->conv_after)) return nullptr;
+    if (f->contour ? !f->load_contour(L) : !f->load_phase_head(L)) return nullptr;
     if (r.failed) return refuse(why, "weight upload failed"), nullptr;
 
     f->maxw = max_w;
@@ -483,35 +535,57 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     // blocks, 8 g = x5 + conv, 9 cross g5, 10 body, 11 TM0, 12 T0, 13 TM1, 14 TACT, 15 SRC, 16 exit tower, 17 DV,
     // 18 PHIN, 19 TL, 20 AB, 21 V, 22 TO, 23 out
     Lifetimes lt;
-    lt.add(&f->XF, LM * 64, {{1, 18}});
-    lt.add(&f->P00, M * 160, {{2, 6}});  // also chart_e's input (z0)
-    lt.add(&f->P11, M * 160, {{2, 3}});
-    lt.add(&f->FIRST, M * C * 2, {{3, 10}});
-    lt.add(&f->XA, M * C * 2, {{3, 9}, {15, 17}});  // the fp16 block streams (trunk, synthesis, exit tower), ping-pong
-    lt.add(&f->XB, M * C * 2, {{3, 9}});
-    lt.add(&f->SS, M * C * 2, {{3, 13}});
-    lt.add(&f->PB, LM * 32, {{4, 18}});
-    lt.add(&f->QKVG, M * QS * 2, {{4, 9}, {16, 16}});
-    lt.add(&f->O, M * C * 2, {{4, 13}, {16, 17}});
-    lt.add(&f->H1, M * 2 * C * 2, {{4, 7}, {16, 16}});
-    lt.add((void **)&f->LST, M * 8, {{4, 7}, {16, 16}});
-    lt.add(&f->X5, M * C * 2, {{5, 8}});
-    lt.add(&f->Z0, M * C * 2, {{6, 7}});
-    lt.add(&f->U, M * C * 2, {{7, 7}});
-    lt.add(&f->GS, M * C * 2, {{8, 15}});
-    lt.add(&f->BODY, M * C * 2, {{10, 11}});
-    lt.add(&f->R16, M * C * 2, {{13, 13}});
-    lt.add(&f->TM0, LM * 96, {{11, 12}});
-    lt.add(&f->T0, LM * 64, {{12, 14}});
-    lt.add(&f->TM1, LM * 96, {{13, 14}});
-    lt.add(&f->TACT, LM * 64, {{14, 19}});
-    lt.add(&f->SRC, M * C * 2, {{15, 17}});
-    lt.add(&f->DV, M * C * 2, {{17, 18}});
-    lt.add(&f->PHIN, LM * 128, {{18, 20}});
-    lt.add(&f->TL, LM * 32, {{19, 22}});
-    lt.add(&f->AB, LM * 192, {{20, 21}});
-    lt.add(&f->V, LM * 96, {{21, 22}});
-    lt.add(&f->TO, LM * 32, {{22, 23}});
+    if (f->contour) {
+        // 1 - 8 as below, 9 body, 10 refinement, 11 context, 12 weave, 13 mix, 14 codes, 15 commands, 16 out
+        const size_t E = (size_t)(max_w + 2) * (max_h + 2);
+        lt.add(&f->XF, LM * 64, {{1, 12}});
+        lt.add(&f->P00, M * 160, {{2, 6}});
+        lt.add(&f->P11, M * 160, {{2, 3}});
+        lt.add(&f->FIRST, M * C * 2, {{3, 9}});
+        lt.add(&f->XA, M * C * 2, {{3, 11}});
+        lt.add(&f->XB, M * C * 2, {{3, 7}, {11, 12}});
+        lt.add(&f->SS, M * C * 2, {{3, 4}});
+        lt.add(&f->QKVG, M * QS * 2, {{4, 7}, {10, 10}});
+        lt.add(&f->O, M * C * 2, {{4, 7}, {10, 10}});
+        lt.add(&f->H1, M * 2 * C * 2, {{4, 7}, {10, 10}});
+        lt.add(&f->X5, M * C * 2, {{5, 8}});
+        lt.add(&f->Z0, M * C * 2, {{6, 7}});
+        lt.add(&f->U, M * C * 2, {{7, 7}});
+        lt.add(&f->GS, M * C * 2, {{8, 9}});
+        lt.add(&f->NAT, E * 128, {{12, 15}});
+        lt.add(&f->MIX, E * 192, {{13, 14}});
+        lt.add(&f->CMD, E * 288, {{15, 16}});
+    } else {
+        lt.add(&f->XF, LM * 64, {{1, 18}});
+        lt.add(&f->P00, M * 160, {{2, 6}});  // also chart_e's input (z0)
+        lt.add(&f->P11, M * 160, {{2, 3}});
+        lt.add(&f->FIRST, M * C * 2, {{3, 10}});
+        lt.add(&f->XA, M * C * 2, {{3, 9}, {15, 17}});  // the fp16 block streams (trunk, synthesis, exit tower), ping-pong
+        lt.add(&f->XB, M * C * 2, {{3, 9}});
+        lt.add(&f->SS, M * C * 2, {{3, 13}});
+        lt.add(&f->PB, LM * 32, {{4, 18}});
+        lt.add(&f->QKVG, M * QS * 2, {{4, 9}, {16, 16}});
+        lt.add(&f->O, M * C * 2, {{4, 13}, {16, 17}});
+        lt.add(&f->H1, M * 2 * C * 2, {{4, 7}, {16, 16}});
+        lt.add((void **)&f->LST, M * 8, {{4, 7}, {16, 16}});
+        lt.add(&f->X5, M * C * 2, {{5, 8}});
+        lt.add(&f->Z0, M * C * 2, {{6, 7}});
+        lt.add(&f->U, M * C * 2, {{7, 7}});
+        lt.add(&f->GS, M * C * 2, {{8, 15}});
+        lt.add(&f->BODY, M * C * 2, {{10, 11}});
+        lt.add(&f->R16, M * C * 2, {{13, 13}});
+        lt.add(&f->TM0, LM * 96, {{11, 12}});
+        lt.add(&f->T0, LM * 64, {{12, 14}});
+        lt.add(&f->TM1, LM * 96, {{13, 14}});
+        lt.add(&f->TACT, LM * 64, {{14, 19}});
+        lt.add(&f->SRC, M * C * 2, {{15, 17}});
+        lt.add(&f->DV, M * C * 2, {{17, 18}});
+        lt.add(&f->PHIN, LM * 128, {{18, 20}});
+        lt.add(&f->TL, LM * 32, {{19, 22}});
+        lt.add(&f->AB, LM * 192, {{20, 21}});
+        lt.add(&f->V, LM * 96, {{21, 22}});
+        lt.add(&f->TO, LM * 32, {{22, 23}});
+    }
     if (!lt.assign(r)) return refuse(why, "out of GPU memory"), nullptr;
     const size_t nt = (size_t)((w + 15) / 16) * ((h + 15) / 16);
     f->DQ = (float *)r.alloc(3 * nt * 24 * 4);
@@ -532,7 +606,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
     if (!gprepare(ops, s, why)) return nullptr;
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
-    f->what = std::string(f->v2 ? "FlashRelay v2" : "FlashRelay") + " 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, Haar phase head, fp16 streams";
+    f->what = std::string(f->contour ? "FlashRelay contour" : f->v2 ? "FlashRelay v2" : "FlashRelay") + " 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, " + (f->contour ? "contour" : "Haar phase") + " head, fp16 streams";
     return std::unique_ptr<ImgNet>(f.release());
 }
 
@@ -556,14 +630,15 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     static const bool no_c128 = std::getenv("AJI_FR_GCONV") != nullptr;
     // rcond (v2): the input RMS-conditioned (fr_rms's factors into RSC, fr_conv128 scales its halo; 128 -> 128 only)
     auto conv16 = [&](GOp &op, const void *src, int ss, void *dst, int ds, int hh, int ww, GAct act, const void *r1 = nullptr, int s1 = 0,
-                      bool a32 = true, bool frag = true, bool rcond = false) -> cudaError_t {
+                      bool a32 = true, bool frag = true, bool rcond = false, bool rep = false) -> cudaError_t {
+        if (rep && !rcond) return cudaErrorNotSupported;
         if (rcond && (!frag || !op.frag128 || act != GAct::None || no_c128 || op.frag_k != C || ss != C)) return cudaErrorNotSupported;
         if (frag && op.frag128 && act == GAct::None && !no_c128) {
             // (planning: fr_conv128 refuses only misaligned strides or buffers, none of which this net has)
             if (collect) return cudaSuccess;
             if (rcond) {
                 CK(fr_rms(src, ss, C, ww * hh, RSC, nullptr, 0, s));
-                return fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k, RSC);
+                return fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k, RSC, rep);
             }
             const cudaError_t e = fr_conv128(op.frag128, op.w->bias, src, ss, dst, ds, r1, s1, ww, hh, a32, s, false, op.frag_k);
             if (e != cudaErrorNotSupported || !op.w->frag) return e;
@@ -626,6 +701,7 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
                 for (int hh = 0; hh < 4; hh++) q.qk_qf[hh] = b.qf[hh];
             }
             CK(tblk(q, s));
+            if (b.sq_a) CK(fr_smooth_q((uint16_t *)QKVG + 160, QW, q.x, C, b.sq_a, b.sq_asum, b.sq_b0, b.n1.eps, w, h, s));
         }
         pr.mark(P_QKV);
         TLaneAttn t;
@@ -818,6 +894,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         if (gi == 0) CK(crossing(cross[0], xs));
         if (gi == 2) {
             CK(crossing(cross[1], xs));
+            if (contour) {
+                CK(gemm_add16_unz(*rev2, SS, xs));
+                continue;
+            }
             // the side tap of the (1,1) stream now, of the trunk after the feedback below
             void *Q1 = H1, *Q2 = (uint16_t *)H1 + (size_t)M * 64;
             CK(conv16(side_tap, SS, C, Q2, 64, h, w, GAct::None, nullptr, 0, !acc16));
@@ -854,6 +934,29 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     // (fp16 there: -0.1 to -0.17 dB a conv at 640x480), but for in_conv and the second tail_mix (no loss)
     CK(conv16(conv_g5, X5, C, GS, C, h, w, GAct::None, X5, C, !acc16, true, v2));  // g_state
     pr.mark(P_CONV);
+    if (contour) {
+        xs = XA;
+        CK(conv16(conv_after, GS, C, xs, C, h, w, GAct::None, FIRST, C, true, true, true));
+        CK(block(refine[0], xs));
+        CK(block(refine[1], xs));
+        CK(conv16(context, xs, C, XB, C, h, w, GAct::None, nullptr, 0, true, true, true, true));
+        pr.mark(P_CONV);
+        // the head on the unpadded LR grid, its maps with a replicated one-pixel border; fp16 sums in both convs (fp32 in the
+        // second: 0.5 dB closer to PyTorch's fp32 at 75 dB, 60 us more at 640x480)
+        const int EW = w_in + 2, EH = h_in + 2;
+        K(fr_contour_weave(XB, XF, Wp, in, in_f32, w_in, h_in, basis, NAT, s));
+        CK(conv16(mix, NAT, 64, MIX, 96, EH, EW, GAct::None, nullptr, 0, false));
+        K(fr_contour_codes(NAT, MIX, w_in, h_in, s));
+        CK(conv16(control, NAT, 64, CMD, 144, EH, EW, GAct::None, nullptr, 0, false));
+        K(fr_contour_out(CMD, 144, in, in_f32, w_in, h_in, basis, out, out_f32, s));
+        pr.mark(P_UP);
+        if (!collect) {
+            char label[48];
+            snprintf(label, sizeof(label), "flashrelay %dx%d", w_in, h_in);
+            pr.report(label);
+        }
+        return cudaSuccess;
+    }
     CK(crossing(cross[3], GS));
     // 10-14: dual-origin tail
     CK(conv16(conv_after, GS, C, BODY, C, h, w, GAct::None, FIRST, C, true, true, v2));

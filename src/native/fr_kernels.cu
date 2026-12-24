@@ -732,17 +732,18 @@ __device__ __forceinline__ void c_prep_halo(unsigned char *hb, int tid, const fl
 }
 // the halo's scales (zero outside the map)
 template <int NT>
-__device__ __forceinline__ void c_load_rs(float *sr, const float *rs, int tx0, int ty0, int W, int H, int tid)
+__device__ __forceinline__ void c_load_rs(float *sr, const float *rs, int tx0, int ty0, int W, int H, int tid, bool rep)
 {
     for (int i = tid; i < C128_HP; i += NT) {
-        const int gy = ty0 - 1 + i / 18, gx = tx0 - 1 + i % 18;
+        int gy = ty0 - 1 + i / 18, gx = tx0 - 1 + i % 18;
+        if (rep) gy = min(max(gy, 0), H - 1), gx = min(max(gx, 0), W - 1);
         sr[i] = gy >= 0 && gy < H && gx >= 0 && gx < W ? __ldg(rs + (size_t)gy * W + gx) : 0.f;
     }
 }
 
 template <bool GELU, int KS = 8, bool RS = false>
 __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
-                                                    int s1, int W, int H, const float *rs)
+                                                    int s1, int W, int H, const float *rs, bool rep)
 {
     extern __shared__ __align__(128) unsigned char csm[];
     __shared__ float sr[RS ? C128_HP : 1];
@@ -752,7 +753,9 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
     auto stage = [&](int ks, int buf) {
         const uint32_t hb = sbase + buf * C128_STAGE, wb = hb + C128_HALO;
         for (int i = tid; i < C128_HP * 2; i += 256) {
-            const int px = i >> 1, c = i & 1, gy = ty0 - 1 + px / 18, gx = tx0 - 1 + px % 18;
+            const int px = i >> 1, c = i & 1;
+            int gy = ty0 - 1 + px / 18, gx = tx0 - 1 + px % 18;
+            if (rep) gy = min(max(gy, 0), H - 1), gx = min(max(gx, 0), W - 1);
             const bool ok = gy >= 0 && gy < H && gx >= 0 && gx < W;
             c_cp16(hb + px * 32 + ((c ^ ((px >> 2) & 1)) << 4), ok ? in + ((size_t)gy * W + gx) * sin + ks * 16 + c * 8 : in, ok ? 16 : 0);
         }
@@ -767,7 +770,7 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
 #pragma unroll
         for (int n = 0; n < 8; n++) acc[r][n][0] = acc[r][n][1] = 0u;
     if (RS) {
-        c_load_rs<256>(sr, rs, tx0, ty0, W, H, tid);
+        c_load_rs<256>(sr, rs, tx0, ty0, W, H, tid, rep);
         __syncthreads();
     }
     stage(0, 0);
@@ -991,7 +994,7 @@ __global__ void k_tail_phin(const half *tact, int st, const half *dv, int sdv, c
 
 template <bool GELU, int KS = 8, bool RS = false>
 __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
-                                                     int s1, int W, int H, const float *rs)
+                                                     int s1, int W, int H, const float *rs, bool rep)
 {
     extern __shared__ __align__(128) unsigned char csm[];
     __shared__ float sr[RS ? C128_HP : 1];
@@ -1001,7 +1004,9 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
     auto stage = [&](int ks, int buf) {
         const uint32_t hb = sbase + buf * C128_STAGE, wb = hb + C128_HALO;
         for (int i = tid; i < C128_HP * 2; i += 512) {
-            const int px = i >> 1, c = i & 1, gy = ty0 - 1 + px / 18, gx = tx0 - 1 + px % 18;
+            const int px = i >> 1, c = i & 1;
+            int gy = ty0 - 1 + px / 18, gx = tx0 - 1 + px % 18;
+            if (rep) gy = min(max(gy, 0), H - 1), gx = min(max(gx, 0), W - 1);
             const bool ok = gy >= 0 && gy < H && gx >= 0 && gx < W;
             c_cp16(hb + px * 32 + ((c ^ ((px >> 2) & 1)) << 4), ok ? in + ((size_t)gy * W + gx) * sin + ks * 16 + c * 8 : in, ok ? 16 : 0);
         }
@@ -1015,7 +1020,7 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
 #pragma unroll
         for (int n = 0; n < 8; n++) acc[r][n][0] = acc[r][n][1] = acc[r][n][2] = acc[r][n][3] = 0.f;
     if (RS) {
-        c_load_rs<512>(sr, rs, tx0, ty0, W, H, tid);
+        c_load_rs<512>(sr, rs, tx0, ty0, W, H, tid, rep);
         __syncthreads();
     }
     stage(0, 0);
@@ -1206,7 +1211,7 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 
 template <int KS>
 cudaError_t conv128_ks(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
-                       cudaStream_t s, bool gelu_in, const float *rs)
+                       cudaStream_t s, bool gelu_in, const float *rs, bool rep)
 {
     const dim3 grid((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16));
     if (gelu_in && rs) return cudaErrorNotSupported;
@@ -1219,7 +1224,7 @@ cudaError_t conv128_ks(const void *wfrag, const void *bias, const void *in, int 
         }();
         if (attrf != cudaSuccess) return attrf;
         (rs ? k_conv128f<false, KS, true> : gelu_in ? k_conv128f<true, KS> : k_conv128f<false, KS>)<<<grid, 512, C128_SMEM, s>>>(
-            (const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs);
+            (const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs, rep);
         return cudaGetLastError();
     }
     static const cudaError_t attr = [] {
@@ -1230,7 +1235,7 @@ cudaError_t conv128_ks(const void *wfrag, const void *bias, const void *in, int 
     }();
     if (attr != cudaSuccess) return attr;
     (rs ? k_conv128<false, KS, true> : gelu_in ? k_conv128<true, KS> : k_conv128<false, KS>)<<<grid, 256, C128_SMEM, s>>>(
-        (const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs);
+        (const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs, rep);
     return cudaGetLastError();
 }
 
@@ -1275,13 +1280,13 @@ cudaError_t fr_rms(const void *x, int sx, int C, int M, float *r, void *out, int
 }
 
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
-                       cudaStream_t s, bool gelu_in, int kin, const float *rs)
+                       cudaStream_t s, bool gelu_in, int kin, const float *rs, bool rep)
 {
     if ((kin != 128 && kin != 80) || sin % 8 || so % 8 || (r1 && s1 % 8) || ((uintptr_t)in | (uintptr_t)out | (uintptr_t)r1) % 16 || sin < kin || so < 128)
         return cudaErrorNotSupported;
     if (rs && kin != 128) return cudaErrorNotSupported;
-    return kin == 80 ? conv128_ks<5>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in, nullptr)
-                     : conv128_ks<8>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in, rs);
+    return kin == 80 ? conv128_ks<5>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in, nullptr, rep)
+                     : conv128_ks<8>(wfrag, bias, in, sin, out, so, r1, s1, w, h, acc32, s, gelu_in, rs, rep);
 }
 
 

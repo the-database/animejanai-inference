@@ -1,14 +1,15 @@
 """FlashRelay (github.com/Rift73/FlashRelay, MIT; flashrelay_arch.py vendored from commit 2b94794, v1 and v2)
 for libaji's native path.
 
-  python export.py OUT.onnx [--ckpt PATH] [--seed N] [--arch-version 1|2]
+  python export.py OUT.onnx [--ckpt PATH] [--seed N] [--arch-version 1|2|12]
       Writes the folded weights (prepare_for_export) as named fp32 initializers of a stub ONNX
       (input -> Identity -> output) that native/flashrelay.cpp recognises by its parameter names.
       Without --ckpt the weights are seeded and every parameter is randomised (the stock init zeroes
       most residual branches, so a parity test on it would only check the bicubic skip); --strong
       gives every branch an O(1) share of the output, for parity tests. A checkpoint's version (v1 or v2) is
       detected; --arch-version (default 1) picks the seeded model's. A v2 export carries upstream's
-      _flashrelay_schema marker, by which native/flashrelay.cpp runs v2.
+      _flashrelay_schema marker, by which native/flashrelay.cpp runs v2. 12 is upstream e5c2fa6's schema (the contour
+      head; flashrelay_contour_arch.py), also detected from a checkpoint.
   python export.py OUT.onnx ... --ref IN.f16 W H OUT.f16
       Also writes the PyTorch fp32 reference output (TF32 off) for a raw fp16 NCHW RGB input.
   python export.py --make-input OUT.f16 W H [--seed N]
@@ -29,7 +30,9 @@ from onnx import TensorProto, helper, numpy_helper
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flashrelay_arch import FlashRelay, flashrelay, normalize_state_dict  # noqa: E402
+import flashrelay_arch as base  # noqa: E402
+import flashrelay_contour_arch as contour  # noqa: E402
+from flashrelay_arch import normalize_state_dict  # noqa: E402
 
 
 def randomise(model: torch.nn.Module, seed: int, strong: bool = False) -> None:
@@ -77,9 +80,10 @@ def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int =
                 if isinstance(sd, dict) and k in sd:
                     sd = sd[k]
                     break
-        m = FlashRelay.from_state_dict(normalize_state_dict(sd))
+        sd = normalize_state_dict(sd)
+        m = (contour if "finish.context.coeff" in sd else base).FlashRelay.from_state_dict(sd)
     else:
-        m = flashrelay(2, arch_version=arch_version)
+        m = contour.flashrelay(2) if arch_version == 12 else base.flashrelay(2, arch_version=arch_version)
         randomise(m, seed, strong)
     m = copy.deepcopy(m).eval()
     m.prepare_for_export()
@@ -89,12 +93,23 @@ def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int =
 def write_onnx(m: torch.nn.Module, out: str) -> None:
     inits = []
     names = set()
+    head = isinstance(m, contour.FlashRelay)
     for k, v in list(m.state_dict().items()):
-        if v.dtype in (torch.int64, torch.long, torch.bool):
+        if v.dtype in (torch.int64, torch.long, torch.bool) or (head and k.startswith("finish.")):
             continue
         inits.append(numpy_helper.from_array(v.detach().float().cpu().numpy().astype(np.float32), name=k))
         names.add(k)
-    for k in ("perm_idx", "perm_sgn", "mean"):
+    if head:
+        # the contour head's effective kernels (its affine frames, DC attenuation and spectral bounds folded)
+        f = m.finish
+        cw, cb = f.context.kernel()
+        qw, qb = f.kernels()
+        for k, v in (
+            ("contour.context.weight", cw), ("contour.context.bias", cb), ("contour.mix.weight", f.mix.weight), ("contour.mix.bias", f.mix.bias),
+            ("contour.control.weight", qw), ("contour.control.bias", qb), ("contour.basis", f.sample.basis[1:]),
+        ):
+            inits.append(numpy_helper.from_array(v.detach().float().cpu().numpy().astype(np.float32), name=k))
+    for k in ("mean",) if head else ("perm_idx", "perm_sgn", "mean"):
         v = getattr(m, k)
         if k not in names:
             inits.append(numpy_helper.from_array(v.detach().float().cpu().numpy().astype(np.float32), name=k))
@@ -150,7 +165,7 @@ def main() -> None:
     p.add_argument("--ckpt")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--strong", action="store_true", help="random weights with every branch O(1) (parity tests)")
-    p.add_argument("--arch-version", type=int, default=1, choices=(1, 2), help="the seeded model's version (a checkpoint's is detected)")
+    p.add_argument("--arch-version", type=int, default=1, choices=(1, 2, 12), help="the seeded model's version (a checkpoint's is detected)")
     p.add_argument("--qk-scale", type=float, default=1.0, help="scale q / k content (a small value makes the position lanes dominate)")
     p.add_argument("--ref", nargs=4, metavar=("IN", "W", "H", "OUT"))
     p.add_argument("--make-input", nargs=3, metavar=("OUT", "W", "H"))
@@ -159,7 +174,7 @@ def main() -> None:
         make_input(a.make_input[0], int(a.make_input[1]), int(a.make_input[2]), a.seed)
         return
     m = build(a.ckpt, a.seed, a.strong, a.arch_version)
-    print(f"FlashRelay v{m.arch_version}")
+    print(f"FlashRelay v{getattr(m, 'arch_version', 12)}")
     if a.qk_scale != 1.0:
         with torch.no_grad():
             for mod in m.modules():
