@@ -348,3 +348,64 @@ Run-to-run spread 0.1-0.6%, except ESRGAN 2x at 480p (2.8%) and RIFE (1-2.5%). T
 Time at 1080p is 6.7-7.9x the 480p time for the upscalers (6.75x the pixels), but only 5x for
 TemporalFix and 3x for RIFE, whose 480p time is mostly fixed per-frame cost. So 480p does not
 predict 1080p for every model, and the check runs both sizes.
+
+## AMD Radeon RX 9070 XT (Vulkan) — baseline (2026-12-18)
+
+AMD Radeon RX 9070 XT (RDNA4, `1002:7550`, 16 GiB VRAM), Windows 11 Pro (build 26300), Adrenalin
+26.12.1 (`32.0.32031.5009`, Vulkan 1.4.367, LLPC). Video path (`bench/release_bench.py
+--backend vulkan` vs `--backend directml`), NV12 in/out, median of 3 fresh processes per case;
+MB = peak local VRAM increase held by the backend (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+The Vulkan baseline numbers are recorded in `bench/baseline-rx9070xt-vulkan.json`.
+
+Notes:
+- **Default family is `plain`:** RDNA4 reports subgroup size 64 with size control `[32..64]` (no
+  16-lane subgroups), so `sg16` is unavailable and `device.cpp` falls back to `plain`.
+- **`AJI_VK_FAMILY=cm16` runs 0 of 15 models today:** RDNA4 supports `16x16x16` fp16/fp32
+  cooperative matrices (42/42 `c32`/`tail1`/`tail3` unit tests pass at 65–85 dB), but AMD Vulkan
+  reports `maxComputeSharedMemorySize = 32768 B`, while the current `cm16` `c48`/`c64`/`gconv`
+  kernels require 36,288–46,656 B of shared memory and are rejected at configure time.
+- **Omissions:** `tfdat-2x` (`2x_bndl_animefilm_v3_..._fp16_op20`) is not in the shipped release
+  packs. At 1920x1080 on Vulkan, `fdat-m-4x` exceeds the 4095 MB `maxStorageBufferRange` limit
+  (needs an 8985 MB arena), and `fdat-xl-4x` / `hat-l-4x` / `dat2-4x` exceed the 16 GiB whole-frame
+  memory budget. DirectML cannot load the bf16 `hat-l-4x` / `dat2-4x` exports or `fdat-m-2x` at
+  1080p, and `fdat-xl-4x` at 1080p hits the 10 s ticket timeout.
+
+640x480 input (next to RTX 5090 CUDA-native reference above):
+
+| case | VK plain ms | fps | MB | DirectML ms | fps | MB | RTX 5090 CUDA ms | fps | MB |
+|---|---|---|---|---|---|---|---|---|---|
+| span-hd-balanced | 10.27 | 97.4 | 144 | 2.03 | 492.8 | 202 | 0.66 | 1519.2 | 62 |
+| span-hd-performance | 4.25 | 235.3 | 193 | 1.00 | 999.8 | 134 | 0.32 | 3155.2 | 52 |
+| compact-sd | 25.07 | 39.9 | 236 | 5.00 | 199.9 | 194 | 1.54 | 649.9 | 88 |
+| span-s-2x | 16.49 | 60.6 | 317 | 5.65 | 176.9 | 321 | 1.49 | 673.2 | 162 |
+| esrgan-2x | 200.44 | 5.0 | 412 | 31.17 | 32.1 | 1147 | 15.59 | 64.1 | 236 |
+| esrgan-4x | 715.77 | 1.4 | 1435 | 145.67 | 6.9 | 4325 | 60.95 | 16.4 | 786 |
+| fdat-m-2x | 118.68 | 8.4 | 471 | 98.16 | 10.2 | 583 | 11.56 | 86.5 | 212 |
+| fdat-m-4x | 441.46 | 2.3 | 1616 | 588.15 | 1.7 | 2223 | 47.78 | 20.9 | 736 |
+| fdat-xl-4x | 2301.40 | 0.4 | 2334 | 2784.11 | 0.4 | 2271 | 227.81 | 4.4 | 1112 |
+| hat-l-4x | 4828.74 | 0.2 | 1636 | - | - | - | 305.93 | 3.3 | 1232 |
+| dat2-4x | 1567.16 | 0.6 | 2146 | - | - | - | 144.67 | 6.9 | 1178 |
+| temporalfix-s3 | 8.15 | 122.7 | 205 | 4.36 | 229.3 | 484 | 0.63 | 1598.2 | 244 |
+| rife-4.26 | 6.24 | 160.2 | 124 | 2.51 | 398.9 | 247 | 0.68 | 1479.6 | 90 |
+| rife-4.26-heavy | 6.67 | 149.9 | 155 | 4.18 | 239.0 | 375 | 0.81 | 1229.2 | 120 |
+| rife-4.22-lite | 5.90 | 169.4 | 123 | 2.13 | 468.4 | 241 | 0.63 | 1595.7 | 88 |
+
+1920x1080 input (next to RTX 5090 CUDA-native reference above):
+
+| case | VK plain ms | fps | MB | DirectML ms | fps | MB | RTX 5090 CUDA ms | fps | MB |
+|---|---|---|---|---|---|---|---|---|---|
+| span-hd-balanced | 69.60 | 14.4 | 738 | 17.45 | 57.3 | 1336 | 4.75 | 210.6 | 384 |
+| span-hd-performance | 27.74 | 36.1 | 703 | 9.06 | 110.3 | 822 | 2.20 | 454.7 | 302 |
+| compact-sd | 173.87 | 5.8 | 862 | 36.45 | 27.4 | 1333 | 12.12 | 82.5 | 570 |
+| span-s-2x | 115.37 | 8.7 | 1558 | 47.80 | 20.9 | 2356 | 11.74 | 85.2 | 1012 |
+| esrgan-2x | 1214.83 | 0.8 | 2407 | 279.49 | 3.6 | 8550 | 109.85 | 9.1 | 752 |
+| esrgan-4x | 5027.51 | 0.2 | 9313 | 1105.10 | 0.9 | 17490 | 442.58 | 2.3 | 2826 |
+| fdat-m-2x | 789.92 | 1.3 | 2697 | - | - | - | 81.49 | 12.3 | 1224 |
+| fdat-m-4x | - | - | - | 5197.00 | 0.2 | 17441 | 324.73 | 3.1 | 4748 |
+| fdat-xl-4x | - | - | - | - | - | - | 1545.88 | 0.6 | 7008 |
+| hat-l-4x | - | - | - | - | - | - | 2145.71 | 0.5 | 8022 |
+| dat2-4x | - | - | - | - | - | - | 977.21 | 1.0 | 7772 |
+| temporalfix-s3 | 33.47 | 29.9 | 1169 | 31.16 | 32.1 | 3418 | 3.23 | 309.6 | 756 |
+| rife-4.26 | 15.72 | 63.6 | 561 | 13.82 | 72.4 | 1597 | 2.02 | 495.7 | 390 |
+| rife-4.26-heavy | 18.01 | 55.5 | 752 | 23.83 | 42.0 | 2622 | 2.57 | 389.0 | 584 |
+| rife-4.22-lite | 16.28 | 61.4 | 558 | 11.73 | 85.3 | 1595 | 2.01 | 498.4 | 388 |
