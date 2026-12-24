@@ -41,7 +41,63 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef AJI_ENCODE_CUDA_DL
+#ifdef AJI_ENCODE_NO_CUDA
+/* Built with AJI_CUDA=OFF (Vulkan / DirectML only): no CUDA SDK headers or
+ * libraries are linked. Stub the CUDA types and entry points so the shared
+ * encoder code compiles untouched; --backend tensorrt/cuda refuses cleanly. */
+#define CUDA_VERSION 0
+typedef int CUdevice;
+typedef int CUresult;
+typedef int cudaError_t;
+typedef void *CUcontext;
+typedef void *CUstream;
+typedef void *cudaStream_t;
+typedef void *cudaEvent_t;
+enum {
+    CUDA_SUCCESS = 0,
+    CUDA_ERROR_NOT_INITIALIZED = 3,
+    CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID = 50,
+    CU_DEVICE_ATTRIBUTE_PCI_BUS_ID = 33,
+    CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID = 34,
+    cudaSuccess = 0,
+    cudaErrorNoDevice = 100,
+    cudaStreamNonBlocking = 1,
+    cudaEventDisableTiming = 2,
+    cudaMemcpyDeviceToDevice = 3,
+};
+static inline const char *cudaGetErrorString(cudaError_t e)
+{
+    (void)e;
+    return "this aji_encode was built without CUDA";
+}
+static inline CUresult cuGetErrorString(CUresult e, const char **s)
+{
+    (void)e;
+    *s = "this aji_encode was built without CUDA";
+    return CUDA_SUCCESS;
+}
+static inline CUresult cuInit(unsigned int f) { (void)f; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuDeviceGetCount(int *n) { if (n) *n = 0; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuDeviceGet(CUdevice *d, int i) { (void)d; (void)i; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuDeviceGetName(char *s, int l, CUdevice d) { (void)s; (void)l; (void)d; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuDeviceGetAttribute(int *v, int a, CUdevice d) { (void)v; (void)a; (void)d; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuCtxPushCurrent(CUcontext c) { (void)c; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline CUresult cuCtxPopCurrent(CUcontext *c) { if (c) *c = NULL; return CUDA_ERROR_NOT_INITIALIZED; }
+static inline cudaError_t cudaStreamCreate(cudaStream_t *s) { (void)s; return cudaErrorNoDevice; }
+static inline cudaError_t cudaStreamCreateWithPriority(cudaStream_t *s, unsigned int f, int p) { (void)s; (void)f; (void)p; return cudaErrorNoDevice; }
+static inline cudaError_t cudaStreamDestroy(cudaStream_t s) { (void)s; return cudaSuccess; }
+static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return cudaErrorNoDevice; }
+static inline cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned int f) { (void)s; (void)e; (void)f; return cudaErrorNoDevice; }
+static inline cudaError_t cudaDeviceGetStreamPriorityRange(int *lo, int *hi) { if (lo) *lo = 0; if (hi) *hi = 0; return cudaErrorNoDevice; }
+static inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned int f) { (void)e; (void)f; return cudaErrorNoDevice; }
+static inline cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return cudaSuccess; }
+static inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { (void)e; (void)s; return cudaErrorNoDevice; }
+static inline cudaError_t cudaMemcpy2DAsync(void *dst, size_t dp, const void *src, size_t sp, size_t w, size_t h, int k, cudaStream_t s)
+{
+    (void)dst; (void)dp; (void)src; (void)sp; (void)w; (void)h; (void)k; (void)s;
+    return cudaErrorNoDevice;
+}
+#elif defined(AJI_ENCODE_CUDA_DL)
 #include "encode_cuda_dl.h"   /* Linux: CUDA loaded when first used */
 #else
 #include <cuda.h>
@@ -584,14 +640,15 @@ static enum AVPixelFormat get_hw_format(AVCodecContext *ctx,
             if (c) c->dec_hw = 1;
             return *p;
         }
-    /* NVDEC can't take this stream (libav drops cuda from the list once its
-     * hwaccel init fails, e.g. 4:4:4 H.264): --decoder auto carries on in
-     * software, and to_device uploads the frames */
+    /* NVDEC / D3D11VA can't take this stream (libav drops the hw pix_fmt from
+     * the list once its hwaccel init fails, e.g. 4:4:4 or Hi10P H.264):
+     * --decoder auto carries on in software, and to_device uploads the frames */
     if (c && c->o.decoder == DEC_AUTO) {
         for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
             const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(*p);
             if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
-                loge("NVDEC can't decode this stream; decoding on the CPU");
+                loge("%s can't decode this stream; decoding on the CPU",
+                     g_hw_pixfmt == AV_PIX_FMT_D3D11 ? "D3D11VA" : "NVDEC");
                 c->dec_sw = 1;
                 return *p;
             }
@@ -1213,11 +1270,11 @@ static void resolve_pixfmt(enc_ctx *c)
     case OUT_444P10:
         c->out_aji_fmt = AJI_FMT_YUV444P16; c->sw_fmt = AV_PIX_FMT_YUV444P16LE; break;
     }
-    /* DirectML writes the output in the input's format (4:2:0 only), so the
-     * host repack before upload produces the output format directly: an
-     * 8-bit source for a 10-bit file is widened there, and 4:2:2 / 4:4:4
-     * sources are subsampled. */
-    if (c->dml || c->vk)
+    /* DirectML / Windows Vulkan (aji_dml.cpp) convert NV12 <-> P010 on the GPU
+     * so D3D11VA 8-bit decodes stay zero-copy into 10-bit P010 outputs; only
+     * 4:2:2 / 4:4:4 sources (or Linux Vulkan frames) repack to out_aji_fmt on
+     * the host before upload. */
+    if (c->vk || (c->dml && c->src_aji_fmt == AJI_FMT_YUV444P16))
         c->src_aji_fmt = c->out_aji_fmt;
 
     /* The output keeps the source's transfer tags and HDR metadata (no tone
@@ -1275,13 +1332,13 @@ fail:
     return -1;
 }
 
-/* libavcodec has an NVDEC hwaccel for this codec (some profiles of it) */
-static int codec_has_cuda(const AVCodec *codec)
+/* libavcodec has a hwaccel of this device type for this codec */
+static int codec_has_hw(const AVCodec *codec, enum AVHWDeviceType type)
 {
     for (int i = 0;; i++) {
         const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
         if (!cfg) return 0;
-        if (cfg->device_type == AV_HWDEVICE_TYPE_CUDA &&
+        if (cfg->device_type == type &&
             (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
             return 1;
     }
@@ -1290,30 +1347,40 @@ static int codec_has_cuda(const AVCodec *codec)
 static int open_decoder(enc_ctx *c)
 {
     /* deinterlacing filters run on the CPU: decode there too */
+    const int use_d3d11 =
+#ifdef _WIN32
+        c->dml != 0;
+#else
+        0;
+#endif
     const int want_hw = (c->o.decoder != DEC_CPU) && !c->o.no_zerocopy &&
-                        !c->dml && !c->vk && !c->dgraph;
+                        !c->vk && !c->dgraph && (use_d3d11 || !c->dml);
     if (!want_hw)
         return open_cpu_decoder(c);
+    const enum AVHWDeviceType hwt = use_d3d11 ? AV_HWDEVICE_TYPE_D3D11VA
+                                              : AV_HWDEVICE_TYPE_CUDA;
+    const char *hwname = use_d3d11 ? "D3D11VA" : "NVDEC";
     const AVCodec *codec =
         avcodec_find_decoder(c->ifmt->streams[c->vstream]->codecpar->codec_id);
-    if (codec && !codec_has_cuda(codec) && c->o.decoder == DEC_AUTO) {
-        loge("NVDEC can't decode %s; decoding on the CPU", codec->name);
+    if (codec && !codec_has_hw(codec, hwt) && c->o.decoder == DEC_AUTO) {
+        loge("%s can't decode %s; decoding on the CPU", hwname, codec->name);
         return open_cpu_decoder(c);
     }
 
     if (!(c->dec = alloc_decoder(c))) return -1;
+    g_hw_pixfmt = use_d3d11 ? AV_PIX_FMT_D3D11 : AV_PIX_FMT_CUDA;
     c->dec->hw_device_ctx = av_buffer_ref(c->hw_device);
     c->dec->get_format = get_hw_format;
     c->dec->opaque = c;
     int r = avcodec_open2(c->dec, c->dec->codec, NULL);
     if (r < 0 && c->o.decoder == DEC_AUTO) {
-        loge("NVDEC open failed; falling back to CPU decode");
+        loge("%s open failed; falling back to CPU decode", hwname);
         return open_cpu_decoder(c);
     }
     if (r < 0) { AV(r); }
     c->nvdec = 1;
-    /* --decoder auto: NVDEC may still turn the stream down once it sees
-     * it (get_hw_format); keep the packets until then (dec_send) */
+    /* --decoder auto: the hw decoder may still turn the stream down once it
+     * sees it (get_hw_format); keep the packets until then (dec_send) */
     c->dec_hold = c->o.decoder == DEC_AUTO;
     return 0;
 fail:
@@ -2079,11 +2146,38 @@ static AVFrame *to_device(enc_ctx *c, AVFrame *fr)
                                   c->ring_depth + 8 +
                                   (c->reuse ? c->reuse_lag + 1 : 0))))
         goto fail;
-    if (fr->format == AV_PIX_FMT_CUDA) {
+#ifdef _WIN32
+    /* D3D11VA hardware-decoded frame in matching NV12/P010 format: blit its
+     * subresource directly on the GPU into a SHARED|SHARED_NTHANDLE src_pool
+     * texture (zero CPU readback). */
+    if (c->dml && !pad && !c->sq_before && fr->format == AV_PIX_FMT_D3D11 &&
+        fr->hw_frames_ctx &&
+        ((AVHWFramesContext *)fr->hw_frames_ctx->data)->sw_format == sw) {
+        dev = av_frame_alloc();
+        if (!dev || av_hwframe_get_buffer(c->src_pool, dev, 0) < 0) {
+            loge("D3D11VA source texture alloc failed");
+            goto fail;
+        }
+        AVHWDeviceContext *dc = (AVHWDeviceContext *)c->hw_device->data;
+        AVD3D11VADeviceContext *dx = (AVD3D11VADeviceContext *)dc->hwctx;
+        D3D11_BOX box = {0, 0, 0, (UINT)c->src_w, (UINT)c->src_h, 1};
+        dx->lock(dx->lock_ctx);
+        ID3D11DeviceContext_CopySubresourceRegion(
+            dx->device_context, (ID3D11Resource *)dev->data[0],
+            (UINT)(intptr_t)dev->data[1], 0, 0, 0,
+            (ID3D11Resource *)fr->data[0], (UINT)(intptr_t)fr->data[1], &box);
+        dx->unlock(dx->lock_ctx);
+        av_frame_copy_props(dev, fr);
+        av_frame_free(&fr);
+        return dev;
+    }
+#endif
+    if (fr->format == AV_PIX_FMT_CUDA || fr->format == AV_PIX_FMT_D3D11) {
         host = av_frame_alloc();
         if (!host || av_hwframe_transfer_data(host, fr, 0) < 0) {
-            loge("download of a %s NVDEC frame failed", av_get_pix_fmt_name(
-                 ((AVHWFramesContext *)fr->hw_frames_ctx->data)->sw_format));
+            loge("download of a %s %s frame failed", av_get_pix_fmt_name(
+                 ((AVHWFramesContext *)fr->hw_frames_ctx->data)->sw_format),
+                 fr->format == AV_PIX_FMT_D3D11 ? "D3D11VA" : "NVDEC");
             goto fail;
         }
     }
@@ -2211,6 +2305,9 @@ static void inject_profile(const char *vcodec, enum out_pixfmt pf,
         p = pf == OUT_420P10 ? "high10" : NULL;
     } else if (!strcmp(vcodec, "hevc_amf") || !strcmp(vcodec, "hevc_qsv")) {
         p = pf == OUT_420P10 ? "main10" : NULL;
+    } else if (!strcmp(vcodec, "av1_amf") && pf == OUT_420P10 &&
+               !av_dict_get(*opts, "bitdepth", 0, 0)) {
+        av_dict_set(opts, "bitdepth", "10", 0);
     }   /* av1_*: the "main" profile covers 10-bit; h264_amf/h264_qsv have no
          * 10-bit (rejected in main) */
     if (p)
@@ -2293,9 +2390,11 @@ static int open_encoder(enc_ctx *c, AVFrame *first)
     if (c->out_sar.num > 0 && c->out_sar.den > 0)
         c->enc->sample_aspect_ratio = c->out_sar;
 
-    int hw = is_nvenc(c->o.vcodec) && first->hw_frames_ctx &&
-             (first->format == AV_PIX_FMT_CUDA ||
-              first->format == AV_PIX_FMT_D3D11);
+    int hw = first->hw_frames_ctx &&
+             ((is_nvenc(c->o.vcodec) &&
+               (first->format == AV_PIX_FMT_CUDA ||
+                first->format == AV_PIX_FMT_D3D11)) ||
+              (is_amf(c->o.vcodec) && first->format == AV_PIX_FMT_D3D11));
     if (hw) {
         c->enc->pix_fmt = first->format;
         c->enc->hw_frames_ctx = av_buffer_ref(first->hw_frames_ctx);
@@ -2303,8 +2402,9 @@ static int open_encoder(enc_ctx *c, AVFrame *first)
     } else {
         c->enc->pix_fmt = c->out_pixfmt;
     }
-    /* the encoder runs on the upscaling GPU when it's the same vendor */
-    if (is_amf(c->o.vcodec))
+    /* the encoder runs on the upscaling GPU when it's the same vendor; skip
+     * when AMF already receives zero-copy D3D11 frames via hw_frames_ctx */
+    if (is_amf(c->o.vcodec) && !hw)
         amf_pick_adapter(c->enc, c->gpu_vendor == 0x1002 ? c->gpu_index : -1);
     if (is_qsv(c->o.vcodec))
         qsv_pick_adapter(c->enc, c->gpu_vendor == 0x8086 ? c->gpu_index : -1);
@@ -3123,9 +3223,12 @@ static double encode_fps(enc_ctx *c)
  * them. */
 static int nvenc_takes(const enc_ctx *c, const AVFrame *f)
 {
-    if (!is_nvenc(c->o.vcodec) || c->is_444 || c->pad_r || c->pad_b ||
-        !f->hw_frames_ctx ||
-        (f->format != AV_PIX_FMT_CUDA && f->format != AV_PIX_FMT_D3D11))
+    const int can_zc =
+        (is_nvenc(c->o.vcodec) &&
+         (f->format == AV_PIX_FMT_CUDA || f->format == AV_PIX_FMT_D3D11)) ||
+        (is_amf(c->o.vcodec) && f->format == AV_PIX_FMT_D3D11 &&
+         !c->o.no_zerocopy);
+    if (!can_zc || c->is_444 || c->pad_r || c->pad_b || !f->hw_frames_ctx)
         return 0;
     if (f->format == AV_PIX_FMT_D3D11 && resize_needed(c))
         return 0;                       /* scale_cuda is CUDA-only */
@@ -3248,6 +3351,36 @@ encode:
     /* Clone before sending so the queued frame owns its own pts (callers
      * reuse frame objects across emits — e.g. RIFE scene-dup) and the
      * underlying buffer stays ref-counted for the encoder's lifetime. */
+#ifdef _WIN32
+    /* FFmpeg's amfenc asserts frame->hw_frames_ctx->data == avctx->hw_frames_ctx->data
+     * (e.g. RIFE-only chains emit source frames from src_pool and interpolated
+     * frames from aji_pool). GPU-copy into the encoder's pool when they differ. */
+    if (c->enc->hw_frames_ctx && to_encode->hw_frames_ctx &&
+        to_encode->format == AV_PIX_FMT_D3D11 &&
+        to_encode->hw_frames_ctx->data != c->enc->hw_frames_ctx->data) {
+        AVFrame *rebound = av_frame_alloc();
+        if (!rebound) { loge("av_frame_alloc failed"); goto done; }
+        if (av_hwframe_get_buffer(c->enc->hw_frames_ctx, rebound, 0) < 0) {
+            loge("hwframe_get_buffer (amf pool rebind) failed");
+            av_frame_free(&rebound);
+            goto done;
+        }
+        AVHWFramesContext *fc = (AVHWFramesContext *)c->enc->hw_frames_ctx->data;
+        AVD3D11VADeviceContext *dx = (AVD3D11VADeviceContext *)fc->device_ctx->hwctx;
+        dx->lock(dx->lock_ctx);
+        ID3D11DeviceContext_CopySubresourceRegion(
+            dx->device_context,
+            (ID3D11Resource *)rebound->data[0], (UINT)(intptr_t)rebound->data[1],
+            0, 0, 0,
+            (ID3D11Resource *)to_encode->data[0], (UINT)(intptr_t)to_encode->data[1],
+            NULL);
+        dx->unlock(dx->lock_ctx);
+        av_frame_copy_props(rebound, to_encode);
+        av_frame_free(&resized);
+        resized = rebound;
+        to_encode = rebound;
+    }
+#endif
     {
         AVFrame *sendf = av_frame_clone(to_encode);
         if (!sendf) { loge("av_frame_clone failed"); goto done; }
@@ -4896,7 +5029,18 @@ int main(int argc, char **argv)
     if (!av_strcasecmp(c.o.backend, "directml")) {
         c.dml = 1;
     } else if (!av_strcasecmp(c.o.backend, "vulkan")) {
+#ifdef _WIN32
+        /* On Windows, aji_vk.dll natively takes D3D11 textures (zero-copy
+         * D3D12<->Vulkan interop), unlocking D3D11VA hardware decode and
+         * zero-copy AMF/NVENC encode. Set AJI_ENCODE_VK_FRAMES=1 for libav
+         * Vulkan frames (aji_create_vk) instead. */
+        if (!getenv("AJI_ENCODE_VK_FRAMES"))
+            c.dml = 1;
+        else
+            c.vk = 1;
+#else
         c.vk = 1;
+#endif
     } else if (av_strcasecmp(c.o.backend, "tensorrt") &&
                av_strcasecmp(c.o.backend, "tensorrt-rtx") &&
                av_strcasecmp(c.o.backend, "cuda")) {

@@ -11,7 +11,15 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
 
+#ifndef COLB
+#define COLB 0
+#endif
+
+#if COLB
+layout(local_size_x = 256) in;
+#else
 layout(local_size_x = 128) in;
+#endif
 
 layout(push_constant) uniform PC { int entry; int u0; int u1; int u2; } pc;
 layout(std430, binding = 7) readonly buffer Params { ivec4 params[]; };
@@ -20,6 +28,9 @@ layout(std430, binding = 2) buffer ArF { float arf[]; };
 layout(std430, binding = 2) buffer ArV { uvec4 arv[]; };
 layout(std430, binding = 4) readonly buffer WF { float wf[]; };
 layout(std430, binding = 5) readonly buffer WH { float16_t wh[]; };
+#if COLB
+layout(std430, binding = 5) readonly buffer WHV { uvec4 whv[]; };
+#endif
 
 int prm(int k) { return params[pc.entry * 16 + (k >> 2)][k & 3]; }
 float prmf(int k) { return intBitsToFloat(prm(k)); }
@@ -96,6 +107,136 @@ uvec4 a_vec8(Map A, int r, int k, int M)
 #define A_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B_T coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 
+#if COLB
+// AMD RDNA3/4: 8 subgroups of 32 (2x4 grid over 64x64: each subgroup does 32x16 = 2 acc tiles),
+// KC = 64 in vectorized uvec4 sa (9,216 B), column-major B loads via uvec4 whv (buffer_load_b64),
+// and 32-row half-staged fp32 sc (8,704 B) -> 17,920 B total LDS (3 WGs/CU = 24 waves/CU = 6/SIMD).
+const int KC = 64;
+const int AP = KC + 8;  // 72 halfs = 9 uvec4s per row
+const int CP_ = 68;     // 68 floats per row
+shared uvec4 sa[64 * (AP / 8)];
+shared float sc[32 * CP_];
+
+uvec4 pack8_f32(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7)
+{
+    return uvec4(packFloat2x16(f16vec2(float16_t(v0), float16_t(v1))),
+                 packFloat2x16(f16vec2(float16_t(v2), float16_t(v3))),
+                 packFloat2x16(f16vec2(float16_t(v4), float16_t(v5))),
+                 packFloat2x16(f16vec2(float16_t(v6), float16_t(v7))));
+}
+
+void main()
+{
+    const int M = prm(16), K = prm(17), N = prm(18), acti = prm(19), last = prm(20), wo = prm(21), bo = prm(22);
+    const int cso = prm(29), a2s = prm(30);
+    const float slope = prmf(28);
+    const Map A = map(0), O = map(1), A1 = map(2), A2 = map(3);
+    const int tid = int(gl_LocalInvocationIndex), sg = int(gl_SubgroupID);
+    const int sg_m = sg >> 2, sg_n = sg & 3;
+    const int m0 = int(gl_WorkGroupID.y) * 64, n0 = int(gl_WorkGroupID.x) * 64;
+    const bool va = !A.f32 && (A.stride & 7) == 0 && (A.base & 7u) == 0u && (A.off & 7) == 0 && (prm(31) == 0 || (prm(34) & 7) == 0);
+    const bool vo = !O.f32 && (O.stride & 7) == 0 && (O.base & 7u) == 0u && (O.off & 7) == 0;
+    const bool va1 = !A1.none && !A1.f32 && (A1.stride & 7) == 0 && (A1.base & 7u) == 0u && (A1.off & 7) == 0;
+    const bool va2 = !A2.none && !A2.f32 && (A2.stride & 7) == 0 && (A2.base & 7u) == 0u && (A2.off & 7) == 0;
+    ACC_T acc[2];
+    acc[0] = ACC_T(0.0);
+    acc[1] = ACC_T(0.0);
+    const int b_col = n0 + sg_n * 16;
+    const bool b_live = b_col < N;
+    const uint k8 = uint(K >> 3);
+    const uint b_base8 = uint((wo + b_col * K) >> 3);
+    for (int kb = 0; kb < K; kb += KC) {
+        const int kn = min(KC, K - kb);  // multiple of 16 (16, 32, 48, or 64)
+        const int kn8 = kn >> 3;
+        // 64 rows x kn8 uvec4s, 256 threads -> at most 2 iterations per thread
+        for (int i = tid; i < 64 * kn8; i += 256) {
+            const int r = i / kn8, c8 = i - r * kn8, c = c8 << 3, gm = m0 + r;
+            uvec4 q;
+            if (va) {
+                q = a_vec8(A, gm, kb + c, M);
+            } else {
+                q = pack8_f32(a_elem(A, gm, kb + c + 0, M), a_elem(A, gm, kb + c + 1, M),
+                              a_elem(A, gm, kb + c + 2, M), a_elem(A, gm, kb + c + 3, M),
+                              a_elem(A, gm, kb + c + 4, M), a_elem(A, gm, kb + c + 5, M),
+                              a_elem(A, gm, kb + c + 6, M), a_elem(A, gm, kb + c + 7, M));
+            }
+            sa[r * (AP / 8) + c8] = q;
+        }
+        barrier();
+        if (b_live) {
+            for (int kk = 0; kk < kn; kk += 16) {
+                B_T b;
+                coopMatLoad(b, whv, b_base8 + uint((kb + kk) >> 3), k8, gl_CooperativeMatrixLayoutColumnMajor);
+                A_T a0, a1;
+                coopMatLoad(a0, sa, uint((sg_m * 32 + 0) * (AP / 8) + (kk >> 3)), uint(AP / 8), gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, sa, uint((sg_m * 32 + 16) * (AP / 8) + (kk >> 3)), uint(AP / 8), gl_CooperativeMatrixLayoutRowMajor);
+                acc[0] = coopMatMulAdd(a0, b, acc[0]);
+                acc[1] = coopMatMulAdd(a1, b, acc[1]);
+            }
+        }
+        barrier();
+    }
+    // Epilogue in two 32-row halves: 256 threads = 32 rows x 8 groups of 8 contiguous channels.
+    const int rr = tid >> 3, cc = (tid & 7) << 3, c = n0 + cc;
+    [[unroll]] for (int hm = 0; hm < 2; hm++) {
+        if (hm > 0) barrier();
+        if (sg_m == hm) {
+            coopMatStore(acc[0], sc, uint(0 * CP_ + sg_n * 16), uint(CP_), gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[1], sc, uint(16 * CP_ + sg_n * 16), uint(CP_), gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        const int r = m0 + hm * 32 + rr;
+        if (r < M && c < N) {
+            float v[8];
+            [[unroll]] for (int j = 0; j < 8; j++) v[j] = sc[rr * CP_ + cc + j];
+            if (bo >= 0) {
+                [[unroll]] for (int j = 0; j < 8; j++) v[j] += wf[bo + c + j];
+            }
+            if (last == 0 && acti != 0) {
+                [[unroll]] for (int j = 0; j < 8; j++) v[j] = act(v[j], acti, slope);
+            }
+            if (cso >= 0) {
+                [[unroll]] for (int j = 0; j < 8; j++) v[j] *= arf[cso + c + j];
+            }
+            if (!A1.none) {
+                if (va1) {
+                    const uvec4 q1 = arv[(A1.base + uint(r) * uint(A1.stride) + uint(A1.off + c)) >> 3];
+                    [[unroll]] for (int j = 0; j < 4; j++) {
+                        const vec2 h = unpackHalf2x16(q1[j]);
+                        v[2 * j] += h.x;
+                        v[2 * j + 1] += h.y;
+                    }
+                } else {
+                    [[unroll]] for (int j = 0; j < 8; j++) v[j] += ld(A1, uint(r), c + j);
+                }
+            }
+            if (!A2.none) {
+                if (va2) {
+                    const uvec4 q2 = arv[(A2.base + uint(r) * uint(A2.stride) + uint(A2.off + c)) >> 3];
+                    [[unroll]] for (int j = 0; j < 4; j++) {
+                        const vec2 h = unpackHalf2x16(q2[j]);
+                        v[2 * j] += h.x * (a2s >= 0 ? arf[a2s + c + 2 * j] : 1.0);
+                        v[2 * j + 1] += h.y * (a2s >= 0 ? arf[a2s + c + 2 * j + 1] : 1.0);
+                    }
+                } else {
+                    [[unroll]] for (int j = 0; j < 8; j++)
+                        v[j] += ld(A2, uint(r), c + j) * (a2s >= 0 ? arf[a2s + c + j] : 1.0);
+                }
+            }
+            if (last != 0 && acti != 0) {
+                [[unroll]] for (int j = 0; j < 8; j++) v[j] = act(v[j], acti, slope);
+            }
+            if (vo) {
+                arv[(O.base + uint(r) * uint(O.stride) + uint(O.off + c)) >> 3] =
+                    pack8_f32(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+            } else {
+                [[unroll]] for (int j = 0; j < 8; j++)
+                    if (c + j < N) st(O, uint(r), c + j, v[j]);
+            }
+        }
+    }
+}
+#else
 const int KC = 32;       // input channels staged a barrier
 const int AP = KC + 8;   // A tile row pitch (halfs)
 const int CP_ = 68; // staging row pitch (floats)
@@ -158,3 +299,4 @@ void main()
         st(O, uint(r), c, v);
     }
 }
+#endif

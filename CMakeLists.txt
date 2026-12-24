@@ -285,7 +285,7 @@ else()
 endif()
 else()
     message(STATUS "AJI_CUDA=OFF: skipping aji_trt, aji_trtrtx, the native CUDA kernels, "
-                   "aji_harness, aji_encode and the CUDA tests")
+                   "aji_harness and the CUDA tests")
 endif()  # AJI_CUDA
 
 # aji_image: image-ABI CLI harness (PNM in/out); any backend via aji.dll.
@@ -315,11 +315,12 @@ if(TARGET aji_trtrtx)
 endif()
 set_target_properties(aji_harness PROPERTIES
     BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
+endif()  # AJI_CUDA: aji_harness
 
 # aji_encode: offline file->file upscale/interpolate CLI. aji_harness's
-# libaji call sequence + real libav demux/decode/encode/mux, on TensorRT or
-# DirectML (Windows). Built only when the ffmpeg/libav development libraries are present;
-# on Windows pass -DAJI_FFMPEG_ROOT=<dir with include/ and lib/>.
+# libaji call sequence + real libav demux/decode/encode/mux, on TensorRT,
+# DirectML (Windows), or Vulkan. Built whenever the ffmpeg/libav development
+# libraries are present; on Windows pass -DAJI_FFMPEG_ROOT=<dir with include/ and lib/>.
 if(WIN32)
     set(AJI_FFMPEG_ROOT "" CACHE PATH "ffmpeg dev root (include/, lib/)")
     if(AJI_FFMPEG_ROOT)
@@ -327,18 +328,22 @@ if(WIN32)
         add_executable(aji_encode src/encode.c src/utf8-argv.manifest)
         target_include_directories(aji_encode PRIVATE "${AJI_FFMPEG_ROOT}/include")
         target_link_directories(aji_encode PRIVATE "${AJI_FFMPEG_ROOT}/lib")
-        target_link_libraries(aji_encode PRIVATE aji CUDA::cudart CUDA::cuda_driver
+        target_link_libraries(aji_encode PRIVATE aji
             avformat avcodec avutil avfilter swscale
             dxgi dxguid)   # AMF adapter selection
-        # --backend directml makes no CUDA call; delay-loading the CUDA DLLs
-        # lets aji_encode start on machines without the NVIDIA driver
-        # (nvcuda.dll) or the TensorRT component pack (cudart).
-        target_link_options(aji_encode PRIVATE /DELAYLOAD:nvcuda.dll
-            /DELAYLOAD:cudart64_${CUDAToolkit_VERSION_MAJOR}.dll)
-        target_link_libraries(aji_encode PRIVATE delayimp)
-        add_dependencies(aji_encode aji_trt aji_cuda)
-        set_target_properties(aji_encode PROPERTIES
-            BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
+        if(AJI_CUDA)
+            target_link_libraries(aji_encode PRIVATE CUDA::cudart CUDA::cuda_driver delayimp)
+            # --backend directml / vulkan make no CUDA call; delay-loading the CUDA DLLs
+            # lets aji_encode start on machines without the NVIDIA driver
+            # (nvcuda.dll) or the TensorRT component pack (cudart).
+            target_link_options(aji_encode PRIVATE /DELAYLOAD:nvcuda.dll
+                /DELAYLOAD:cudart64_${CUDAToolkit_VERSION_MAJOR}.dll)
+            add_dependencies(aji_encode aji_trt aji_cuda)
+            set_target_properties(aji_encode PROPERTIES
+                BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
+        else()
+            target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_NO_CUDA=1)
+        endif()
     else()
         message(STATUS "AJI_FFMPEG_ROOT not set; skipping aji_encode target")
     endif()
@@ -351,22 +356,25 @@ else()
     if(FFMPEG_FOUND)
         find_package(Threads REQUIRED)    # --preview-session's stdin reader
         add_executable(aji_encode src/encode.c)
-        # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
-        # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
-        # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
-        # TensorRT pack.
-        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1)
-        target_include_directories(aji_encode SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-        target_link_libraries(aji_encode PRIVATE
-            aji CUDA::cudart_static ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
-        add_dependencies(aji_encode aji_trt aji_cuda)
-        set_target_properties(aji_encode PROPERTIES
-            BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
+        target_link_libraries(aji_encode PRIVATE aji PkgConfig::FFMPEG Threads::Threads)
+        if(AJI_CUDA)
+            # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
+            # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
+            # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
+            # TensorRT pack.
+            target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1)
+            target_include_directories(aji_encode SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+            target_link_libraries(aji_encode PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS})
+            add_dependencies(aji_encode aji_trt aji_cuda)
+            set_target_properties(aji_encode PROPERTIES
+                BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
+        else()
+            target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_NO_CUDA=1)
+        endif()
     else()
         message(STATUS "ffmpeg/libav not found via pkg-config; skipping aji_encode target")
     endif()
 endif()
-endif()  # AJI_CUDA: aji_harness, aji_encode
 
 # aji_dml: DirectML backend (Windows only). Needs the ONNX Runtime
 # DirectML headers (Microsoft.ML.OnnxRuntime.DirectML nupkg) and the

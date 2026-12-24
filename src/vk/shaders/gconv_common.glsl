@@ -31,6 +31,10 @@
 // bits), 13 cinp, 14 IH, 15 IW (the input size: with UP2 the upsampled one), 16 sy, 17 kch, 18 clamp
 // (OUT 3: the output clamped to [0, 1], a final Clip).
 
+#ifndef COLB
+#define COLB 0
+#endif
+
 const int TW = 16, S = STRIDE;
 const int HR = (TH - 1) * S + 3, HC = (TW - 1) * S + 3, HP = HR * HC;  // halo rows, columns
 const int SP = COUTP + 8;
@@ -69,7 +73,11 @@ layout(std430, binding = 2) writeonly buffer Dst { float16_t dst_h[]; };  // NCH
 #else
 layout(std430, binding = 2) writeonly buffer Dst { uvec4 dst_v[]; };
 #endif
+#if COLB && OUT != 3
+layout(std430, binding = 4) readonly buffer Bias { uvec4 bias_v[]; };  // [nz * COUTP / 8]
+#else
 layout(std430, binding = 4) readonly buffer Bias { float16_t bias_h[]; };  // [COUTP]
+#endif
 
 shared uvec4 sm[SM_TOTAL];
 
@@ -86,6 +94,41 @@ void fill_chunk(int chunk, int kch, int tid, int nth, int tx0, int ty0)
     const int IH = prm(14), IW = prm(15), kp8 = (kch + 8) / 8;
     const int iy0 = ty0 * S - 1, ix0 = tx0 * S - 1;
 #if IN == 0
+#if COLB
+    // For IN == 0, kch is 16, 32, or 64 -> VPI = kch / 8 is a power of 2 (2, 4, or 8): replace
+    // runtime software division i / VPI with shifts/masks, and batch 4 loads per loop iteration so
+    // global memory latency overlaps instead of serializing on s_wait_loadcnt 0x0.
+    const int VPI = kch >> 3, vmask = VPI - 1, vshift = findLSB(VPI);
+    const int soff8 = (prm(2) + chunk * kch) >> 3, sstride8 = prm(3) >> 3;
+    const int total = HP * VPI;
+    const int stride4 = nth * 4;
+    for (int base = tid; base < total; base += stride4) {
+        uvec4 tmp[4];
+        int dst[4];
+        [[unroll]] for (int b = 0; b < 4; b++) {
+            const int i = base + b * nth;
+            if (i < total) {
+                const int px = i >> vshift, v = i & vmask;
+                const int py = px / HC, pxx = px - py * HC;
+                const int yy = iy0 + py, xx = ix0 + pxx;
+                uvec4 a = uvec4(0);
+                if (yy >= 0 && yy < IH && xx >= 0 && xx < IW) {
+#if UP2
+                    const int sp = (yy >> 1) * (IW >> 1) + (xx >> 1);
+#else
+                    const int sp = yy * IW + xx;
+#endif
+                    a = src_v[sp * sstride8 + soff8 + v];
+                }
+                tmp[b] = a;
+                dst[b] = px * kp8 + v;
+            }
+        }
+        [[unroll]] for (int b = 0; b < 4; b++) {
+            if (base + b * nth < total) sm[dst[b]] = tmp[b];
+        }
+    }
+#else
     const int VPI = kch / 8, soff = prm(2), sstride = prm(3);
     for (int i = tid; i < HP * VPI; i += nth) {
         const int px = i / VPI, v = i % VPI;
@@ -101,6 +144,7 @@ void fill_chunk(int chunk, int kch, int tid, int nth, int tx0, int ty0)
         }
         sm[px * kp8 + v] = a;
     }
+#endif
 #elif IN == 1
     const int soff = prm(2), plane = IH * IW;
     for (int px = tid; px < HP; px += nth) {
@@ -171,6 +215,73 @@ float act(float v)
 #endif
 }
 
+#if COLB && OUT != 3
+// Subgroup-local coalesced writer for AMD RDNA3/4 (no 2nd workgroup barrier, 128-bit bias loads).
+void write_out_sg(int row0, int wr, int tx0, int ty0, int H, int W)
+{
+    const int lane = int(gl_SubgroupInvocationID);
+    const int zc = zs() * COUTP, zc8 = zc >> 3;
+    const int VPO = COUTP / 8;
+    const int dstride = prm(5), dstride8 = dstride >> 3, doff8 = (prm(4) + zc) >> 3;
+#if NRES >= 1
+    const int r1off8 = (prm(6) + zc) >> 3, r1stride8 = prm(7) >> 3;
+    const float c1 = prmf(10);
+#endif
+#if NRES >= 2
+    const int r2off8 = (prm(8) + zc) >> 3, r2stride8 = prm(9) >> 3;
+    const float c2 = prmf(11);
+#endif
+#if R > 1
+    const int sy = prm(16), prm4 = prm(4);
+#endif
+    uvec4 bv[VPO / 2];
+    int px_k[VPO / 2], v_k[VPO / 2];
+    [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+        const int q = k * 32 + lane;
+        const int px = q / VPO, v = q - px * VPO;
+        px_k[k] = px;
+        v_k[k] = v;
+        bv[k] = bias_v[zc8 + v];
+    }
+    [[unroll]] for (int i = 0; i < wr; i++) {
+        const int oy = ty0 + row0 + i;
+        if (oy >= H) continue;
+        const int sm_row = (row0 + i) * TW * (SP / 8);
+        const int row_pix = oy * W + tx0;
+        [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+            const int px = px_k[k], v = v_k[k];
+            if (tx0 + px >= W) continue;
+            const int op = row_pix + px;
+            const uvec4 s = sm[sm_row + px * (SP / 8) + v];
+#if NRES >= 1
+            const uvec4 a = r1_v[op * r1stride8 + r1off8 + v];
+#endif
+#if NRES >= 2
+            const uvec4 b2 = r2_v[op * r2stride8 + r2off8 + v];
+#endif
+            const uvec4 b = bv[k];
+            uvec4 o;
+            [[unroll]] for (int j = 0; j < 4; j++) {
+                vec2 x = vec2(unpackFloat2x16(s[j])) + vec2(unpackFloat2x16(b[j]));
+#if NRES >= 1
+                x += c1 * vec2(unpackFloat2x16(a[j]));
+#endif
+#if NRES >= 2
+                x += c2 * vec2(unpackFloat2x16(b2[j]));
+#endif
+                o[j] = packFloat2x16(f16vec2(act(x.x), act(x.y)));
+            }
+#if R > 1
+            const int gch = zc + v * 8, sx = gch / dstride, ch = gch - sx * dstride;
+            const int dp = (R * oy + sy) * (R * W) + R * (tx0 + px) + sx;
+            dst_v[(dp * dstride + prm4 + ch) >> 3] = o;
+#else
+            dst_v[op * dstride8 + doff8 + v] = o;
+#endif
+        }
+    }
+}
+#else
 // The staging tile [TH*TW][SP] (the conv sum, fp16) out through the epilogue.
 void write_out(int tid, int nth, int tx0, int ty0, int H, int W)
 {
@@ -234,3 +345,4 @@ void write_out(int tid, int nth, int tx0, int ty0, int H, int W)
     }
 #endif
 }
+#endif

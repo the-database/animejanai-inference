@@ -105,9 +105,15 @@ TNet::Mat TNet::add_mat(const std::vector<float> &w, const std::vector<float> &b
     m.N = N;
     m.Kp = pad16i(K);
     m.Np = pad16i(N);
+    const bool col_b = dev_.family() == Family::CM16 && dev_.info().cm16_acc32 && dev_.info().cm16_col_b;
     std::vector<uint16_t> h((size_t)m.Kp * m.Np, 0);
-    for (int k = 0; k < K; k++)
-        for (int n = 0; n < N; n++) h[(size_t)k * m.Np + n] = ajinative::float_to_half_bits(w[(size_t)k * N + n]);
+    if (col_b) {
+        for (int k = 0; k < K; k++)
+            for (int n = 0; n < N; n++) h[(size_t)n * m.Kp + k] = ajinative::float_to_half_bits(w[(size_t)k * N + n]);
+    } else {
+        for (int k = 0; k < K; k++)
+            for (int n = 0; n < N; n++) h[(size_t)k * m.Np + n] = ajinative::float_to_half_bits(w[(size_t)k * N + n]);
+    }
     m.w = add_wh(h);
     if (!bias.empty()) {
         std::vector<float> b(m.Np, 0.f);
@@ -123,10 +129,18 @@ TNet::Mat TNet::add_conv_mat(const std::vector<uint16_t> &taps, const std::vecto
     m.K = m.Kp = 9 * cinp;
     m.N = cout;
     m.Np = pad16i(cout);
+    const bool col_b = dev_.family() == Family::CM16 && dev_.info().cm16_acc32 && dev_.info().cm16_col_b;
     std::vector<uint16_t> h((size_t)m.Kp * m.Np, 0);
-    for (int t = 0; t < 9; t++)
-        for (int i = 0; i < cin; i++)
-            for (int o = 0; o < cout; o++) h[((size_t)t * cinp + i) * m.Np + o] = taps[((size_t)t * cin + i) * cout + o];
+    if (col_b) {
+        for (int t = 0; t < 9; t++)
+            for (int i = 0; i < cin; i++)
+                for (int o = 0; o < cout; o++)
+                    h[(size_t)o * m.Kp + (size_t)t * cinp + i] = taps[((size_t)t * cin + i) * cout + o];
+    } else {
+        for (int t = 0; t < 9; t++)
+            for (int i = 0; i < cin; i++)
+                for (int o = 0; o < cout; o++) h[((size_t)t * cinp + i) * m.Np + o] = taps[((size_t)t * cin + i) * cout + o];
+    }
     m.w = add_wh(h);
     std::vector<float> b(m.Np, 0.f);
     std::copy(bias.begin(), bias.end(), b.begin());
@@ -346,7 +360,8 @@ void TNet::conv(const std::vector<uint16_t> &taps, const std::vector<float> &bia
     for (auto &k : wkeys_)
         if (key && k.first == key) wi = k.second;
     if (wi < 0) {
-        const std::vector<uint16_t> pw = gconv_pack_slices(dev_.family(), taps.data(), cin, io.cinp, cout, coutp, nz);
+        const std::vector<uint16_t> pw =
+            gconv_pack_slices(dev_.family(), taps.data(), cin, io.cinp, cout, coutp, nz, dev_.info().cm16_col_b);
         const std::vector<uint16_t> pb = gconv_bias_slices(bias.data(), cout, coutp, nz);
         const VkDeviceSize align = std::max<VkDeviceSize>(dev_.info().storage_align, 16);
         const size_t aw = align / 2;
@@ -600,10 +615,23 @@ bool TNet::finish(VkDeviceSize in_bytes, VkDeviceSize out_bytes, std::string *wh
         if (st.kind == COPY || st.kind == ZERO) continue;
         nsets++;
         if (st.kind != PASS) continue;
-        // the GEMM on cooperative matrices (fp32 sums) where the family has them
+        // the GEMM on cooperative matrices (fp32 sums) where the family has them; AMD RDNA3/4 uses
+        // column-major B and low-register / wave32 variants for dw, winattn, ln and chanstats.
         const bool cm = st.pass == 1 && dev_.family() == Family::CM16 && dev_.info().cm16_acc32;
-        const std::string m = cm ? std::string("tfm_gemm_cm16") : std::string("tfm_") + kPassName[st.pass];
-        if (!(st.pipe = dev_.pipeline(m.c_str(), 0, cm ? 32 : 0, why))) return false;
+        const bool col_b = dev_.family() == Family::CM16 && dev_.info().cm16_acc32 && dev_.info().cm16_col_b;
+        std::string m = cm ? (col_b ? std::string("tfm_gemm_cm16_cb") : std::string("tfm_gemm_cm16"))
+                           : std::string("tfm_") + kPassName[st.pass];
+        uint32_t sg = cm ? 32 : 0;
+        if (col_b) {
+            if (st.pass == 9) m = "tfm_chanfold_cb";
+            else if (st.pass == 2) {
+                m = "tfm_ln_amd";
+                sg = 32;
+            } else if (st.pass == 3 || st.pass == 5 || st.pass == 6) {
+                m += "_amd";
+            }
+        }
+        if (!(st.pipe = dev_.pipeline(m.c_str(), 0, sg, why))) return false;
         if (cm) st.label += " cm";
     }
     {
