@@ -50,6 +50,8 @@ public:
     bool run(int w, int h, std::string *why) const;
     // One line per step: its kernel module and the variant picked (with its time, when timed).
     const std::string &describe() const { return desc_; }
+    // Per-step GPU timing breakdown (one submit with timestamps around each step).
+    std::string profile() const;
 
 private:
     explicit Executor(Device &dev) : dev_(dev) {}

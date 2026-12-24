@@ -24,7 +24,17 @@ layout(std430, binding = 4) writeonly buffer Dst { uvec4 dst[]; };
 layout(std430, binding = 5) readonly buffer Wt { uvec4 wt[]; };  // [NSRC*C][C]
 layout(std430, binding = 6) readonly buffer Bias { f16vec2 bias[]; };
 
+#ifndef COLB
+#define COLB 0
+#endif
+
+#if COLB
+// Stage one source at a time per subgroup (16 pixels * CP): cuts LDS by NSRC (4x) so WARPS=8
+// fits well under 32 KiB for every channel width, and eliminates workgroup barriers completely!
+shared uvec4 sm[M * CP / 8];
+#else
 shared uvec4 sm[NSRC * M * CP / 8];
+#endif
 
 uvec4 src_at(int s, int i)
 {
@@ -42,6 +52,59 @@ void main()
     // a 2-D grid of pixel blocks (one dimension caps at 65535 groups); the last row may overshoot
     const int p0 = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * M, npx = pc.npx;
     if (p0 >= npx) return;  // the whole workgroup, before any barrier
+#if COLB
+    // Each subgroup independently owns its 16 pixels [p0 + sg*16 .. +15] and its own 16*CP slice of
+    // sm: ZERO workgroup barriers, 4x less LDS, coalesced 128-bit loads & stores, low VGPR count.
+    const int lane = int(gl_SubgroupInvocationID);
+    const int sg_p0 = p0 + sg * 16;
+    const int sm_base = sg * 16 * (CP / 8);
+    ACC_T acc[NT];
+    [[unroll]] for (int n = 0; n < NT; n++) acc[n] = ACC_T(0.0);
+    [[dont_unroll]] for (int s = 0; s < NSRC; s++) {
+        // Load 16 * VPP uvec4s for this subgroup's 16 pixels in VPP/2 coalesced bursts
+        uvec4 tmp[VPP / 2];
+        [[unroll]] for (int k = 0; k < VPP / 2; k++) {
+            const int q = k * 32 + lane;
+            const int px = q / VPP;
+            tmp[k] = sg_p0 + px < npx ? src_at(s, sg_p0 * VPP + q) : uvec4(0);
+        }
+        [[unroll]] for (int k = 0; k < VPP / 2; k++) {
+            const int q = k * 32 + lane;
+            const int px = q / VPP, v = q - px * VPP;
+            sm[sm_base + px * (CP / 8) + v] = tmp[k];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (int kc = 0; kc < C / 16; kc++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, sm, uint(sm_base + kc * 2), uint(CP / 8), gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (int n = 0; n < NT; n++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(b, wt, uint((n * 16 * (NSRC * C) + s * C + kc * 16) / 8), uint((NSRC * C) / 8),
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                acc[n] = coopMatMulAdd(a, b, acc[n]);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    [[unroll]] for (int n = 0; n < NT; n++)
+        coopMatStore(acc[n], sm, uint(sm_base + n * 2), uint(CP / 8), gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    [[unroll]] for (int k = 0; k < VPP / 2; k++) {
+        const int q = k * 32 + lane;
+        const int px = q / VPP, v = q - px * VPP;
+        if (sg_p0 + px >= npx) continue;
+        const uvec4 a = sm[sm_base + px * (CP / 8) + v];
+        uvec4 o;
+        o.x = packFloat2x16(f16vec2(vec2(unpackFloat2x16(a.x)) + vec2(bias[v * 4 + 0])));
+        o.y = packFloat2x16(f16vec2(vec2(unpackFloat2x16(a.y)) + vec2(bias[v * 4 + 1])));
+        o.z = packFloat2x16(f16vec2(vec2(unpackFloat2x16(a.z)) + vec2(bias[v * 4 + 2])));
+        o.w = packFloat2x16(f16vec2(vec2(unpackFloat2x16(a.w)) + vec2(bias[v * 4 + 3])));
+        dst[sg_p0 * VPP + q] = o;
+    }
+#else
     [[unroll]] for (int s = 0; s < NSRC; s++)
         for (int i = tid; i < M * VPP; i += nth) {
             const int px = i / VPP, v = i % VPP;
@@ -76,4 +139,5 @@ void main()
         o.w = packFloat2x16(f16vec2(vec2(unpackFloat2x16(a.w)) + vec2(bias[v * 4 + 3])));
         dst[(p0 + px) * VPP + v] = o;
     }
+#endif
 }

@@ -14,7 +14,10 @@ bool fail(std::string *why, const std::string &m)
 }
 
 // cm16 tiles: (subgroups, rows per subgroup); sg16 tiles: rows (one per subgroup).
+// AMD RDNA3/4 reports 32 KiB max shared memory (TH=8 fits every channel width) and uses
+// column-major B loads (kCmCbTile).
 const int kCmTile[kConvVariants][2] = {{8, 2}, {4, 4}};
+const int kCmCbTile[kConvVariants][2] = {{4, 2}, {8, 1}};
 const int kSgRows[kConvVariants] = {8, 4};
 
 // Shared memory of a conv3x3 module (conv_common.glsl): max(halo, staging + extra).
@@ -52,8 +55,9 @@ bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std:
                             std::to_string(k.act) + "g" + std::to_string(k.gate) + "o" + std::to_string(k.out);
     switch (dev.family()) {
     case Family::CM16: {
-        const int warps = kCmTile[v][0], wr = kCmTile[v][1];
-        d->module = "c3_cm16" + ops + "_w" + std::to_string(warps) + "r" + std::to_string(wr);
+        const bool cb = dev.info().cm16_col_b;
+        const int warps = (cb ? kCmCbTile : kCmTile)[v][0], wr = (cb ? kCmCbTile : kCmTile)[v][1];
+        d->module = "c3_cm16" + ops + (cb ? "_cb_w" : "_w") + std::to_string(warps) + "r" + std::to_string(wr);
         d->subgroup = 32;
         d->local_size = (uint32_t)warps * d->subgroup;
         d->threads = d->local_size;
@@ -89,10 +93,23 @@ bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::strin
     d->shared_bytes = (uint32_t)(nsrc * 64 * (c + 8) * 2);
     switch (dev.family()) {
     case Family::CM16:
-        d->module = "cat_cm16" + base + "_w4";
-        d->subgroup = 32;
-        d->local_size = 4 * d->subgroup;
-        d->threads = d->local_size;
+        if (dev.info().cm16_col_b) {
+            // COLB stages one source at a time per subgroup (M * (c + 8) * 2 bytes), so 8 warps
+            // (M = 128) fits well inside 32 KiB for every channel width and source count.
+            const uint32_t w8_bytes = (uint32_t)(128 * (c + 8) * 2);
+            const int w = w8_bytes <= dev.info().max_shared ? 8 : 4;
+            d->module = "cat_cm16" + base + "_cb_w" + std::to_string(w);
+            d->subgroup = 32;
+            d->local_size = (uint32_t)w * d->subgroup;
+            d->threads = d->local_size;
+            d->tile_px = 16 * w;
+            d->shared_bytes = (uint32_t)(d->tile_px * (c + 8) * 2);
+        } else {
+            d->module = "cat_cm16" + base + "_w4";
+            d->subgroup = 32;
+            d->local_size = 4 * d->subgroup;
+            d->threads = d->local_size;
+        }
         break;
     case Family::SG16:
     case Family::PLAIN: {
@@ -113,7 +130,8 @@ bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::strin
     return finish(dev, d, why);
 }
 
-std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int cin, int cin_pad, int cout, int cout_pad)
+std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int cin, int cin_pad, int cout, int cout_pad,
+                                   bool col_b)
 {
     std::vector<uint16_t> out((size_t)taps * cin_pad * cout_pad, 0);
     if (f == Family::SG16 || f == Family::PLAIN) {
@@ -127,6 +145,11 @@ std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int ci
                             if (ci < cin && co < cout)
                                 out[((((size_t)t * KC + kc) * NG + g) * 16 + l) * 16 + k] = w[((size_t)t * cin + ci) * cout + co];
                         }
+    } else if (col_b) {
+        for (int t = 0; t < taps; t++)
+            for (int ci = 0; ci < cin; ci++)
+                for (int co = 0; co < cout; co++)
+                    out[((size_t)t * cout_pad + co) * cin_pad + ci] = w[((size_t)t * cin + ci) * cout + co];
     } else {
         for (int t = 0; t < taps; t++)
             for (int ci = 0; ci < cin; ci++)

@@ -51,10 +51,12 @@ static_assert(sizeof(GConvParams) == 128, "one Params entry");
 bool gconv_dispatch(const Device &dev, const GConvShape &s, int cinp, int v, Dispatch *d, int *kch, std::string *why);
 // The weights of output channels [co0, co0 + coutp) for the family: w [9][cin][cout] fp16 bits,
 // zero padded to cinp inputs and coutp outputs.
-std::vector<uint16_t> gconv_pack(Family f, const uint16_t *w, int cin, int cinp, int cout, int co0, int coutp);
+std::vector<uint16_t> gconv_pack(Family f, const uint16_t *w, int cin, int cinp, int cout, int co0, int coutp,
+                                 bool col_b = false);
 // nz output slices of coutp channels for one dispatch (GConvOp::nz), weights and bias one slice
 // after another.
-std::vector<uint16_t> gconv_pack_slices(Family f, const uint16_t *w, int cin, int cinp, int cout, int coutp, int nz);
+std::vector<uint16_t> gconv_pack_slices(Family f, const uint16_t *w, int cin, int cinp, int cout, int coutp, int nz,
+                                        bool col_b = false);
 std::vector<uint16_t> gconv_bias_slices(const float *b, int cout, int coutp, int nz);
 
 // The output slice width for a conv of cout channels at W x H (stride: its tile rows): the widest

@@ -380,10 +380,18 @@ in development.
   `aji-vk-<vendor>-<device>-<driver>.variants` / `.vkcache` (`AJI_VK_RETUNE=1` times again).
 - **`vk/kernels`, `src/vk/shaders`:** the fused conv and concat kernels of a `Plan`, with the CUDA
   kernels' semantics, in three families:
-  - **cm16:** `VK_KHR_cooperative_matrix` 16x16x16 with fp16 accumulate (NVIDIA Ampere+, AMD
-    RDNA3/4). The epilogue runs on the accumulators: bias, slopes and the attention bias load as
-    matrices with every row the same vector, a gate's block input loads from its feature buffer,
-    and activations are element-wise. That needs the slack after each feature buffer.
+  - **cm16:** `VK_KHR_cooperative_matrix` 16x16x16 with fp16 accumulate on NVIDIA (Ampere+), and
+    enabled by default on AMD RDNA3/4 hardware-WMMA GPUs (gated in `device.cpp` on `bf16`
+    cooperative matrix or RADV; RDNA2 emulates the extension and stays on `plain`). On AMD
+    (`DeviceInfo::cm16_col_b`), weights are packed column-major (`[taps][COUTP][CINP]`) for
+    coalesced WMMA B loads, conv/gconv use 32 KiB-friendly tile variants (`cb_w4r2`, `cb_w8r1`),
+    `concat1x1_cm16` stages one source at a time per subgroup (no workgroup barriers, 8 warps),
+    `gconv_cm16` accumulates in full-rate fp32 WMMA before casting to fp16 on store, and `vk/tnet`
+    selects AMD-tuned variants (`tfm_gemm_cm16_cb`, `tfm_chanfold_cb`, `tfm_ln_amd`, `tfm_dw_amd`,
+    `tfm_winattn_amd`, `tfm_chanstats_amd`) to eliminate scratch spilling. The epilogue runs on the
+    accumulators: bias, slopes and the attention bias load as matrices with every row the same
+    vector, a gate's block input loads from its feature buffer (or coalesced 128-bit bursts under
+    `COLB`), and activations are element-wise. That needs the slack after each feature buffer.
   - **sg16:** register-blocked with the subgroup pinned to 16 lanes (Intel Xe, Mali); fp16 per tap,
     then fp32. Inputs travel between lanes as packed fp16 pairs in 32-bit values, so no fp16
     subgroup operations are needed.

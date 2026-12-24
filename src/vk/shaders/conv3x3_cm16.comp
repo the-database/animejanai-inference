@@ -22,6 +22,10 @@
 
 layout(local_size_x_id = 0) in;
 
+#ifndef COLB
+#define COLB 0
+#endif
+
 const int TH = WARPS * WR;
 const int SM_EXTRA = 0;
 #include "conv_common.glsl"
@@ -75,6 +79,27 @@ void main()
         [[unroll]] for (int n = 0; n < NT; n++) acc[i][n] = ACC_T(0.0);
     const int row0 = sg * WR;
 
+#if COLB
+    // Unroll dx (3 taps) inside dy (3 rows) to drop t/3, t%3 integer math and overlap weight
+    // loads across horizontal taps on AMD RDNA3/4 WMMA.
+    [[dont_unroll]] for (int dy = 0; dy < 3; dy++) {
+        [[unroll]] for (int dx = 0; dx < 3; dx++) {
+            const int t = dy * 3 + dx;
+            [[unroll]] for (int kc = 0; kc < KC; kc++) {
+                B_T b[NT];
+                [[unroll]] for (int n = 0; n < NT; n++)
+                    coopMatLoad(b[n], wt, uint(((t * COUTP + n * 16) * CINP + kc * 16) / 8), uint(CINP / 8),
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int i = 0; i < WR; i++) {
+                    A_T a;
+                    coopMatLoad(a, sm, uint(((row0 + i + dy) * (TW + 2) + dx) * (CP / 8) + kc * 2), uint(CP / 8),
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (int n = 0; n < NT; n++) acc[i][n] = coopMatMulAdd(a, b[n], acc[i][n]);
+                }
+            }
+        }
+    }
+#else
     [[dont_unroll]] for (int t = 0; t < 9; t++) {
         const int dy = t / 3, dx = t % 3;
         [[unroll]] for (int kc = 0; kc < KC; kc++) {
@@ -90,6 +115,7 @@ void main()
             }
         }
     }
+#endif
 
     // epilogue on the accumulators
     [[unroll]] for (int n = 0; n < NT; n++) {
@@ -116,6 +142,103 @@ void main()
                 const float v = float(acc[i][n][e]);
                 acc[i][n][e] = float16_t(v / (1.0 + exp(-v)));
             }
+#elif GATE != 0 && COLB
+    // AMD RDNA3/4 coalesced gate epilogue: avoid uncoalesced 16-bit coopMatLoad(resid_u) by
+    // reading resid_v in coalesced 128-bit uvec4 bursts per subgroup row, and skip the final
+    // workgroup barrier (each subgroup owns its own staging rows).
+    barrier();  // halo is no longer read: shared memory becomes the staging tile
+    {
+        const int lane = int(gl_SubgroupInvocationID);
+        const int VPO = COUTP / 8;
+        [[unroll]] for (int i = 0; i < WR; i++) {
+            const int oy = ty0 + row0 + i;
+            const int sm_row = (row0 + i) * TW * (SP / 8);
+            const int row_base = (oy * W + tx0) * VPO;
+            [[unroll]] for (int n = 0; n < NT; n++)
+                coopMatStore(acc[i][n], sm, uint(sm_row + n * 2), uint(SP / 8), gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+#if GATE == 2
+            ACC_T ga[NT];
+            [[unroll]] for (int n = 0; n < NT; n++) ga[n] = batt_rows(n);
+            [[unroll]] for (int kc = 0; kc < NT; kc++) {
+                A_T a;
+                coopMatLoad(a, sm, uint(sm_row + kc * 2), uint(SP / 8), gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (int n = 0; n < NT; n++) {
+                    B_T b;
+                    coopMatLoad(b, watt, uint((n * 16 * COUTP + kc * 16) / 8), uint(COUTP / 8),
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    ga[n] = coopMatMulAdd(a, b, ga[n]);
+                }
+            }
+            [[unroll]] for (int n = 0; n < NT; n++)
+                for (int e = 0; e < ga[n].length(); e++) {
+                    const float tv = clamp(float(ga[n][e]), -5.0, 5.0);
+                    ga[n][e] = float16_t(1.0 - 2.0 / (exp(2.0 * tv) + 1.0));
+                }
+            uvec4 xo[VPO / 2];
+            if (oy < H) {
+                [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+                    const int q = k * 32 + lane;
+                    const int px = q / VPO, v = q - px * VPO;
+                    if (tx0 + px < W) {
+                        const uvec4 ov = sm[sm_row + px * (SP / 8) + v];
+                        const uvec4 rv = resid_v[row_base + q];
+                        uvec4 s;
+                        [[unroll]] for (int j = 0; j < 4; j++)
+                            s[j] = packFloat2x16(unpackFloat2x16(rv[j]) + unpackFloat2x16(ov[j]));
+                        xo[k] = s;
+                    }
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (int n = 0; n < NT; n++)
+                coopMatStore(ga[n], sm, uint(sm_row + n * 2), uint(SP / 8), gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            if (oy < H) {
+                [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+                    const int q = k * 32 + lane;
+                    const int px = q / VPO, v = q - px * VPO;
+                    if (tx0 + px < W) {
+                        const uvec4 gv = sm[sm_row + px * (SP / 8) + v];
+                        const uvec4 s = xo[k];
+                        uvec4 out_v;
+                        [[unroll]] for (int j = 0; j < 4; j++)
+                            out_v[j] = packFloat2x16(unpackFloat2x16(s[j]) * unpackFloat2x16(gv[j]));
+                        dst_v[row_base + q] = out_v;
+                    }
+                }
+            }
+#else
+            if (oy < H) {
+                [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+                    const int q = k * 32 + lane;
+                    const int px = q / VPO, v = q - px * VPO;
+                    if (tx0 + px < W) {
+                        const uvec4 ov = sm[sm_row + px * (SP / 8) + v];
+                        const uvec4 rv = resid_v[row_base + q];
+                        uvec4 out_v;
+                        [[unroll]] for (int j = 0; j < 4; j++) {
+                            const f16vec2 o2 = unpackFloat2x16(ov[j]);
+                            const f16vec2 r2 = unpackFloat2x16(rv[j]);
+#if GATE == 1
+                            out_v[j] = packFloat2x16(r2 + o2);
+#else
+                            const f16vec2 s2 = f16vec2(1.0 / (1.0 + exp(-float(o2.x))) - 0.5,
+                                                       1.0 / (1.0 + exp(-float(o2.y))) - 0.5);
+                            out_v[j] = packFloat2x16((r2 + o2) * s2);
+#endif
+                        }
+                        dst_v[row_base + q] = out_v;
+                    }
+                }
+            }
+#endif
+        }
+    }
+    return;
 #elif GATE != 0
     // x, the block input, at this subgroup's rows: the row is clamped into the image, and columns
     // past W read the next row or the buffer's slack (those pixels are never written)
@@ -165,7 +288,28 @@ void main()
         [[unroll]] for (int n = 0; n < NT; n++)
             coopMatStore(acc[i][n], sm, uint((row0 + i) * TW * (SP / 8) + n * 2), uint(SP / 8),
                          gl_CooperativeMatrixLayoutRowMajor);
+#if COLB && OUT == 0
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    {
+        const int lane = int(gl_SubgroupInvocationID);
+        const int VPO = COUTP / 8;
+        [[unroll]] for (int i = 0; i < WR; i++) {
+            const int oy = ty0 + row0 + i;
+            if (oy < H) {
+                const int row_base = (oy * W + tx0) * VPO;
+                const int sm_row = (row0 + i) * TW * (SP / 8);
+                [[unroll]] for (int k = 0; k < VPO / 2; k++) {
+                    const int q = k * 32 + lane;
+                    const int px = q / VPO, v = q - px * VPO;
+                    if (tx0 + px < W) dst_v[row_base + q] = sm[sm_row + px * (SP / 8) + v];
+                }
+            }
+        }
+    }
+#else
     barrier();
 
     write_out(tid, nth, tx0, ty0, H, W);
+#endif
 }

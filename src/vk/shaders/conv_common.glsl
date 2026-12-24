@@ -11,6 +11,10 @@
 // Shared memory `sm` is first the input tile [TH+2][TW+2][CP] (CP = CINP + 8 halfs per pixel),
 // then, once the GEMM has read it, the staging tile [TH*TW][SP] (SP = COUTP + 8).
 
+#ifndef COLB
+#define COLB 0
+#endif
+
 const int TW = 16, CP = CINP + 8, SP = COUTP + 8, HP = (TH + 2) * (TW + 2);
 const int SM_HALO = HP * CP / 8, SM_STAGE = TH * TW * SP / 8;
 const int SM_TOTAL = SM_HALO > SM_STAGE + SM_EXTRA ? SM_HALO : SM_STAGE + SM_EXTRA;
@@ -29,7 +33,11 @@ layout(std430, binding = 0) readonly buffer Src { float16_t src_h[]; };  // NCHW
 layout(std430, binding = 0) readonly buffer Src { uint src_u[]; };       // NCHW [3][2H][2W], half pairs
 #endif
 #if GATE != 0
+#if COLB
+layout(std430, binding = 1) readonly buffer Resid { uvec4 resid_v[]; };   // NHWC [H][W][COUTP]
+#else
 layout(std430, binding = 1) readonly buffer Resid { uint resid_u[]; };   // NHWC [H][W][COUTP], half pairs
+#endif
 #elif OUT != 0
 layout(std430, binding = 1) readonly buffer Resid { float16_t resid_h[]; };  // NCHW [3][H][W]
 #endif
@@ -59,6 +67,33 @@ void sm_set_pair(int h, uint v) { sm[h >> 3][(h >> 1) & 3] = v; }
 void fill_halo(int tid, int nth, int tx0, int ty0, int H, int W)
 {
 #if IN == 0
+#if COLB
+    // Group threads by pixel (PSTEP pixels per burst, VPI contiguous uvec4s per pixel) and issue
+    // all global loads before any LDS store so memory latency overlaps instead of serializing.
+    const int VPI = CINP / 8;
+    const int NTH = WARPS * 32;
+    const int PSTEP = NTH / VPI;
+    const int ACTIVE = PSTEP * VPI;
+    if (tid < ACTIVE) {
+        const int px0 = tid / VPI, v = tid - px0 * VPI;
+        const int NLOAD = (HP + PSTEP - 1) / PSTEP;
+        uvec4 tmp[NLOAD];
+        [[unroll]] for (int k = 0; k < NLOAD; k++) {
+            const int px = px0 + k * PSTEP;
+            if (px < HP) {
+                const int py = px / (TW + 2), pxx = px - py * (TW + 2);
+                const int yy = ty0 - 1 + py, xx = tx0 - 1 + pxx;
+                const bool ok = yy >= 0 && yy < H && xx >= 0 && xx < W;
+                tmp[k] = ok ? src_v[(yy * W + xx) * VPI + v] : uvec4(0);
+            }
+        }
+        const int dst0 = px0 * (CP / 8) + v;
+        [[unroll]] for (int k = 0; k < NLOAD; k++) {
+            const int px = px0 + k * PSTEP;
+            if (px < HP) sm[dst0 + k * (PSTEP * (CP / 8))] = tmp[k];
+        }
+    }
+#else
     const int VPI = CINP / 8;
     for (int i = tid; i < HP * VPI; i += nth) {
         const int px = i / VPI, v = i % VPI;
@@ -66,6 +101,7 @@ void fill_halo(int tid, int nth, int tx0, int ty0, int H, int W)
         const bool ok = yy >= 0 && yy < H && xx >= 0 && xx < W;
         sm[px * (CP / 8) + v] = ok ? src_v[(yy * W + xx) * VPI + v] : uvec4(0);
     }
+#endif
 #elif IN == 1
     for (int px = tid; px < HP; px += nth) {
         const int yy = ty0 - 1 + px / (TW + 2), xx = tx0 - 1 + px % (TW + 2);
@@ -112,7 +148,7 @@ void fill_halo(int tid, int nth, int tx0, int ty0, int H, int W)
 #endif
 }
 
-#if GATE != 0
+#if GATE != 0 && !COLB
 // The block input x at (oy, ox), channel c; zero outside the image.
 float resid_at(int oy, int ox, int c, int H, int W)
 {
@@ -122,6 +158,7 @@ float resid_at(int oy, int ox, int c, int H, int W)
 }
 #endif
 
+#if !COLB
 // The epilogue of channel c at (oy, ox) for o = accumulator + bias. GATE 2 (the tanh gate) is
 // finished by the kernel, which has the attention conv: here it returns o unchanged.
 float epilogue(float o, int c, int oy, int ox, int H, int W)
@@ -150,6 +187,7 @@ float tanh_gate(float o, float ga, int c, int oy, int ox, int H, int W)
 {
     return (resid_at(oy, ox, c, H, W) + o) * tanh(ga + float(batt_h[c]));
 }
+#endif
 #endif
 
 // Writes the staging tile out: NHWC rows, or depth-to-space by R (CRD: channel c*R*R + ry*R + rx

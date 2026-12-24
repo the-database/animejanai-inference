@@ -310,7 +310,8 @@ std::unique_ptr<Rife> VkRife::build(Device &dev, const ajinative::OnnxGraph &g, 
     std::vector<uint16_t> wall, ball;
     const auto add_w = [&](const std::vector<uint16_t> &taps, const std::vector<float> &bias, int cin, int cinp, int cout, int coutp,
                            int nz) {
-        const std::vector<uint16_t> pw = gconv_pack_slices(fam, taps.data(), cin, cinp, cout, coutp, nz);
+        const std::vector<uint16_t> pw =
+            gconv_pack_slices(fam, taps.data(), cin, cinp, cout, coutp, nz, dev.info().cm16_col_b);
         const std::vector<uint16_t> pb = gconv_bias_slices(bias.data(), cout, coutp, nz);
         W1 w;
         const size_t aw = align / 2;
