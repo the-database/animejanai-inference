@@ -48,7 +48,7 @@ struct BlkP {
     int rev;  // blocks in reverse order (the prefetch looks back)
     // EX 1 (FlashRelay v2's bounded Q/K norm): heads, and each head's q run's 1 / scale^2 (q is stored pre-scaled)
     int qkh;
-    float qkf[4];
+    float qkf[6];
 };
 
 __device__ __forceinline__ void cp16(void *dst, const void *src)
@@ -205,7 +205,7 @@ struct Acc<true> {
 // at 80 h, each 24-column run scaled by sqrt(2) / sqrt(1 + mean(run^2)); a run across two chunks is held over).
 // EX 2: a plain GEMM's A RMS-conditioned first (rms_frag).
 template <int KT, bool PRE, int NC2, int NH, int ACT, bool A16, bool UNZ = false, bool GT = false, int EX = 0>
-__global__ void __launch_bounds__(256, A16 || (!PRE && NC2 <= 2) ? 2 : 1) k_blk(BlkP p)
+__global__ void __launch_bounds__(256, KT <= 8 && (A16 || (!PRE && NC2 <= 2)) ? 2 : 1) k_blk(BlkP p)
 {
 #if TBLK_OK
     constexpr int CH = KT * 128, NG = GT ? KT / 4 : 0, N1 = NG + (PRE ? KT / 4 : 0), NCH = N1 + NC2;  // uint4 per chunk; chunks
@@ -635,10 +635,10 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
     uint4 zn[2][KT / 2];
     auto loadz = [&](int i) {
         const int tile = rt(i < ntiles ? i : 0), y = tile / ntx * 8 + warp, x = tile % ntx * 16 + g;
-        const bool ok = i < ntiles && y < p.H;
-        const half *q = p.z + ((size_t)(ok ? y : 0) * p.W + x) * 128 + 8 * t;
+        const bool in = i < ntiles && y < p.H, ok = in && x < p.W, ok1 = in && x + 8 < p.W;
+        const half *q = p.z + ((size_t)(ok ? y : 0) * p.W + (ok ? x : 0)) * 128 + 8 * t;
 #pragma unroll
-        for (int m = 0; m < KT / 2; m++) zn[0][m] = ld128(q + 32 * m, ok), zn[1][m] = ld128(q + 8 * 128 + 32 * m, ok);
+        for (int m = 0; m < KT / 2; m++) zn[0][m] = ld128(q + 32 * m, ok), zn[1][m] = ld128(q + 8 * 128 + 32 * m, ok1);
     };
     for (int i = tid; i < 9 * 128; i += 256) sdw[i] = p.dw[(i & 127) * 9 + (i >> 7)];  // [tap][channel]
     for (int i = tid; i < 128; i += 256) {
@@ -652,7 +652,7 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
     loadz(tile);
     for (; tile < ntiles; tile += (int)gridDim.x) {
         const int yr = rt(tile) / ntx * 8 + warp, xr = rt(tile) % ntx * 16 + g;
-        const bool vr = yr < p.H, more = tile + (int)gridDim.x < ntiles;
+        const bool vr = yr < p.H && xr < p.W, vr1 = vr && xr + 8 < p.W, more = tile + (int)gridDim.x < ntiles;
         uint32_t z[KT][4], a1[KT][4], a2[KT][4];
 #pragma unroll
         for (int m = 0; m < KT / 2; m++) {
@@ -760,7 +760,167 @@ __global__ void __launch_bounds__(256, 1) k_ffn2(Ffn2P p, int ntx, int ntiles)
 #pragma unroll
                 for (int m = 0; m < 2; m++) {
                     st128(o + 32 * m, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
-                    st128(o + 8 * 128 + 32 * m, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+                    if (vr1) st128(o + 8 * 128 + 32 * m, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+                }
+            }
+        }
+    }
+    cp_wait0();
+#endif
+}
+
+// tffn2 at 192 channels (FlashRelayFull): as k_ffn2, but the whole halo beside the weights wouldn't fit in shared memory, so
+// it streams 64 channels at a time with the fc1 chunk of the same channels; the depthwise weights read through L1.
+constexpr int FW_KT = 12, FW_W = FW_KT * 128, FW_HP = 10 * 18, FW_STAGE = FW_W + FW_HP * 8, FW_SMEM = 2 * FW_STAGE * 16 + 5 * FW_KT * 16 * 4;
+__global__ void __launch_bounds__(256, 1) k_ffn2w(Ffn2P p, int ntx, int ntiles)
+{
+#if TBLK_OK
+    constexpr int KT = FW_KT, NC = KT / 4, C = KT * 16, HW = 18;  // halo width
+    extern __shared__ __align__(16) uint4 smb[];
+    float *sdwb = reinterpret_cast<float *>(smb + 2 * FW_STAGE), *slg = sdwb + C, *slb = slg + C, *sb1 = slb + C, *sb2 = sb1 + C;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    auto rt = [&](int i) { return p.rev ? ntiles - 1 - i : i; };  // launch order -> tile
+    // step c of launch tile i into buffer buf: 0 .. NC - 1 fc1's a-half chunks, each with its channels of the halo; then fc2's
+    auto stage = [&](int c, int i, int buf) {
+        if (i < ntiles) {
+            uint4 *dst = smb + buf * FW_STAGE;
+            const uint4 *src = c < NC ? p.w1 : p.w2;
+            const int np16 = c < NC ? 2 * KT : KT, j = c < NC ? c : c - NC;
+            for (int e = tid; e < FW_W; e += 256) cp16(dst + e, src + ((size_t)((e >> 7) * np16 + j * 4) * 32 + (e & 127)));
+            if (c < NC) {
+                const int tile = rt(i), y0 = tile / ntx * 8 - 1, x0 = tile % ntx * 16 - 1;
+                for (int e = tid; e < FW_HP * 8; e += 256) {
+                    const int pos = e >> 3, ch = e & 7, y = y0 + pos / HW, x = x0 + pos % HW;
+                    const bool ok = y >= 0 && y < p.H && x >= 0 && x < p.W;
+                    cpz(dst + FW_W + pos * 8 + (ch ^ ((pos & 1) << 2)), ok ? p.g + ((size_t)y * p.W + x) * C + j * 64 + ch * 8 : p.g, ok ? 16 : 0);
+                }
+            }
+        }
+        cp_commit();
+    };
+    uint4 zn[2][KT / 2];
+    auto loadz = [&](int i) {
+        const int tile = rt(i < ntiles ? i : 0), y = tile / ntx * 8 + warp, x = tile % ntx * 16 + g;
+        const bool in = i < ntiles && y < p.H, ok = in && x < p.W, ok1 = in && x + 8 < p.W;
+        const half *q = p.z + ((size_t)(ok ? y : 0) * p.W + (ok ? x : 0)) * C + 8 * t;
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) zn[0][m] = ld128(q + 32 * m, ok), zn[1][m] = ld128(q + 8 * C + 32 * m, ok1);
+    };
+    const float *dwt = p.dw + C * 9;  // [c / 16][tap][16]
+    for (int i = tid; i < C; i += 256) {
+        sdwb[i] = p.dwb[i], sb1[i] = p.b1[i], sb2[i] = p.b2 ? p.b2[i] : 0.f;
+        slg[i] = p.lg[i], slb[i] = p.lb[i];
+    }
+    __syncthreads();  // the parameters (LN reads them before the first chunk's barrier)
+    int tile = (int)blockIdx.x;
+    stage(0, tile, 0);
+    loadz(tile);
+    for (; tile < ntiles; tile += (int)gridDim.x) {
+        const int yr = rt(tile) / ntx * 8 + warp, xr = rt(tile) % ntx * 16 + g;
+        const bool vr = yr < p.H && xr < p.W, vr1 = vr && xr + 8 < p.W, more = tile + (int)gridDim.x < ntiles;
+        uint32_t z[KT][4], a1[KT][4], a2[KT][4];
+#pragma unroll
+        for (int m = 0; m < KT / 2; m++) {
+            const uint4 u0 = zn[0][m], u1 = zn[1][m];
+            z[2 * m][0] = u0.x, z[2 * m][2] = u0.y, z[2 * m + 1][0] = u0.z, z[2 * m + 1][2] = u0.w;
+            z[2 * m][1] = u1.x, z[2 * m][3] = u1.y, z[2 * m + 1][1] = u1.z, z[2 * m + 1][3] = u1.w;
+        }
+#pragma unroll
+        for (int k = 0; k < KT; k++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) a1[k][e] = z[k][e];
+        ln_frag<KT>(a1, C, slg, slb, p.eps, t);
+#pragma unroll
+        for (int j = 0; j < NC; j++) {  // fc1's a half, 64 columns at a time, and the conv of their channels
+            cp_wait0();
+            __syncthreads();
+            stage(j + 1, tile, (j + 1) & 1);
+            Acc<true> acc[8];
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+            const uint4 *B = smb + (j & 1) * FW_STAGE, *sh = B + FW_W;
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint4 b = B[(k * 4 + n) * 32 + lane];
+                    acc[2 * n].mma(a1[k], b.x, b.y);
+                    acc[2 * n + 1].mma(a1[k], b.z, b.w);
+                }
+#pragma unroll
+            for (int hk = 0; hk < 2; hk++) {
+                // n8 tiles 4 hk + q hold logical columns 64 j + 8 (4 hk + q) + 2 t: physical 32 kk + 8 t + 2 q
+                const int kk = 2 * j + hk, c0 = 32 * kk + 8 * t;
+                float d[2][8];
+#pragma unroll
+                for (int e = 0; e < 8; e++) d[0][e] = d[1][e] = sdwb[c0 + e];
+#pragma unroll
+                for (int dy = 0; dy < 3; dy++)
+#pragma unroll
+                    for (int dx = 0; dx < 3; dx++) {
+                        const float *wp = dwt + (c0 >> 4) * 144 + (dy * 3 + dx) * 16 + (c0 & 15);
+                        const float4 w0 = __ldg(reinterpret_cast<const float4 *>(wp)), w1 = __ldg(reinterpret_cast<const float4 *>(wp + 4));
+                        const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+                        for (int rh = 0; rh < 2; rh++) {
+                            const int pos = (warp + dy) * HW + g + 8 * rh + dx;
+                            const uint4 v = sh[pos * 8 + ((4 * hk + t) ^ ((pos & 1) << 2))];
+#pragma unroll
+                            for (int q = 0; q < 4; q++) {
+                                const float2 f = unpack2(comp(v, q));
+                                d[rh][2 * q] = fmaf(f.x, wv[2 * q], d[rh][2 * q]);
+                                d[rh][2 * q + 1] = fmaf(f.y, wv[2 * q + 1], d[rh][2 * q + 1]);
+                            }
+                        }
+                    }
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int n = 4 * hk + q, col = 64 * j + 8 * n + 2 * t, k2 = 4 * j + (n >> 1);
+                    float e[4];
+                    acc[n].get(e);
+                    // the a half rounded to fp16 (as stored by tblk before), then times the conv in fp32
+                    const float2 m0 = unpack2(pack2(gelu(e[0] + sb1[col]), gelu(e[1] + sb1[col + 1])));
+                    const float2 m1 = unpack2(pack2(gelu(e[2] + sb1[col]), gelu(e[3] + sb1[col + 1])));
+                    a2[k2][(n & 1) * 2] = pack2(d[0][2 * q] * m0.x, d[0][2 * q + 1] * m0.y);
+                    a2[k2][(n & 1) * 2 + 1] = pack2(d[1][2 * q] * m1.x, d[1][2 * q + 1] * m1.y);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {  // fc2's output chunks
+            cp_wait0();
+            __syncthreads();
+            if (c + 1 < NC) stage(NC + c + 1, tile, (NC + c + 1) & 1);
+            else if (more) stage(0, tile + (int)gridDim.x, 0);  // (2 NC steps a tile: the next one starts in buffer 0)
+            if (c == NC - 2 && more) loadz(tile + (int)gridDim.x);
+            Acc<false> acc[8];
+#pragma unroll
+            for (int n = 0; n < 8; n++) acc[n].zero();
+            const uint4 *B = smb + ((NC + c) & 1) * FW_STAGE;
+#pragma unroll
+            for (int k = 0; k < KT; k++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint4 b = B[(k * 4 + n) * 32 + lane];
+                    acc[2 * n].mma(a2[k], b.x, b.y);
+                    acc[2 * n + 1].mma(a2[k], b.z, b.w);
+                }
+            uint32_t st[8][2];
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const int col = 64 * c + 8 * n + 2 * t, k = 4 * c + (n >> 1);
+                float e[4];
+                acc[n].get(e);
+                const float2 r0 = unpack2(z[k][(n & 1) * 2]), r1 = unpack2(z[k][(n & 1) * 2 + 1]);
+                st[n][0] = pack2(e[0] + sb2[col] + r0.x, e[1] + sb2[col + 1] + r0.y);
+                st[n][1] = pack2(e[2] + sb2[col] + r1.x, e[3] + sb2[col + 1] + r1.y);
+            }
+            if (vr) {
+                half *o = p.out + ((size_t)yr * p.W + xr) * C + 64 * c + 8 * t;
+#pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    st128(o + 32 * m, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+                    if (vr1) st128(o + 8 * C + 32 * m, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
                 }
             }
         }
@@ -927,11 +1087,11 @@ struct TapP {
     half *out;
     int M;
 };
-template <bool A16>
-__global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
+template <bool A16, int KT = 8>
+__global__ void __launch_bounds__(256, KT <= 8 ? 2 : 1) k_tap2(TapP p)
 {
 #if TBLK_OK
-    constexpr int CH = 8 * 128;
+    constexpr int CH = KT * 128, C = KT * 16;
     extern __shared__ __align__(16) uint4 smb[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r0 = (int)blockIdx.x * 128 + warp * 16 + g, r1 = r0 + 8;
@@ -940,11 +1100,11 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         const uint4 *src = p.w[c & 1];
         const int j = c >> 1;
         uint4 *dst = smb + buf * CH;
-        for (int i = tid; i < CH; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * 8 + j * 4) * 32 + (i & 127)));
+        for (int i = tid; i < CH; i += 256) cp16(dst + i, src + ((size_t)((i >> 7) * KT + j * 4) * 32 + (i & 127)));
         cp_commit();
     };
     load(0, 0);
-    uint32_t a[2][8][4];
+    uint32_t a[2][KT][4];
 #pragma unroll
     for (int sidx = 0; sidx < 2; sidx++) {
         const int sa = p.sa[sidx];
@@ -952,7 +1112,7 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         const half *sb = p.sb[sidx];
         const half *w0 = sb + (size_t)(v0 ? r0 : 0) * sa + 8 * t, *w1 = sb + (size_t)(v1 ? r1 : 0) * sa + 8 * t;
 #pragma unroll
-        for (int m = 0; m < 4; m++) {
+        for (int m = 0; m < KT / 2; m++) {
             const bool kin = 32 * m + 8 * t < p.ka[sidx];
             uint4 u0 = ld128(q0 + 32 * m, v0 && kin), u1 = ld128(q1 + 32 * m, v1 && kin);
             if (sb) {
@@ -972,16 +1132,16 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
     }
     Acc<A16> acc[8];
 #pragma unroll
-    for (int c = 0; c < 4; c++) {
+    for (int c = 0; c < KT / 2; c++) {
         cp_wait0();
         __syncthreads();
-        if (c + 1 < 4) load(c + 1, (c + 1) & 1);
+        if (c + 1 < KT / 2) load(c + 1, (c + 1) & 1);
         if (!(c & 1))
 #pragma unroll
             for (int n = 0; n < 8; n++) acc[n].zero();
         const uint4 *B = smb + (c & 1) * CH;
 #pragma unroll
-        for (int k = 0; k < 8; k++)
+        for (int k = 0; k < KT; k++)
 #pragma unroll
             for (int n = 0; n < 4; n++) {
                 const uint4 b = B[(k * 4 + n) * 32 + lane];
@@ -993,8 +1153,8 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         uint4 ad[2][2];
 #pragma unroll
         for (int m = 0; m < 2; m++) {
-            ad[m][0] = ld128(p.add + (size_t)(v0 ? r0 : 0) * 128 + j * 64 + 32 * m + 8 * t, v0 && p.add);
-            ad[m][1] = ld128(p.add + (size_t)(v1 ? r1 : 0) * 128 + j * 64 + 32 * m + 8 * t, v1 && p.add);
+            ad[m][0] = ld128(p.add + (size_t)(v0 ? r0 : 0) * C + j * 64 + 32 * m + 8 * t, v0 && p.add);
+            ad[m][1] = ld128(p.add + (size_t)(v1 ? r1 : 0) * C + j * 64 + 32 * m + 8 * t, v1 && p.add);
         }
         uint32_t st[8][2];
 #pragma unroll
@@ -1007,8 +1167,8 @@ __global__ void __launch_bounds__(256, 2) k_tap2(TapP p)
         }
 #pragma unroll
         for (int m = 0; m < 2; m++) {
-            if (v0) st128(p.out + (size_t)r0 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
-            if (v1) st128(p.out + (size_t)r1 * 128 + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
+            if (v0) st128(p.out + (size_t)r0 * C + j * 64 + 32 * m + 8 * t, st[4 * m][0], st[4 * m + 1][0], st[4 * m + 2][0], st[4 * m + 3][0]);
+            if (v1) st128(p.out + (size_t)r1 * C + j * 64 + 32 * m + 8 * t, st[4 * m][1], st[4 * m + 1][1], st[4 * m + 2][1], st[4 * m + 3][1]);
         }
     }
 #endif
@@ -1208,9 +1368,10 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         if (b.qk_heads && b.rms_in) return cudaErrorNotSupported;
         if (pre || nh || act || b.unz_w || b.gw || b.w2_c0) return cudaErrorNotSupported;
         if (b.qk_heads) {
-            if (b.asub || b.add1 || b.qk_heads < 1 || b.qk_heads > 4 || 80 * (b.qk_heads - 1) + 48 > ncols) return cudaErrorNotSupported;
+            if (b.asub || b.add1 || b.qk_heads < 1 || b.qk_heads > 6 || 80 * (b.qk_heads - 1) + 48 > ncols) return cudaErrorNotSupported;
             p.qkh = b.qk_heads;
-            for (int h = 0; h < 4; h++) p.qkf[h] = b.qk_qf[h];
+            for (int h = 0; h < 6; h++) p.qkf[h] = b.qk_qf[h];
+            if (kt == 12 && nc2 == 8) return launch<12, false, 8, 0, 0, 1>(p, b.acc16, s);  // FlashRelayFull (6 heads, 480 columns padded)
             if (kt == 8 && nc2 == 7) return launch<8, false, 7, 0, 0, 1>(p, b.acc16, s);
             if (kt == 8 && nc2 == 5) return launch<8, false, 5, 0, 0, 1>(p, b.acc16, s);
             if (kt == 4 && nc2 == 3) return launch<4, false, 3, 0, 0, 1>(p, b.acc16, s);
@@ -1245,6 +1406,16 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
         if (!pre && nc2 == 2 && nh == 1 && act == 1) return launch<4, false, 2, 1, 1>(p, b.acc16, s);
         return cudaErrorNotSupported;
     }
+    // FlashRelayFull at 192 channels: its linears, the half-size path's projection, projection + gate + FFN gate half
+    if (kt == 12) {
+        if (!pre && nh == 0 && act == 0 && !b.gw) {
+            if (nc2 == 1) return launch<12, false, 1, 0, 0>(p, b.acc16, s);
+            if (nc2 == 3) return launch<12, false, 3, 0, 0>(p, b.acc16, s);
+        }
+        if (pre && nc2 == 3 && nh == 3 && act == 1 && b.gw)
+            return b.acc16 ? launch<12, true, 3, 3, 1, true, false, true>(p, s) : launch<12, true, 3, 3, 1, false, false, true>(p, s);
+        return cudaErrorNotSupported;
+    }
     // FlashRelay's (128 channels): qkvg (448), the crossing's projection (128), projection + FFN up (256, gate half normalised)
     if (kt == 8 && !pre && nc2 == 7 && nh == 0 && act == 0) return launch<8, false, 7, 0, 0>(p, b.acc16, s);
     if (kt == 8 && !pre && nc2 == 2 && nh == 0 && act == 0) return launch<8, false, 2, 0, 0>(p, b.acc16, s);
@@ -1252,6 +1423,7 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s)
     if (kt == 8 && pre && nc2 == 2 && nh == 2 && act == 1 && b.gw)  // ... and the attention's gate
         return b.acc16 ? launch<8, true, 2, 2, 1, true, false, true>(p, s) : launch<8, true, 2, 2, 1, false, false, true>(p, s);
     if (b.gw) return cudaErrorNotSupported;
+    if (kt == 8 && !pre && nc2 == 1 && nh == 0 && act == 0) return launch<8, false, 1, 0, 0>(p, b.acc16, s);  // FlashRelayFull's half-size path
     if (kt == 8 && pre && nc2 == 2 && nh == 2 && act == 1) return launch<8, true, 2, 2, 1>(p, b.acc16, s);  // ... the gate half alone (tffn2)
     if (kt == 8 && !pre && nc2 == 5 && nh == 0 && act == 0) return launch<8, false, 5, 0, 0>(p, b.acc16, s);  // qkvg without the gate
     if (kt == 8 && !pre && nc2 == 4 && nh == 2 && act == 1) return launch<8, false, 4, 2, 1>(p, b.acc16, s);  // FFN up alone
@@ -1266,6 +1438,19 @@ cudaError_t tffn2(const TFfn2 &f, cudaStream_t s)
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
     }
+    if (f.C == 192) {
+        if (!f.z || !f.g || !f.out || !f.fc1 || !f.fc2 || !f.dw || !f.dwb || !f.ln_g || !f.ln_b || f.H < 1 || f.W < 1 || f.fc1->Kpad != 192 || f.fc1->K != 192 ||
+            f.fc1->Npad != 384 || !f.fc1->bias || f.fc2->Kpad != 192 || f.fc2->K != 192 || f.fc2->Npad != 192 ||
+            ((uintptr_t)f.z | (uintptr_t)f.g | (uintptr_t)f.out | (uintptr_t)f.dw) % 16)
+            return cudaErrorNotSupported;
+        Ffn2P p{(const half *)f.z, (const half *)f.g, (half *)f.out, f.H, f.W, f.ln_g, f.ln_b, f.ln_eps, f.C, (const uint4 *)f.fc1->frag, (const uint4 *)f.fc2->frag,
+                (const float *)f.fc1->bias, (const float *)f.fc2->bias, f.dw, f.dwb, f.rev ? 1 : 0};
+        static const cudaError_t attr = cudaFuncSetAttribute(k_ffn2w, cudaFuncAttributeMaxDynamicSharedMemorySize, FW_SMEM);
+        if (attr != cudaSuccess) return attr;
+        const int ntx = (f.W + 15) / 16, ntiles = ntx * ((f.H + 7) / 8);
+        k_ffn2w<<<(unsigned)std::min(ntiles, nsm), 256, FW_SMEM, s>>>(p, ntx, ntiles);
+        return cudaGetLastError();
+    }
     if (f.C == 64) {  // FlashRelay tiny: any width
         if (!f.z || !f.g || !f.out || !f.fc1 || !f.fc2 || !f.dw || !f.dwb || !f.ln_g || !f.ln_b || f.H < 1 || f.W < 1 || f.fc1->Kpad != 64 || f.fc1->K != 64 ||
             f.fc1->Npad != 128 || !f.fc1->bias || f.fc2->Kpad != 64 || f.fc2->K != 64 || f.fc2->Npad != 64 || ((uintptr_t)f.z | (uintptr_t)f.g | (uintptr_t)f.out) % 16)
@@ -1278,7 +1463,7 @@ cudaError_t tffn2(const TFfn2 &f, cudaStream_t s)
         k_ffn2s<<<(unsigned)std::min(ntiles, 2 * nsm), 256, FS_SMEM, s>>>(p, ntx, ntiles);
         return cudaGetLastError();
     }
-    if (!f.z || !f.g || !f.out || !f.fc1 || !f.fc2 || !f.dw || !f.dwb || !f.ln_g || !f.ln_b || f.H < 1 || f.W < 16 || f.W % 16 || f.C != 128)
+    if (!f.z || !f.g || !f.out || !f.fc1 || !f.fc2 || !f.dw || !f.dwb || !f.ln_g || !f.ln_b || f.H < 1 || f.W < 1 || f.C != 128)
         return cudaErrorNotSupported;
     if (f.fc1->Kpad != 128 || f.fc1->K != 128 || f.fc1->Npad != 256 || !f.fc1->bias || f.fc2->Kpad != 128 || f.fc2->K != 128 || f.fc2->Npad != 128 ||
         ((uintptr_t)f.z | (uintptr_t)f.g | (uintptr_t)f.out) % 16)
@@ -1288,21 +1473,33 @@ cudaError_t tffn2(const TFfn2 &f, cudaStream_t s)
     constexpr int sm = (2 * 1024 + 10 * 18 * 16) * 16 + (9 * 128 + 5 * 128) * 4;
     static const cudaError_t attr = cudaFuncSetAttribute(k_ffn2, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     if (attr != cudaSuccess) return attr;
-    const int ntx = f.W / 16, ntiles = ntx * ((f.H + 7) / 8);
+    const int ntx = (f.W + 15) / 16, ntiles = ntx * ((f.H + 7) / 8);
     k_ffn2<<<(unsigned)std::min(ntiles, nsm), 256, sm, s>>>(p, ntx, ntiles);
     return cudaGetLastError();
 }
 
 cudaError_t tblk_tap2(const TapSrc &x0, const TapSrc &x1, const void *add, void *out, int M, bool acc16, cudaStream_t s)
 {
+    const int C = x0.w ? x0.w->K : 0;
+    if (C != 128 && C != 192) return cudaErrorNotSupported;
     for (const TapSrc *x : {&x0, &x1})
-        if (!x->w || x->w->K != 128 || x->w->Kpad != 128 || x->w->Npad != 128 || x->w->bias || x->sa % 8 || x->ka % 8 || x->ka > 128 || x->ka > x->sa ||
+        if (!x->w || x->w->K != C || x->w->Kpad != C || x->w->Npad != C || x->w->bias || x->sa % 8 || x->ka % 8 || x->ka > C || x->ka > x->sa ||
             ((uintptr_t)x->a | (uintptr_t)x->sub) % 16 || !x->a)
             return cudaErrorNotSupported;
     if (!out || M < 1 || ((uintptr_t)add | (uintptr_t)out) % 16) return cudaErrorInvalidValue;
     TapP p{{(const half *)x0.a, (const half *)x1.a}, {(const half *)x0.sub, (const half *)x1.sub}, {(const uint4 *)x0.w->frag, (const uint4 *)x1.w->frag},
            {x0.sa, x1.sa}, {x0.ka, x1.ka}, (const half *)add, (half *)out, M};
     const unsigned grid = (unsigned)((M + 127) / 128);
+    if (C == 192) {
+        constexpr int sm = 2 * 12 * 128 * 16;
+        static const cudaError_t attr = [&] {
+            const cudaError_t e = cudaFuncSetAttribute(k_tap2<true, 12>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            return e != cudaSuccess ? e : cudaFuncSetAttribute(k_tap2<false, 12>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+        }();
+        if (attr != cudaSuccess) return attr;
+        (acc16 ? k_tap2<true, 12> : k_tap2<false, 12>)<<<grid, 256, sm, s>>>(p);
+        return cudaGetLastError();
+    }
     if (acc16)
         k_tap2<true><<<grid, 256, 2 * 8 * 128 * 16, s>>>(p);
     else

@@ -61,7 +61,7 @@ struct TBlk {
     // 1 / its pre-scale squared: the attention scale, times a Q/K gain's 4^tanh(p) where the model has one). rms_in: a
     // plain GEMM's A (no asub) is x / sqrt(1 + mean(x^2)) over its C channels first; tblk_cross: g16 is that of gelu(sso).
     int qk_heads = 0;
-    float qk_qf[4] = {1.f, 1.f, 1.f, 1.f};
+    float qk_qf[6] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
     bool rms_in = false;
 };
 // cudaErrorNotSupported (nothing launched) for shapes without an instantiation. Its weights (w1, w2) must be
@@ -73,7 +73,8 @@ cudaError_t tblk(const TBlk &b, cudaStream_t s);
 // FlashRelay's FFN after tblk wrote g' = LN_g(gelu(fc1_g(LN2(z)))) to g (w2_c0 = w2_n = 128):
 // out = z + fc2((dw(g') + dwb) * gelu(fc1_a(LN2(z)))), with the a half in registers (never stored). z and g [M][128]
 // fp16 (out may be z); fc1 the block's (tblk layout, N 256: its first 128 columns), fc2 in tblk layout (K = N = 128);
-// dw [128][9] then [8][9][16] fp32 (Loader::dw's), C 128, W % 16 == 0; or (FlashRelay tiny) C 64 (fc1 N 128, fc2 64 -> 64), any W.
+// dw [128][9] then [8][9][16] fp32 (Loader::dw's), C 128; or C 192 (FlashRelayFull; fc1 N 384, fc2 192 -> 192), or C 64
+// (FlashRelay tiny; fc1 N 128, fc2 64 -> 64). Any W.
 // cudaErrorNotSupported otherwise.
 struct TFfn2 {
     const void *z = nullptr, *g = nullptr;
@@ -88,7 +89,7 @@ struct TFfn2 {
 };
 cudaError_t tffn2(const TFfn2 &f, cudaStream_t s);
 cudaError_t tblk_cross(const TBlk &b, const void *ss, void *sso, void *g16, int w, int h, cudaStream_t s);
-// out = (a0 - sub0) W0 + (a1 - sub1) W1 (+ add): W 128 -> 128 without bias (tblk_permute'd); a source's first ka
+// out = (a0 - sub0) W0 + (a1 - sub1) W1 (+ add): W C -> C (128 or 192; "128" below) without bias (tblk_permute'd); a source's first ka
 // columns at stride sa (multiples of 8; the rest of its 128 rows of W meet zeros), sub null or at the same stride;
 // add (may be out) and out [M][128] fp16.
 struct TapSrc {

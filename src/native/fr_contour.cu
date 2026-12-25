@@ -267,12 +267,13 @@ __global__ void __launch_bounds__(128) k_contour_out(const half *qm, int sq, con
 
 // ---- the smoothed query: a CTA per window, each thread a token at a time in 8 passes of 128 (8 lanes a token's LayerNorm
 // would be 16 loads of 16 bytes: a thread takes them all)
+template <int C>
 __global__ void __launch_bounds__(256) k_smooth_q(half *q, int sq, const half *x, int sx, const float *a, float asum, float b0, float eps, int w, int h)
 {
     __shared__ float sum[8][24];
-    __shared__ float as[128];
+    __shared__ float as[C];
     const int tid = threadIdx.x, wy = blockIdx.y * 32, wx = blockIdx.x * 32;
-    if (tid < 128) as[tid] = a[tid];
+    if (tid < C) as[tid] = a[tid];
     float m[24] = {};
     // the window's tokens, those past the edge mirrored (each thread 4 tokens)
 #pragma unroll 1
@@ -310,7 +311,7 @@ __global__ void __launch_bounds__(256) k_smooth_q(half *q, int sq, const half *x
         const uint4 *xp = reinterpret_cast<const uint4 *>(x + ((size_t)Y * w + X) * sx);
         float s1 = 0.f, s2 = 0.f, d = 0.f;
 #pragma unroll
-        for (int k = 0; k < 16; k++) {
+        for (int k = 0; k < C / 8; k++) {
             const uint4 u = __ldg(xp + k);
             const half2 *hu = reinterpret_cast<const half2 *>(&u);
 #pragma unroll
@@ -321,7 +322,7 @@ __global__ void __launch_bounds__(256) k_smooth_q(half *q, int sq, const half *x
                 d = fmaf(f.x, as[8 * k + 2 * j], fmaf(f.y, as[8 * k + 2 * j + 1], d));
             }
         }
-        const float mean = s1 * (1.f / 128.f), var = fmaxf(s2 * (1.f / 128.f) - mean * mean, 0.f);
+        const float mean = s1 * (1.f / C), var = fmaxf(s2 * (1.f / C) - mean * mean, 0.f);
         const float lam = 1.f / (1.f + expf(-((d - mean * asum) * rsqrtf(var + eps) + b0)));
         half2 *p = reinterpret_cast<half2 *>(q + ((size_t)Y * w + X) * sq);
 #pragma unroll
@@ -353,10 +354,11 @@ cudaError_t fr_contour_out(const void *q, int sq, const void *in, bool in_f32, i
     k_contour_out<<<g, 128, 0, s>>>((const half *)q, sq, in, in_f32, w, h, cb, out, out_f32);
     return cudaGetLastError();
 }
-cudaError_t fr_smooth_q(void *q, int sq, const void *x, int sx, const float *a, float asum, float b0, float eps, int w, int h, cudaStream_t s)
+cudaError_t fr_smooth_q(void *q, int sq, const void *x, int sx, const float *a, float asum, float b0, float eps, int w, int h, cudaStream_t s, int C)
 {
+    if (C != 128 && C != 192) return cudaErrorNotSupported;
     const dim3 g((unsigned)((w + 31) / 32), (unsigned)((h + 31) / 32));
-    k_smooth_q<<<g, 256, 0, s>>>((half *)q, sq, (const half *)x, sx, a, asum, b0, eps, w, h);
+    (C == 192 ? k_smooth_q<192> : k_smooth_q<128>)<<<g, 256, 0, s>>>((half *)q, sq, (const half *)x, sx, a, asum, b0, eps, w, h);
     return cudaGetLastError();
 }
 

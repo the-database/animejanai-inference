@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(128) k_stem_pack(const void *in, bool f32, int
     // one down and right, clamped)
     const int lw = Wp / 2, lh = Hp / 2;
     const half *sh = reinterpret_cast<const half *>(st);
-    for (int idx = threadIdx.x; idx < 2 * SP_TY * SP_TX * 10; idx += 128) {
+    for (int idx = threadIdx.x; idx < (p11 ? 2 : 1) * SP_TY * SP_TX * 10; idx += 128) {
         const int b11 = idx >= SP_TY * SP_TX * 10, r = idx - b11 * SP_TY * SP_TX * 10, tok = r / 10, k = r % 10;
         const int ti = ty0 + tok / SP_TX, tk = tx0 + tok % SP_TX;
         if (ti >= lh || tk >= lw) continue;
@@ -367,10 +367,12 @@ __device__ __forceinline__ void q_mma32(float (&d)[4], const uint32_t (&a)[4], u
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__global__ void __launch_bounds__(256) k_atd_pool16(const half *x, int sx, int w, int h, int tw, const float *dkhat, float spool, float *num,
+template <int AC>
+__global__ void __launch_bounds__(AC * 2) k_atd_pool16(const half *x, int sx, int w, int h, int tw, const float *dkhat, float spool, float *num,
                                                     float *den, float *cs)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = AC * 2, QP = AC + 8;  // a warp per 16 atoms and 64 channels of num
     extern __shared__ __align__(16) unsigned char smraw[];
     half *sdk = reinterpret_cast<half *>(smraw);  // [AT][QP]
     half *sx_ = sdk + AT * QP;                    // [64][QP]
@@ -378,7 +380,7 @@ __global__ void __launch_bounds__(256) k_atd_pool16(const half *x, int sx, int w
     float *sinv = reinterpret_cast<float *>(sw + 64 * WP), *sden = sinv + 64;
     const int tile = blockIdx.x >> 2, part = blockIdx.x & 3, ty = tile / tw, tx = tile % tw, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tq = lane & 3;
-    for (int i = tid; i < AT * AC / 2; i += 256) {
+    for (int i = tid; i < AT * AC / 2; i += NT) {
         const int a = i / (AC / 2), c = (i % (AC / 2)) * 2;
         *reinterpret_cast<half2 *>(sdk + a * QP + c) = __floats2half2_rn(dkhat[a * AC + c], dkhat[a * AC + c + 1]);
     }
@@ -388,22 +390,25 @@ __global__ void __launch_bounds__(256) k_atd_pool16(const half *x, int sx, int w
     const int tm = (warp & 3) * 16, an = (warp >> 2) * 32;  // cos: this warp's tokens and atoms
     for (int base = part * PT; base < part * PT + PT; base += 64) {
         __syncthreads();  // sx_, sw free
-        for (int i = tid; i < 64 * AC / 8; i += 256) {
+        for (int i = tid; i < 64 * AC / 8; i += NT) {
             const int r = i / (AC / 8), c8 = (i % (AC / 8)) * 8, t = base + r;
             const int y = mref(ty * 32 + t / 32, h), xx = mref(tx * 32 + t % 32, w);
             *reinterpret_cast<uint4 *>(sx_ + r * QP + c8) = *reinterpret_cast<const uint4 *>(x + ((size_t)y * w + xx) * sx + c8);
         }
         __syncthreads();
-        for (int r = warp; r < 64; r += 8) {
-            const float2 a = __half22float2(*reinterpret_cast<const half2 *>(sx_ + r * QP + lane * 4));
-            const float2 b = __half22float2(*reinterpret_cast<const half2 *>(sx_ + r * QP + lane * 4 + 2));
-            float q = a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
+        for (int r = warp; r < 64; r += NT / 32) {
+            float q = 0.f;
+#pragma unroll
+            for (int e = 0; e < AC / 64; e++) {
+                const float2 a = __half22float2(*reinterpret_cast<const half2 *>(sx_ + r * QP + lane * (AC / 32) + 2 * e));
+                q += a.x * a.x + a.y * a.y;
+            }
 #pragma unroll
             for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
             if (lane == 0) sinv[r] = 1.f / fmaxf(sqrtf(q), 1e-6f);
         }
         __syncthreads();
-        {
+        if (warp < 8) {  // (8 warps cover the tokens and atoms)
             float c[4][4] = {};
 #pragma unroll
             for (int k = 0; k < AC / 16; k++) {
@@ -480,6 +485,7 @@ __global__ void __launch_bounds__(256) k_atd_pool16(const half *x, int sx, int w
 #endif
 }
 
+template <int AC>
 __global__ void k_atd_atoms(const float *num, const float *den, int th, int tw, const float *dv, float *atoms)
 {
     const int tile = blockIdx.x, ty = tile / tw, tx = tile % tw;
@@ -552,6 +558,7 @@ __global__ void __launch_bounds__(256) k_atd_read(half *x, int sx, int w, int h,
 // k_atd_read on the tensor cores: per warp 16 tokens, A = their read weights (fp16, 16 x 64 atoms) built in the
 // fragments, B = the tile's atoms (fp16, [channel][atom] in shared memory), fp32 sums, 64 channels at a time
 constexpr int RQ = AT + 8;  // the atoms' row stride (halfs): conflict-free ldmatrix
+template <int AC>
 __global__ void __launch_bounds__(256) k_atd_read16(half *x, int sx, int w, int h, int tw, const float *cs, const float *atoms, float sread,
                                                     const float *gate)
 {
@@ -599,7 +606,7 @@ __global__ void __launch_bounds__(256) k_atd_read16(half *x, int sx, int w, int 
     }
     __syncthreads();
 #pragma unroll 1
-    for (int nh = 0; nh < 2; nh++) {
+    for (int nh = 0; nh < AC / 64; nh++) {
         float acc[8][4] = {};
 #pragma unroll
         for (int k = 0; k < AT / 16; k++)
@@ -678,6 +685,7 @@ __global__ void k_out(const half *to, int st, int Wp, const void *in, bool in_f3
 // and the slice's weights for the 9 taps as B fragments ([tap][n16 pair][lane] uint4), double-buffered (94.5 KB).
 // out = conv + bias (+ r1), the bias and residual added as gconv's (fp16, in that order).
 constexpr int C128_HP = 18 * 18, C128_HALO = C128_HP * 32, C128_W = 9 * 8 * 32 * 16, C128_STAGE = C128_HALO + C128_W;
+__host__ __device__ constexpr int c_stage(int np) { return C128_HALO + 9 * 2 * np * 32 * 16; }
 constexpr int C128_SMEM = 2 * C128_STAGE, C128_SP = 136;  // output staging: 256 pixels x 136 halfs (69.6 KB)
 
 __device__ __forceinline__ void c_cp16(uint32_t dst, const void *src, int bytes)
@@ -741,10 +749,11 @@ __device__ __forceinline__ void c_load_rs(float *sr, const float *rs, int tx0, i
     }
 }
 
-template <bool GELU, int KS = 8, bool RS = false>
+template <bool GELU, int KS = 8, bool RS = false, int NP = 4>
 __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
                                                     int s1, int W, int H, const float *rs, bool rep)
 {
+    constexpr int C128_STAGE = c_stage(NP), C128_SP = 32 * NP + 8;
     extern __shared__ __align__(128) unsigned char csm[];
     __shared__ float sr[RS ? C128_HP : 1];
     const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(csm);
@@ -759,16 +768,15 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
             const bool ok = gy >= 0 && gy < H && gx >= 0 && gx < W;
             c_cp16(hb + px * 32 + ((c ^ ((px >> 2) & 1)) << 4), ok ? in + ((size_t)gy * W + gx) * sin + ks * 16 + c * 8 : in, ok ? 16 : 0);
         }
-        const uint4 *src = wf + (size_t)ks * (9 * 8 * 32);
-#pragma unroll
-        for (int j = 0; j < 9; j++) c_cp16(wb + (j * 256 + tid) * 16, src + j * 256 + tid, 16);
+        const uint4 *src = wf + (size_t)ks * (9 * 2 * NP * 32);
+        for (int j = tid; j < 9 * 2 * NP * 32; j += 256) c_cp16(wb + j * 16, src + j, 16);
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    uint32_t acc[4][8][2];
+    uint32_t acc[4][2 * NP][2];
 #pragma unroll
     for (int r = 0; r < 4; r++)
 #pragma unroll
-        for (int n = 0; n < 8; n++) acc[r][n][0] = acc[r][n][1] = 0u;
+        for (int n = 0; n < 2 * NP; n++) acc[r][n][0] = acc[r][n][1] = 0u;
     if (RS) {
         c_load_rs<256>(sr, rs, tx0, ty0, W, H, tid, rep);
         __syncthreads();
@@ -788,7 +796,7 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
             const int dy = tap / 3, dx = tap % 3;
             uint4 b[4];
 #pragma unroll
-            for (int np = 0; np < 4; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(wb + ((tap * 8 + ch * 4 + np) * 32 + lane) * 16));
+            for (int np = 0; np < NP; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(wb + ((tap * 2 * NP + ch * NP + np) * 32 + lane) * 16));
 #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int px = (rg * 4 + r + dy) * 18 + apx + dx;
@@ -796,7 +804,7 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(hb + px * 32 + ((ach ^ ((px >> 2) & 1)) << 4)));
 #pragma unroll
-                for (int np = 0; np < 4; np++) {
+                for (int np = 0; np < NP; np++) {
                     c_mma16(acc[r][2 * np], a, b[np].x, b[np].y);
                     c_mma16(acc[r][2 * np + 1], a, b[np].z, b[np].w);
                 }
@@ -809,8 +817,8 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
     half *st = reinterpret_cast<half *>(csm);
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int n = 0; n < 8; n++) {
-        const int col = ch * 64 + n * 8 + 2 * t;
+    for (int n = 0; n < 2 * NP; n++) {
+        const int col = ch * 16 * NP + n * 8 + 2 * t;
         const uint32_t bb = *reinterpret_cast<const uint32_t *>(bias + col / 2);
 #pragma unroll
         for (int r = 0; r < 4; r++)
@@ -820,8 +828,8 @@ __global__ void __launch_bounds__(256, 1) k_conv128(const uint4 *wf, const half2
     }
     __syncthreads();
 #pragma unroll 4
-    for (int i = tid; i < 256 * 16; i += 256) {
-        const int px = i >> 4, c = i & 15, gy = ty0 + (px >> 4), gx = tx0 + (px & 15);
+    for (int i = tid; i < 256 * 4 * NP; i += 256) {
+        const int px = i / (4 * NP), c = i % (4 * NP), gy = ty0 + (px >> 4), gx = tx0 + (px & 15);
         if (gy >= H || gx >= W) continue;
         uint4 v = *reinterpret_cast<const uint4 *>(st + px * C128_SP + c * 8);
         const size_t pix = (size_t)gy * W + gx;
@@ -992,10 +1000,11 @@ __global__ void k_tail_phin(const half *tact, int st, const half *dv, int sdv, c
 // Each 16-channel slice (144 products) sums in fp16 at the tensor cores' full rate, then into fp32 totals (fp32 sums
 // throughout run at half rate). out = round(sum + bias (+ r1)), in fp32.
 
-template <bool GELU, int KS = 8, bool RS = false>
+template <bool GELU, int KS = 8, bool RS = false, int NP = 4>
 __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half2 *bias, const half *in, int sin, half *out, int so, const half *r1,
                                                      int s1, int W, int H, const float *rs, bool rep)
 {
+    constexpr int C128_STAGE = c_stage(NP), C128_SP = 32 * NP + 8;
     extern __shared__ __align__(128) unsigned char csm[];
     __shared__ float sr[RS ? C128_HP : 1];
     const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(csm);
@@ -1010,15 +1019,15 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
             const bool ok = gy >= 0 && gy < H && gx >= 0 && gx < W;
             c_cp16(hb + px * 32 + ((c ^ ((px >> 2) & 1)) << 4), ok ? in + ((size_t)gy * W + gx) * sin + ks * 16 + c * 8 : in, ok ? 16 : 0);
         }
-        const uint4 *src = wf + (size_t)ks * (9 * 8 * 32);
-        for (int j = tid; j < 9 * 256; j += 512) c_cp16(wb + j * 16, src + j, 16);
+        const uint4 *src = wf + (size_t)ks * (9 * 2 * NP * 32);
+        for (int j = tid; j < 9 * 2 * NP * 32; j += 512) c_cp16(wb + j * 16, src + j, 16);
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    float acc[2][8][4];
+    float acc[2][2 * NP][4];
 #pragma unroll
     for (int r = 0; r < 2; r++)
 #pragma unroll
-        for (int n = 0; n < 8; n++) acc[r][n][0] = acc[r][n][1] = acc[r][n][2] = acc[r][n][3] = 0.f;
+        for (int n = 0; n < 2 * NP; n++) acc[r][n][0] = acc[r][n][1] = acc[r][n][2] = acc[r][n][3] = 0.f;
     if (RS) {
         c_load_rs<512>(sr, rs, tx0, ty0, W, H, tid, rep);
         __syncthreads();
@@ -1032,17 +1041,17 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
         __syncthreads();
         if (ks + 1 < KS) stage(ks + 1, (ks + 1) & 1);
         const uint32_t hb = sbase + (ks & 1) * C128_STAGE, wb = hb + C128_HALO;
-        uint32_t a16[2][8][2];
+        uint32_t a16[2][2 * NP][2];
 #pragma unroll
         for (int r = 0; r < 2; r++)
 #pragma unroll
-            for (int n = 0; n < 8; n++) a16[r][n][0] = a16[r][n][1] = 0u;
+            for (int n = 0; n < 2 * NP; n++) a16[r][n][0] = a16[r][n][1] = 0u;
 #pragma unroll
         for (int tap = 0; tap < 9; tap++) {
             const int dy = tap / 3, dx = tap % 3;
             uint4 b[4];
 #pragma unroll
-            for (int np = 0; np < 4; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(wb + ((tap * 8 + ch * 4 + np) * 32 + lane) * 16));
+            for (int np = 0; np < NP; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(wb + ((tap * 2 * NP + ch * NP + np) * 32 + lane) * 16));
 #pragma unroll
             for (int r = 0; r < 2; r++) {
                 const int px = (rg * 2 + r + dy) * 18 + apx + dx;
@@ -1050,7 +1059,7 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(hb + px * 32 + ((ach ^ ((px >> 2) & 1)) << 4)));
 #pragma unroll
-                for (int np = 0; np < 4; np++) {
+                for (int np = 0; np < NP; np++) {
                     c_mma16(a16[r][2 * np], a, b[np].x, b[np].y);
                     c_mma16(a16[r][2 * np + 1], a, b[np].z, b[np].w);
                 }
@@ -1059,7 +1068,7 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
 #pragma unroll
         for (int r = 0; r < 2; r++)
 #pragma unroll
-            for (int n = 0; n < 8; n++) {
+            for (int n = 0; n < 2 * NP; n++) {
                 const float2 p0 = __half22float2(*reinterpret_cast<const half2 *>(&a16[r][n][0])), p1 = __half22float2(*reinterpret_cast<const half2 *>(&a16[r][n][1]));
                 acc[r][n][0] += p0.x, acc[r][n][1] += p0.y, acc[r][n][2] += p1.x, acc[r][n][3] += p1.y;
             }
@@ -1069,8 +1078,8 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
     half *st = reinterpret_cast<half *>(csm);
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int n = 0; n < 8; n++) {
-        const int col = ch * 64 + n * 8 + 2 * t;
+    for (int n = 0; n < 2 * NP; n++) {
+        const int col = ch * 16 * NP + n * 8 + 2 * t;
         const float2 bb = __half22float2(bias[col / 2]);
 #pragma unroll
         for (int r = 0; r < 2; r++)
@@ -1087,8 +1096,8 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
     }
     __syncthreads();
 #pragma unroll 4
-    for (int i = tid; i < 256 * 16; i += 512) {
-        const int px = i >> 4, c = i & 15, gy = ty0 + (px >> 4), gx = tx0 + (px & 15);
+    for (int i = tid; i < 256 * 4 * NP; i += 512) {
+        const int px = i / (4 * NP), c = i % (4 * NP), gy = ty0 + (px >> 4), gx = tx0 + (px & 15);
         if (gy >= H || gx >= W) continue;
         *reinterpret_cast<uint4 *>(out + ((size_t)gy * W + gx) * so + c * 8) = *reinterpret_cast<const uint4 *>(st + px * C128_SP + c * 8);
     }
@@ -1170,9 +1179,29 @@ cudaError_t fr_gate(const void *ab, int sab, const void *bln, int sb, const floa
     return cudaGetLastError();
 }
 
-cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num,
-                   float *den, float *atoms, float *cs, cudaStream_t s)
+template <int AC>
+static cudaError_t atd_run(void *x, int sx, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num,
+                           float *den, float *atoms, float *cs, cudaStream_t s)
 {
+    const int th = (h + 31) / 32, tw = (w + 31) / 32;
+    if (th * 32 - h > h - 1 || tw * 32 - w > w - 1 || sx % 8 || (uintptr_t)x % 16) return cudaErrorInvalidValue;
+    constexpr int sm = (AT * (AC + 8) + 64 * (AC + 8) + 64 * WP) * 2 + 128 * 4;
+    static const cudaError_t attr = cudaFuncSetAttribute(k_atd_pool16<AC>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    if (attr != cudaSuccess) return attr;
+    cudaError_t e = cudaMemsetAsync(num, 0, (size_t)th * tw * AT * AC * 4, s);
+    if (e == cudaSuccess) e = cudaMemsetAsync(den, 0, (size_t)th * tw * AT * 4, s);
+    if (e != cudaSuccess) return e;
+    k_atd_pool16<AC><<<th * tw * 4, AC * 2, sm, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
+    k_atd_atoms<AC><<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
+    k_atd_read16<AC><<<th * tw * 8, 256, 0, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
+    return cudaGetLastError();
+}
+
+cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const float *dv, float spool, float sread, const float *gate, float *num,
+                   float *den, float *atoms, float *cs, cudaStream_t s, int C)
+{
+    if (C == 192) return atd_run<192>(x, sx, w, h, dkhat, dv, spool, sread, gate, num, den, atoms, cs, s);
+    if (C != 128) return cudaErrorNotSupported;
     const int th = (h + 31) / 32, tw = (w + 31) / 32;
     if (th * 32 - h > h - 1 || tw * 32 - w > w - 1 || sx % 8 || (uintptr_t)x % 16) return cudaErrorInvalidValue;
     const int sm1 = (AC * AT + PCH * AC + PCH * AT + PCH) * 4, sm2 = (AT * AC + 8 * 4 * AT) * 4;
@@ -1188,16 +1217,16 @@ cudaError_t fr_atd(void *x, int sx, int w, int h, const float *dkhat, const floa
         k_atd_pool<<<th * tw * 4, 256, sm1, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
     } else {
         constexpr int sm3 = (AT * QP + 64 * QP + 64 * WP) * 2 + 128 * 4;
-        static const cudaError_t a3 = cudaFuncSetAttribute(k_atd_pool16, cudaFuncAttributeMaxDynamicSharedMemorySize, sm3);
+        static const cudaError_t a3 = cudaFuncSetAttribute(k_atd_pool16<AC>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm3);
         if (a3 != cudaSuccess) return a3;
-        k_atd_pool16<<<th * tw * 4, 256, sm3, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
+        k_atd_pool16<AC><<<th * tw * 4, 256, sm3, s>>>((const half *)x, sx, w, h, tw, dkhat, spool, num, den, cs);
     }
-    k_atd_atoms<<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
+    k_atd_atoms<AC><<<th * tw, 256, 0, s>>>(num, den, th, tw, dv, atoms);
     static const bool old_read = std::getenv("AJI_FR_OLDREAD") != nullptr;
     if (old_read)
         k_atd_read<<<th * tw * 8, 256, sm2, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
     else
-        k_atd_read16<<<th * tw * 8, 256, 0, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
+        k_atd_read16<AC><<<th * tw * 8, 256, 0, s>>>((half *)x, sx, w, h, tw, cs, atoms, sread, gate);
     return cudaGetLastError();
 }
 
@@ -1208,6 +1237,25 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
     return cudaGetLastError();
 }
 
+
+cudaError_t fr_conv96(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
+                      const float *rs, cudaStream_t s)
+{
+    if (sin % 8 || so % 8 || (r1 && s1 % 8) || ((uintptr_t)in | (uintptr_t)out | (uintptr_t)r1) % 16 || sin < 192 || so < 96 || !rs) return cudaErrorNotSupported;
+    const dim3 grid((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16));
+    // the stages, or the output tile's staging
+    constexpr int sm = 2 * c_stage(3) > 256 * 104 * 2 ? 2 * c_stage(3) : 256 * 104 * 2;
+    static const cudaError_t attr = [&] {
+        const cudaError_t e = cudaFuncSetAttribute(k_conv128<false, 12, true, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+        return e != cudaSuccess ? e : cudaFuncSetAttribute(k_conv128f<false, 12, true, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    }();
+    if (attr != cudaSuccess) return attr;
+    if (acc32)
+        k_conv128f<false, 12, true, 3><<<grid, 512, sm, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs, false);
+    else
+        k_conv128<false, 12, true, 3><<<grid, 256, sm, s>>>((const uint4 *)wfrag, (const half2 *)bias, (const half *)in, sin, (half *)out, so, (const half *)r1, s1, w, h, rs, false);
+    return cudaGetLastError();
+}
 
 template <int KS>
 cudaError_t conv128_ks(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
@@ -1269,10 +1317,141 @@ __global__ void __launch_bounds__(256) k_rms(const half *x, int sx, int M, float
     }
 }
 
+// k_rms at 192 channels: 8 lanes a pixel, three 16-byte chunks each
+__global__ void __launch_bounds__(256) k_rms192(const half *x, int sx, int M, float *r, half *out, int so)
+{
+    const int sub = threadIdx.x & 7;
+    const long long px = (long long)blockIdx.x * 32 + (threadIdx.x >> 3);
+    const bool ok = px < M;
+    uint4 u[3];
+    float sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+        u[j] = ok ? __ldg(reinterpret_cast<const uint4 *>(x + px * sx + (sub + 8 * j) * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const half2 *h = reinterpret_cast<const half2 *>(&u[j]);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const float2 f = __half22float2(h[k]);
+            sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+        }
+    }
+#pragma unroll
+    for (int o = 4; o; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float rv = rsqrtf(1.f + sq * (1.f / 192.f));
+    if (!ok) return;
+    if (r && sub == 0) r[px] = rv;
+    if (out)
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            half2 *h = reinterpret_cast<half2 *>(&u[j]);
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float2 f = __half22float2(h[k]);
+                h[k] = __floats2half2_rn(f.x * rv, f.y * rv);
+            }
+            *reinterpret_cast<uint4 *>(out + px * so + (sub + 8 * j) * 8) = u[j];
+        }
+}
+
+// 16 lanes a token of the half-size path, 8 of its channels each: ss += pixel-unshuffle(j[..][0 .. 31]), g16 = R(gelu(ss))
+__global__ void __launch_bounds__(256) k_side_in(const half *j, int sj, half *ss, half *g16, int w, int h)
+{
+    const int k = threadIdx.x & 15;
+    const long long tok = (long long)blockIdx.x * 16 + (threadIdx.x >> 4);
+    const bool ok = tok < (long long)w * h;
+    const int ti = ok ? (int)(tok / w) : 0, tk = ok ? (int)(tok % w) : 0;
+    float g[8], sq = 0.f;
+    half2 o[4];
+    const uint4 su = ok ? *reinterpret_cast<const uint4 *>(ss + tok * 128 + 8 * k) : make_uint4(0u, 0u, 0u, 0u);
+    const half2 *sh = reinterpret_cast<const half2 *>(&su);
+    // output channel c * 4 + dy * 2 + dx: this lane's c 2 k and 2 k + 1
+    float jv[2][4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const float2 f = __half22float2(*reinterpret_cast<const half2 *>(j + ((size_t)(2 * ti + (q >> 1)) * 2 * w + 2 * tk + (q & 1)) * sj + 2 * k));
+        jv[0][q] = f.x, jv[1][q] = f.y;
+    }
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+        const float2 f = __half22float2(sh[e]);
+        o[e] = __floats2half2_rn(f.x + jv[e >> 1][(e & 1) * 2], f.y + jv[e >> 1][(e & 1) * 2 + 1]);
+        const float2 v = __half22float2(o[e]);
+        g[2 * e] = gelu(v.x), g[2 * e + 1] = gelu(v.y);
+        sq = fmaf(g[2 * e], g[2 * e], fmaf(g[2 * e + 1], g[2 * e + 1], sq));
+    }
+#pragma unroll
+    for (int s = 8; s; s >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, s);
+    if (!ok) return;
+    const float r = rsqrtf(1.f + sq * (1.f / 128.f));
+    half2 gh[4];
+#pragma unroll
+    for (int e = 0; e < 4; e++) gh[e] = __floats2half2_rn(g[2 * e] * r, g[2 * e + 1] * r);
+    *reinterpret_cast<uint4 *>(ss + tok * 128 + 8 * k) = *reinterpret_cast<const uint4 *>(o);
+    *reinterpret_cast<uint4 *>(g16 + tok * 128 + 8 * k) = *reinterpret_cast<const uint4 *>(gh);
+}
+// up [2h * 2w][32] = pixel-shuffle(ss [h * w][128]); 4 lanes a pixel
+__global__ void k_side_up(const half *ss, half *up, int w, int h)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x, px = i >> 2;
+    const int g = (int)(i & 3);
+    if (px >= (long long)w * h * 4) return;
+    const int Y = (int)(px / (2 * w)), X = (int)(px % (2 * w));
+    float v[8];
+    d2s8(ss, 128, w, Y, X, g, v);
+    *reinterpret_cast<uint4 *>(up + px * 32 + 8 * g) = pack8(v);
+}
+// out (NCHW, S w x S h) = the residual to [..][16] (Wo pixels a row) + the input's bicubic upscale by S (as k_out)
+__global__ void k_out_scaled(const half *to, int Wo, int S, const void *in, bool in_f32, int w, int h, void *out, bool out_f32)
+{
+    const int OW = S * w, OH = S * h;
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x, oy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (ox >= OW || oy >= OH) return;
+    const float fx = (ox + 0.5f) / S - 0.5f, fy = (oy + 0.5f) / S - 0.5f, gx = floorf(fx), gy = floorf(fy);
+    const int bx = (int)gx, by = (int)gy;
+    float wx[4], wy[4];
+    cubic_w(fx - gx, wx);
+    cubic_w(fy - gy, wy);
+    const size_t plane = (size_t)w * h, oplane = (size_t)OW * OH, opx = (size_t)oy * OW + ox;
+    const half *tp = to + ((size_t)oy * Wo + ox) * 16;
+#pragma unroll
+    for (int c = 0; c < 3; c++) {
+        float v = __half2float(tp[c]);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float r = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; k++)
+                r += wx[k] * ldin(in, in_f32, c * plane + (size_t)min(max(by - 1 + j, 0), h - 1) * w + min(max(bx - 1 + k, 0), w - 1));
+            v += wy[j] * r;
+        }
+        if (out_f32) ((float *)out)[c * oplane + opx] = v;
+        else ((half *)out)[c * oplane + opx] = __float2half(v);
+    }
+}
+
+cudaError_t fr_side_in(const void *j, int sj, void *ss, void *g16, int w, int h, cudaStream_t s)
+{
+    k_side_in<<<blocks((long long)w * h, 16), 256, 0, s>>>((const half *)j, sj, (half *)ss, (half *)g16, w, h);
+    return cudaGetLastError();
+}
+cudaError_t fr_side_up(const void *ss, void *up, int w, int h, cudaStream_t s)
+{
+    k_side_up<<<blocks((long long)w * h * 16, 256), 256, 0, s>>>((const half *)ss, (half *)up, w, h);
+    return cudaGetLastError();
+}
+cudaError_t fr_out_scaled(const void *to, int Wo, int S, const void *in, bool in_f32, int w, int h, void *out, bool out_f32, cudaStream_t s)
+{
+    const dim3 b(32, 8), g((unsigned)((S * w + 31) / 32), (unsigned)((S * h + 7) / 8));
+    k_out_scaled<<<g, b, 0, s>>>((const half *)to, Wo, S, in, in_f32, w, h, out, out_f32);
+    return cudaGetLastError();
+}
+
 cudaError_t fr_rms(const void *x, int sx, int C, int M, float *r, void *out, int so, cudaStream_t s)
 {
-    if ((C != 64 && C != 128) || sx % 8 || (out && so % 8) || ((uintptr_t)x | (uintptr_t)out) % 16 || (!r && !out)) return cudaErrorNotSupported;
-    if (C == 128)
+    if ((C != 64 && C != 128 && C != 192) || sx % 8 || (out && so % 8) || ((uintptr_t)x | (uintptr_t)out) % 16 || (!r && !out)) return cudaErrorNotSupported;
+    if (C == 192)
+        k_rms192<<<(unsigned)((M + 31) / 32), 256, 0, s>>>((const half *)x, sx, M, r, (half *)out, so);
+    else if (C == 128)
         k_rms<16><<<(unsigned)((M + 15) / 16), 256, 0, s>>>((const half *)x, sx, M, r, (half *)out, so);
     else
         k_rms<8><<<(unsigned)((M + 31) / 32), 256, 0, s>>>((const half *)x, sx, M, r, (half *)out, so);

@@ -27,7 +27,7 @@ cudaError_t fr_contour_out(const void *q, int sq, const void *in, bool in_f32, i
 // One head's stored q (24 columns at q of [h*w][sq] fp16) blended with its mean over the token's 32 x 32 window (mirrored
 // past the bottom and right): q += lam (mean - q), lam = sigmoid(LN(x) . g + b). a [128] = the LayerNorm's gain times g
 // (device), asum its sum, b0 = b + (the LayerNorm's bias) . g; x [h*w][sx] fp16, 128 channels.
-cudaError_t fr_smooth_q(void *q, int sq, const void *x, int sx, const float *a, float asum, float b0, float eps, int w, int h, cudaStream_t s);
+cudaError_t fr_smooth_q(void *q, int sq, const void *x, int sx, const float *a, float asum, float b0, float eps, int w, int h, cudaStream_t s, int C = 128);
 
 }  // namespace ajinative
 
