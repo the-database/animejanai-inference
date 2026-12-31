@@ -48,6 +48,11 @@ struct Rife::Impl {
     std::vector<Step> steps;
     std::string what;
     float *dt = nullptr;                  // the timestep, device
+    // pinned host ring for the timestep copies: a pageable source makes cudaMemcpyAsync wait for the
+    // stream, which serializes back-to-back calls; the ring keeps the source valid until the copy runs
+    float *dt_host = nullptr;
+    unsigned dt_slot = 0;
+    static constexpr unsigned kDtSlots = 64;
     // the steps in parts: frame 0's encoder, frame 1's, then the blocks ([begin, end) each; no encoder:
     // empty parts); each replayed as a graph of its own for (graph_in, graph_out)
     size_t part[4] = {0, 0, 0, 0};
@@ -56,12 +61,20 @@ struct Rife::Impl {
     void *graph_out[3] = {};
     bool graph_ok = true;
     size_t fbytes = 0;                    // a frame's features
+    // The two encoder passes write separate ping-pong buffers and run concurrently: frame 1 on s2,
+    // joined with the caller's stream by events (no host sync).
+    cudaStream_t s2 = nullptr;
+    cudaEvent_t ev_in = nullptr, ev_done = nullptr;
 
     cudaError_t enqueue(const void *in11, void *out3, cudaStream_t s, bool prof, size_t b, size_t e);
+    cudaError_t ensure(int k, const void *in11, void *out3, cudaStream_t s);
     cudaError_t launch(int k, const void *in11, void *out3, cudaStream_t s);
 
     ~Impl()
     {
+        if (ev_in) cudaEventDestroy(ev_in);
+        if (ev_done) cudaEventDestroy(ev_done);
+        if (s2) cudaStreamDestroy(s2);
         for (cudaGraphExec_t g : graph)
             if (g) cudaGraphExecDestroy(g);
         for (GWeights *w : weights) {
@@ -69,6 +82,7 @@ struct Rife::Impl {
             delete w;
         }
         for (void *b : bufs) cudaFree(b);
+        if (dt_host) cudaFreeHost(dt_host);
     }
     void *alloc(size_t halfs)
     {
@@ -109,6 +123,16 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     d.FP = F ? pad8(F) : 0;
     d.dt = (float *)d.alloc(2);
     if (!d.dt) return refuse(why, "out of GPU memory"), nullptr;
+    if (cudaHostAlloc(&d.dt_host, Impl::kDtSlots * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return refuse(why, "out of host memory"), nullptr;
+    }
+    if (cudaStreamCreateWithFlags(&d.s2, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.ev_in, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&d.ev_done, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        return refuse(why, "out of GPU resources"), nullptr;
+    }
     const size_t plane = (size_t)W * H;
 
     // ---- blocks: the shared scratch sizes (a block's input and conv buffers are only used inside
@@ -137,18 +161,20 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
     if (F) {
         int maxc = 0;
         for (const Conv &c : enc) maxc = std::max(maxc, pad16(c.cout));
-        // the encoder runs before any block: its ping-pong buffers live in the block input scratch
-        void *hb0, *hb1;
-        if (needX >= 2 * (plane / 4 * maxc)) {
-            hb0 = sX;
-            hb1 = (uint16_t *)sX + plane / 4 * maxc;
+        // the encoder runs before any block: its ping-pong buffers live in the block input scratch; each
+        // frame gets its own pair so the two encoder passes can run on two streams
+        const size_t hbsz = plane / 4 * maxc;
+        void *hb[4];
+        if (needX >= 4 * hbsz) {
+            for (int i = 0; i < 4; i++) hb[i] = (uint16_t *)sX + i * hbsz;
         } else {
-            hb0 = d.alloc(plane / 4 * maxc);
-            hb1 = d.alloc(plane / 4 * maxc);
+            for (int i = 0; i < 4; i++) hb[i] = d.alloc(hbsz);
         }
         feat[0] = d.alloc(plane * d.FP);
         feat[1] = d.alloc(plane * d.FP);
-        if (!hb0 || !hb1 || !feat[0] || !feat[1]) return refuse(why, "out of GPU memory"), nullptr;
+        bool hb_ok = true;
+        for (int i = 0; i < 4; i++) hb_ok = hb_ok && hb[i];
+        if (!hb_ok || !feat[0] || !feat[1]) return refuse(why, "out of GPU memory"), nullptr;
         std::vector<GWeights *> ew;
         for (size_t i = 0; i + 1 < enc.size(); i++) {
             const Conv &c = enc[i];
@@ -157,13 +183,27 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
             ew.push_back(w);
         }
         d.fbytes = plane * d.FP * 2;
-        std::vector<GWeights *> ph(2);
-        for (int py = 0; py < 2; py++) {
-            std::vector<uint16_t> w;
-            std::vector<float> b;
-            phase_weights(enc.back(), 2, py, d.FP, &w, &b);
-            ph[py] = d.upload(w, b, enc.back().cin, pad16(enc.back().cin), 2 * d.FP, 2 * d.FP);
-            if (!ph[py]) return refuse(why, "weight upload failed"), nullptr;
+        // The encoder's last conv is a 2x2 phase scatter: the two row phases share the input halo, so
+        // they are stacked in the output channels (py*2*FP + sx*FP + ch) and run as one stacked-phase
+        // launch instead of two separate phase launches.
+        GWeights *ph = nullptr;
+        {
+            const int cout = 4 * d.FP;
+            std::vector<uint16_t> w2((size_t)9 * enc.back().cin * cout, 0);
+            std::vector<float> b2(cout, 0.f);
+            for (int py = 0; py < 2; py++) {
+                std::vector<uint16_t> w;
+                std::vector<float> b;
+                phase_weights(enc.back(), 2, py, d.FP, &w, &b);
+                const int cout1 = 2 * d.FP;
+                for (size_t t = 0; t < 9; t++)
+                    for (int i = 0; i < enc.back().cin; i++)
+                        for (int o = 0; o < cout1; o++)
+                            w2[(t * enc.back().cin + i) * cout + py * cout1 + o] = w[(t * enc.back().cin + i) * cout1 + o];
+                for (int o = 0; o < cout1; o++) b2[py * cout1 + o] = b[o];
+            }
+            ph = d.upload(w2, b2, enc.back().cin, pad16(enc.back().cin), cout, cout);
+            if (!ph) return refuse(why, "weight upload failed"), nullptr;
         }
         for (int k = 0; k < 2; k++) {
             d.part[k] = d.steps.size();
@@ -173,7 +213,7 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
                 Step st{Step::GCONV};
                 st.w = ew[i];
                 GConvArgs &a = st.a;
-                void *dst = (i % 2 == 0) ? hb0 : hb1;
+                void *dst = hb[2 * k + (i % 2)];
                 if (i == 0) {
                     a.src = nullptr;  // the frame plane, set at run
                     a.nchw = true;
@@ -199,9 +239,9 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
                 cur = dst;
                 curc = pad16(enc[i].cout);
             }
-            for (int py = 0; py < 2; py++) {
+            {
                 Step st{Step::GCONV};
-                st.w = ph[py];
+                st.w = ph;
                 GConvArgs &a = st.a;
                 a.src = cur;
                 a.src_stride = curc;
@@ -212,7 +252,8 @@ std::unique_ptr<Rife> Rife::create(const OnnxGraph &g, int W, int H, cudaStream_
                 a.dst = feat[k];
                 a.dst_stride = d.FP;
                 a.R = 2;
-                a.sy = py;
+                a.sy = 0;
+                a.phase_stack = 2;
                 d.steps.push_back(st);
             }
         }
@@ -486,12 +527,12 @@ cudaError_t Rife::Impl::enqueue(const void *in11, void *out3, cudaStream_t s, bo
     return cudaSuccess;
 }
 
-cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t s)
+cudaError_t Rife::Impl::ensure(int k, const void *in11, void *out3, cudaStream_t s)
 {
     Impl &d = *this;
     const size_t b = d.part[k], e = d.part[k + 1];
     if (b == e) return cudaSuccess;
-    if (!d.graph_ok) return d.enqueue(in11, out3, s, false, b, e);
+    if (!d.graph_ok) return cudaSuccess;
     if (!d.graph[k] || d.graph_in[k] != in11 || d.graph_out[k] != out3) {
         if (d.graph[k]) cudaGraphExecDestroy(d.graph[k]);
         d.graph[k] = nullptr;
@@ -499,7 +540,7 @@ cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t
         if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             cudaGetLastError();
             d.graph_ok = false;
-            return d.enqueue(in11, out3, s, false, b, e);
+            return cudaSuccess;
         }
         cudaError_t r = d.enqueue(in11, out3, s, false, b, e);
         const cudaError_t ce = cudaStreamEndCapture(s, &gr);
@@ -508,12 +549,23 @@ cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t
             cudaGetLastError();
             d.graph[k] = nullptr;
             d.graph_ok = false;
-            return d.enqueue(in11, out3, s, false, b, e);
+            return cudaSuccess;
         }
         cudaGraphDestroy(gr);
         d.graph_in[k] = in11;
         d.graph_out[k] = out3;
     }
+    return cudaSuccess;
+}
+
+cudaError_t Rife::Impl::launch(int k, const void *in11, void *out3, cudaStream_t s)
+{
+    Impl &d = *this;
+    const size_t b = d.part[k], e = d.part[k + 1];
+    if (b == e) return cudaSuccess;
+    cudaError_t r = d.ensure(k, in11, out3, s);
+    if (r != cudaSuccess) return r;
+    if (!d.graph_ok || !d.graph[k]) return d.enqueue(in11, out3, s, false, b, e);
     return cudaGraphLaunch(d.graph[k], s);
 }
 
@@ -523,13 +575,31 @@ cudaError_t Rife::run(const void *in11, float t, void *out3, cudaStream_t s, boo
 {
     Impl &d = *this->d;
     static const bool prof = getenv("AJI_NATIVE_PROFILE") != nullptr;
-    cudaError_t e = cudaMemcpyAsync(d.dt, &t, sizeof(float), cudaMemcpyHostToDevice, s);
+    float *h = d.dt_host + (d.dt_slot++ & (Impl::kDtSlots - 1));
+    *h = t;
+    cudaError_t e = cudaMemcpyAsync(d.dt, h, sizeof(float), cudaMemcpyHostToDevice, s);
     if (e != cudaSuccess) return e;
     const bool enc[2] = {enc0, enc1};
     if (prof) {
         for (int k = 0; k < 2; k++)
             if (enc[k] && (e = d.enqueue(in11, out3, s, true, d.part[k], d.part[k + 1])) != cudaSuccess) return e;
         return d.enqueue(in11, out3, s, true, d.part[2], d.part[3]);
+    }
+    if (enc[0] && enc[1] && d.F > 0) {
+        // both encoder passes run concurrently on two streams (each has its own ping-pong buffers)
+        for (int k = 0; k < 2; k++)
+            if ((e = d.ensure(k, in11, out3, s)) != cudaSuccess) return e;
+        if (d.graph_ok && d.graph[0] && d.graph[1]) {
+            if ((e = cudaEventRecord(d.ev_in, s)) != cudaSuccess) return e;
+            if ((e = cudaStreamWaitEvent(d.s2, d.ev_in, 0)) != cudaSuccess) return e;
+            const cudaError_t e0 = cudaGraphLaunch(d.graph[0], s);
+            const cudaError_t e1 = cudaGraphLaunch(d.graph[1], d.s2);
+            if ((e = cudaEventRecord(d.ev_done, d.s2)) != cudaSuccess) return e;
+            if ((e = cudaStreamWaitEvent(s, d.ev_done, 0)) != cudaSuccess) return e;
+            if (e0 != cudaSuccess) return e0;
+            if (e1 != cudaSuccess) return e1;
+            return d.launch(2, in11, out3, s);
+        }
     }
     for (int k = 0; k < 2; k++)
         if (enc[k] && (e = d.launch(k, in11, out3, s)) != cudaSuccess) return e;

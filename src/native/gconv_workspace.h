@@ -17,6 +17,8 @@ struct RowPhasePlan {
     int batch = 1;
     int splits = 1;
     size_t phase_floats = 0;
+    int kch = 32;   // K channels per chunk of the fused kernel (32 or 64)
+    int warps = 4;  // warps per CTA of the fused kernel (one output row per warp)
 };
 
 // Prefer four disjoint partial-sum ranges, then two. One means keep the original launches.

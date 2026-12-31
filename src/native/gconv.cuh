@@ -39,7 +39,7 @@ struct GParams {
     int r1s, r2s;
     half2 c1, c2, slope;
     float c1f, c2f, slopef;
-    int act, R, sy;
+    int act, R, sy, pstack;
     int coutp_all, ksplit;              // all output channels; K splits (1: no workspace)
     int up2;                            // input is nearest-upsampled by 2 (IH, IW: the upsampled size)
     float *ws;                          // [ksplit][H*W][coutp_all]
@@ -67,6 +67,15 @@ __device__ __forceinline__ void g_mma(uint32_t (&d)[2], const uint32_t (&a)[4], 
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                  : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// Weight vector load that keeps the tap's weights in L1 longer: the same weight block is read by every
+// warp of the CTA and by consecutive taps of the same output chunk.
+__device__ __forceinline__ uint4 g_ldg_w(const uint4 *p)
+{
+    uint4 v;
+    asm volatile("ld.global.L1::evict_last.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
 __device__ __forceinline__ void g_mma32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
 {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -79,16 +88,21 @@ __device__ __forceinline__ void g_cp16(void *s, const void *g, int bytes)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(g), "r"(bytes));
 }
 __device__ __forceinline__ void g_cp_wait() { asm volatile("cp.async.commit_group;\ncp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void g_cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void g_cp_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void g_cp_wait_group() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 #else
 #define AJI_GCONV_ARCH_OK 0
 #endif
 
 template <int KCH, int COUTP, int S, int WARPS, int WR = 1>
-__host__ __device__ constexpr int gconv_smem_bytes()
+__host__ __device__ constexpr int gconv_smem_bytes(bool dbl = false)
 {
     constexpr int TH = WARPS * WR, TR = S == 1 ? TH + 2 : 2 * TH + 1, TC = S == 1 ? TW + 2 : 2 * TW + 1;
     constexpr int halo = TR * TC * (KCH + 8) * 2, stage = TH * TW * (COUTP + 8) * 2;
-    return halo > stage ? halo : stage;
+    const int h = dbl ? 2 * halo : halo;
+    return h > stage ? h : stage;
 }
 
 // The epilogue on one value pair (channels ch, ch+1 of pixel (y, x)): residuals and activation.
@@ -103,6 +117,36 @@ __device__ __forceinline__ half2 g_epi(const GParams &p, half2 v, int y, int x, 
     else if (p.act == 3) {
         const float2 f = __half22float2(v);
         v = __floats2half2_rn(0.5f * f.x * (1.f + erff(f.x / 1.4140625f)), 0.5f * f.y * (1.f + erff(f.y / 1.4140625f)));
+    }
+    return v;
+}
+
+// The same epilogue on 8 consecutive output channels (channels ch..ch+7 of pixel (y, x)): the
+// shared-memory staging path calls it on the flattened tile, where residual loads are 16-byte and
+// coalesced instead of one half2 per thread and channel vector.
+__device__ __forceinline__ uint4 g_epi_vec(const GParams &p, uint4 v, int y, int x, int ch)
+{
+    const half2 z2 = __float2half2_rn(0.f);
+    const size_t pix = (size_t)y * p.W + x;
+    half2 *h = reinterpret_cast<half2 *>(&v);
+    if (p.r1) {
+        const uint4 rv = __ldg(reinterpret_cast<const uint4 *>(p.r1 + pix * p.r1s + ch));
+        const half2 *r = reinterpret_cast<const half2 *>(&rv);
+#pragma unroll
+        for (int k = 0; k < 4; k++) h[k] = __hfma2(p.c1, r[k], h[k]);
+    }
+    if (p.r2) {
+        const uint4 rv = __ldg(reinterpret_cast<const uint4 *>(p.r2 + pix * p.r2s + ch));
+        const half2 *r = reinterpret_cast<const half2 *>(&rv);
+#pragma unroll
+        for (int k = 0; k < 4; k++) h[k] = __hfma2(p.c2, r[k], h[k]);
+    }
+    if (p.act == 1) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) h[k] = __hmax2(h[k], z2);
+    } else if (p.act == 2) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) h[k] = __hfma2(__hmin2(h[k], z2), p.slope, __hmax2(h[k], z2));
     }
     return v;
 }
@@ -161,6 +205,9 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
             for (int k = 0; k < 4; k++) accf[r][n][k] = 0.f;
         }
 
+    auto weight_tap = [&](int c, int t) {
+        return wt + ((size_t)t * p.kct + c * KCK) * (NJ * 32) + lane;
+    };
 #pragma unroll 1
     for (int c = u0 / 9; c < p.nchunks && c * 9 < u1; c++) {
         if constexpr (IN == 0) {
@@ -191,18 +238,17 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
         }
         __syncthreads();
         const int t0 = max(u0 - c * 9, 0), t1 = min(u1 - c * 9, 9);
-#pragma unroll 1
-        for (int t = t0; t < t1; t++) {
+        auto tap = [&](int t) {
             const int dy = t / 3, dx = t % 3, px = lane & 15;
             const int row = S == 1 ? warp * WR + dy : 2 * warp * WR + dy;  // the warp's first row; row r: + S * r
             const int col = S == 1 ? px + dx : ((dx & 1) ? TW + 1 + px : px + (dx >> 1));
             const half *ab = sm + (row * TC + col) * CP + (lane >> 4) * 8;
+            const uint4 *wb = weight_tap(c, t);
 #pragma unroll
             for (int kc = 0; kc < KCK; kc++) {
-                const int kk = c * KCK + kc;
                 uint4 b[NJ];
 #pragma unroll
-                for (int j = 0; j < NJ; j++) b[j] = __ldg(wt + ((t * p.kct + kk) * NJ + j) * 32 + lane);
+                for (int j = 0; j < NJ; j++) b[j] = g_ldg_w(wb + kc * (NJ * 32) + j * 32);
 #pragma unroll
                 for (int r = 0; r < WR; r++) {
                     uint32_t a[4];
@@ -219,6 +265,14 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
                     }
                 }
             }
+        };
+        if (t0 == 0 && t1 == 9) {
+            // full unroll lets ptxas hoist the next tap's weight loads above this tap's MMAs
+#pragma unroll
+            for (int t = 0; t < 9; t++) tap(t);
+        } else {
+#pragma unroll 1
+            for (int t = t0; t < t1; t++) tap(t);
         }
         __syncthreads();
     }
@@ -277,6 +331,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
     GParams q = p;
     if (q.r1) q.r1 += och * COUTP;
     if (q.r2) q.r2 += och * COUTP;
+    const bool late = OUT == 0 && !SUMS && p.act != 3 && (!p.r1 || p.r1s % 8 == 0) && (!p.r2 || p.r2s % 8 == 0);
 #pragma unroll
     for (int n = 0; n < NT; n++) {
         const half2 bb = __ldg(bias + n * 4 + tq);
@@ -292,7 +347,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
                 } else {
                     v = __hadd2(u2h(acc[r][n][h]), bb);
                 }
-                if (oy < p.H && ox < p.W) v = g_epi(q, v, oy, ox, n * 8 + tq * 2);
+                if (!late && oy < p.H && ox < p.W) v = g_epi(q, v, oy, ox, n * 8 + tq * 2);
                 *reinterpret_cast<half2 *>(sm + (ry * TW + g + h * 8) * SP + n * 8 + tq * 2) = v;
             }
     }
@@ -304,8 +359,9 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
         for (int q2 = tid; q2 < TH * VPR; q2 += WARPS * 32) {
             const int r = q2 / VPR, w = q2 % VPR, px = w / VO, v = w % VO, yy = ty0 + r, xx = tx0 + px;
             if (yy >= p.H || xx >= p.W) continue;
-            *reinterpret_cast<uint4 *>(dst + ((size_t)yy * p.W + xx) * p.dstride + v * 8) =
-                *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
+            uint4 o = *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
+            if (late) o = g_epi_vec(p, o, yy, xx, och * COUTP + v * 8);
+            *reinterpret_cast<uint4 *>(dst + ((size_t)yy * p.W + xx) * p.dstride + v * 8) = o;
         }
         if constexpr (SUMS) {
             // the tile's channel sums of the stored (fp16) values, one atomic per channel per CTA
@@ -320,14 +376,17 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
     } else {
         // phase scatter: channel sx*CHP + c of all output channels -> dst[R*y + sy][R*x + sx][c]; this CTA
         // holds channels [och*COUTP, och*COUTP + COUTP) (CHP a multiple of 8, so no vector straddles sx)
-        const int R = p.R, CHP = p.coutp_all / R, OW = R * p.W;
+        // phase_stack: both row phases are stacked in the channels (CHP = coutp_all / (R*R))
+        const int R = p.R, OW = R * p.W;
+        const int CHP = p.pstack ? p.coutp_all / (R * R) : p.coutp_all / R;
         constexpr int VO = COUTP / 8;
         for (int q2 = tid; q2 < TH * TW * VO; q2 += WARPS * 32) {
             const int v = q2 % VO, px = (q2 / VO) % TW, r = q2 / (VO * TW);
             const int yy = ty0 + r, xx = tx0 + px;
             if (yy >= p.H || xx >= p.W) continue;
-            const int gc = och * COUTP + v * 8, sx = gc / CHP, ch = gc % CHP;
-            *reinterpret_cast<uint4 *>(p.dst + ((size_t)(R * yy + p.sy) * OW + R * xx + sx) * p.dstride + ch) =
+            const int gc = och * COUTP + v * 8, gi = gc / CHP, sx = gi % R, ch = gc % CHP;
+            const int py = p.pstack ? gi / R : p.sy;
+            *reinterpret_cast<uint4 *>(p.dst + ((size_t)(R * yy + py) * OW + R * xx + sx) * p.dstride + ch) =
                 *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
         }
     }
@@ -346,10 +405,10 @@ static __global__ void k_gconv_reduce(GParams p)
 // RIFE's four row phases use independent parameters and the same MMA and reduction as one phase.
 template<int N> struct RowPhases { GParams row[N]; };
 
-template<int N>
-__global__ void __launch_bounds__(128) k_row_phases(RowPhases<N> phases)
+template<int N, int KCH, int COUTP, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) k_row_phases(RowPhases<N> phases)
 {
-    constexpr int KCH = 32, COUTP = 64, S = 1, IN = 0, OUT = 1, WARPS = 4, ACC = 0, SUMS = 0, BAT = 0;
+    constexpr int S = 1, IN = 0, OUT = 1, ACC = 0, SUMS = 0, BAT = 0;
     const GParams &p = phases.row[blockIdx.z % N];
     const unsigned grid_z = blockIdx.z / N;
     // p is const here and BAT is 0: nvcc 13.2 still checks the discarded if constexpr (BAT) block

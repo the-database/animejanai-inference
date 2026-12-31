@@ -72,8 +72,15 @@ __device__ __forceinline__ float lerp4(float a, float b, float c, float d, const
 template <int NV>
 __device__ __forceinline__ void up_vec(const RifeBlockOut &b, int W, int H, int X, int Y, float *out)
 {
-    const Taps t = up_taps(b.s, W / b.s, H / b.s, X, Y);
     const half *p = (const half *)b.b;
+    if (b.s == 1) {
+        // s = 1: the bilinear weights are exactly 0, so one load per channel vector matches lerp4.
+        const half *q = p + ((size_t)Y * W + X) * b.kstride;
+#pragma unroll
+        for (int v = 0; v < NV; v++) h8(q + v * 8, out + v * 8);
+        return;
+    }
+    const Taps t = up_taps(b.s, W / b.s, H / b.s, X, Y);
 #pragma unroll
     for (int v = 0; v < NV; v++) {
         float a[8], bb[8], c[8], d[8];
@@ -88,8 +95,13 @@ __device__ __forceinline__ void up_vec(const RifeBlockOut &b, int W, int H, int 
 // Upsampled flow (channels 0-3) x s of a block output at (X, Y).
 __device__ void up_flow(const RifeBlockOut &b, int W, int H, int X, int Y, float *fl)
 {
-    const Taps t = up_taps(b.s, W / b.s, H / b.s, X, Y);
     const half *p = (const half *)b.b;
+    if (b.s == 1) {
+        const half *q = p + ((size_t)Y * W + X) * b.kstride;
+        h4(q, fl);
+        return;
+    }
+    const Taps t = up_taps(b.s, W / b.s, H / b.s, X, Y);
     float a[4], bb[4], c[4], d[4];
     h4(p + t.i00 * b.kstride, a);
     h4(p + t.i01 * b.kstride, bb);
