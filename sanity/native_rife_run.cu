@@ -68,6 +68,19 @@ int main(int argc, char **argv)
         cudaEventElapsedTime(&m, a, b);
         if (i >= 5) ms.push_back(m);
     }
+    if (getenv("AJI_BENCH_QUEUE")) {
+        // Queue N calls between syncs (pipelined throughput) to separate kernel time from launch/sync overhead.
+        const int q = atoi(getenv("AJI_BENCH_QUEUE"));
+        for (int i = 0; i < 5; i++) r->run(din, t, dout, s);
+        cudaStreamSynchronize(s);
+        cudaEventRecord(a, s);
+        for (int i = 0; i < iters * q; i++) r->run(din, t, dout, s);
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        float m = 0;
+        cudaEventElapsedTime(&m, a, b);
+        printf("queued %d x %d: %.3f ms/pair\n", iters, q, m / (iters * q));
+    }
     std::sort(ms.begin(), ms.end());
     std::vector<char> out(plane * 3 * 2);
     cudaMemcpy(out.data(), dout, out.size(), cudaMemcpyDeviceToHost);
@@ -88,7 +101,7 @@ int main(int argc, char **argv)
         printf("scratch fallback matched %zu bytes (%s -> %s)\n", out.size(), r->describe().c_str(), limited->describe().c_str());
     }
     std::ofstream(argv[6], std::ios::binary).write(out.data(), out.size());
-    printf("%s: %s, %.1f MB; median %.3f ms (min %.3f)\n", argv[1], r->describe().c_str(), r->device_bytes() / 1e6,
-           ms[ms.size() / 2], ms[0]);
+    printf("%s: %s, %.1f MB; median %.3f ms (min %.3f, p10 %.3f, p90 %.3f)\n", argv[1], r->describe().c_str(), r->device_bytes() / 1e6,
+           ms[ms.size() / 2], ms[0], ms[ms.size() / 10], ms[ms.size() * 9 / 10]);
     return 0;
 }
