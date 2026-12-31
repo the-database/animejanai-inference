@@ -25,17 +25,19 @@ int vcap(int v) { return v < kGShapes ? 64 : 32; }
 template <int KCH, int COUTP, int S, int IN, int OUT, int WARPS, int ACC = 0, int SUMS = 0, int WR = 1, int BAT = 0>
 cudaError_t run_g(const gdev::GParams &p, int zdim, cudaStream_t s)
 {
-    constexpr int smem = gdev::gconv_smem_bytes<KCH, COUTP, S, WARPS, WR>();
+    // the shared body uses two halo buffers when the convolution has more than one K chunk
+    const int smem = gdev::gconv_smem_bytes<KCH, COUTP, S, WARPS, WR>(WR == 1 && IN == 0 && KCH <= 32 && p.nchunks > 1 && p.ksplit == 1);
     auto k = [] {
-        if constexpr (WR == 1) return gdev::k_gconv<KCH, COUTP, S, IN, OUT, WARPS, ACC, SUMS, BAT>;
+        if constexpr (WR == 1)
+            return gdev::k_gconv<KCH, COUTP, S, IN, OUT, WARPS, ACC, SUMS, BAT>;
         else return gdev::k_gconv_rows<KCH, COUTP, S, IN, OUT, WARPS, ACC, SUMS, WR, BAT>;
     }();
-    if constexpr (smem > 48 * 1024) {
-        static bool set = false;
-        if (!set) {
+    if (smem > 48 * 1024) {
+        static int set = 0;
+        if (smem > set) {
             cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
             if (e != cudaSuccess) return e;
-            set = true;
+            set = smem;
         }
     }
     const int ty = (p.H + WARPS * WR - 1) / (WARPS * WR);
@@ -116,8 +118,12 @@ const GEntry *gfind(const GWeights &w, const GConvArgs &a, std::string *why, int
     if (res && (a.stride != 1 || a.R)) return gfail(why, "residuals need stride 1 and NHWC output"), nullptr;
     if (a.R && (a.stride != 1 || (a.R != 2 && a.R != 4) || (w.cout_pad / a.R) % 8 || (w.cout_pad / a.R) % w.coutp && w.coutp % (w.cout_pad / a.R)))
         return gfail(why, "phase scatter: stride 1, R 2 or 4, 8-channel groups"), nullptr;
+    if (a.phase_stack && (a.R != 2 || a.stride != 1 || a.nchw || a.acc32 || a.out_f32 || a.sums || a.nb != 1 ||
+                          w.coutp != w.cout_pad || (w.cout_pad / (a.R * a.R)) % 8))
+        return gfail(why, "stacked row phases: R=2, stride 1, one output chunk, 8-channel groups"), nullptr;
     if (!a.nchw && (a.src_stride % 8 || a.src_stride < w.cin_pad)) return gfail(why, "input pixel stride"), nullptr;
-    if (a.dst_stride % 8 || a.dst_stride < (a.R ? w.cout_pad / a.R : w.coutp)) return gfail(why, "output pixel stride"), nullptr;
+    const int dst_need = a.phase_stack ? w.cout_pad / (a.R * a.R) : a.R ? w.cout_pad / a.R : w.coutp;
+    if (a.dst_stride % 8 || a.dst_stride < dst_need) return gfail(why, "output pixel stride"), nullptr;
     if ((a.r1 && a.r1_stride % 2) || (a.r2 && a.r2_stride % 2)) return gfail(why, "residual stride"), nullptr;
     if (a.acc32 && (a.stride != 1 || a.nchw || a.R)) return gfail(why, "fp32 accumulation: stride 1, NHWC in and out"), nullptr;
     if (a.out_f32 && (!a.acc32 || a.r1 || a.r2 || a.act == GAct::Gelu)) return gfail(why, "fp32 output: fp32 accumulation, r1f only, no GELU"), nullptr;
@@ -169,6 +175,7 @@ gdev::GParams params(const GWeights &w, const GConvArgs &a, int ksplit, int cap)
     p.act = (int)a.act;
     p.R = a.R;
     p.sy = a.sy;
+    p.pstack = a.phase_stack;
     p.coutp_all = w.cout_pad;
     p.ksplit = ksplit;
     p.ws = a.ws;
@@ -263,11 +270,11 @@ constexpr GPick kGPick[] = {
     {16, 32, 2, 0, 0, 0, 1, 1, {2, 0, 0}},
     {16, 32, 2, 0, 0, 1, 1, 1, {-1, 1, 1}},
     {16, 32, 2, 1, 0, 0, 1, 1, {2, 1, 0}},
-    {16, 48, 2, 0, 0, 0, 2, 3, {1, 1, 0}},
+    {16, 48, 2, 0, 0, 0, 2, 3, {5, 1, 0}},  // Ampere: 2 warps x 2 rows, 3080 measured 15% faster than v1
     {16, 48, 2, 0, 0, 1, 1, 1, {2, 2, 2}},
     {16, 48, 2, 0, 0, 1, 2, 1, {2, 2, 2}},
     {16, 48, 2, 0, 0, 1, 2, 3, {1, 2, 2}},
-    {16, 48, 2, 0, 0, 2, 2, 3, {-1, -1, 4}},
+    {16, 48, 2, 0, 0, 2, 2, 3, {5, -1, 4}},  // Ampere: 2 warps x 2 rows, 3080 measured 15% faster than v1
     {16, 64, 1, 0, 0, 0, 1, 1, {1, 0, 7}},
     {16, 64, 1, 0, 0, 0, 1, 3, {2, 0, 0}},
     {16, 64, 1, 0, 0, 0, 2, 1, {0, 2, 1}},
@@ -288,11 +295,12 @@ constexpr GPick kGPick[] = {
     {32, 32, 1, 0, 0, 1, 1, 3, {1, 0, 2}},
     {32, 32, 1, 0, 0, 2, 1, 1, {-1, -1, 10}},
     {32, 32, 1, 0, 0, 2, 1, 3, {-1, -1, 10}},
+    {32, 32, 1, 0, 1, 0, 1, 1, {4, -1, -1}},  // Ampere: stacked encoder row phases, 3080 measured 18% faster than v1
     {32, 32, 1, 0, 1, 0, 1, 3, {1, -1, -1}},
     {32, 32, 1, 0, 1, 1, 1, 3, {-1, 1, 5}},
     {32, 32, 2, 0, 0, 0, 1, 1, {2, 1, 1}},
     {32, 32, 2, 0, 0, 1, 1, 1, {2, 2, 2}},
-    {32, 48, 1, 0, 0, 0, 2, 3, {1, 0, 2}},
+    {32, 48, 1, 0, 0, 0, 2, 3, {4, 0, 2}},  // Ampere: 4 warps x 2 rows, 3080 measured 20% faster than v1
     {32, 48, 1, 0, 0, 1, 2, 3, {1, 0, 5}},  // Ada: whole-network RIFE 4.26 (2.67 -> 2.56 ms with the others here)
     {32, 48, 2, 0, 0, 0, 1, 1, {2, 0, 0}},
     {32, 48, 2, 0, 0, 0, 2, 2, {1, -1, -1}},
@@ -306,6 +314,8 @@ constexpr GPick kGPick[] = {
     {32, 64, 2, 0, 0, 1, 1, 1, {2, 1, 2}},  // Ada: whole-network RIFE 4.26 (2.67 -> 2.56 ms with the others here)
     {32, 64, 2, 0, 0, 1, 2, 2, {2, 2, 2}},
     {32, 64, 2, 0, 0, 1, 3, 3, {1, 1, 1}},
+    {32, 64, 2, 0, 0, 0, 3, 3, {3, -1, -1}},  // Ampere: 8 warps x 2 rows, 3080 measured 27% faster than v0
+    {32, 64, 2, 0, 0, 2, 3, 3, {4, -1, -1}},  // Ampere: 4 warps x 2 rows, 3080 measured 24% faster than v0
     {64, 16, 1, 0, 0, 0, 1, 1, {0, 1, 3}},
     {64, 16, 1, 0, 0, 1, 1, 1, {2, 2, 5}},
     {64, 16, 1, 0, 0, 2, 1, 1, {-1, -1, 4}},
@@ -420,7 +430,8 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
     const GEntry *e = gfind(w, a, nullptr, cap);
     if (!e && cap < 64) e = gfind(w, a, nullptr, cap = 64);  // no 32-channel kernel for this shape
     if (!e) return cudaErrorInvalidValue;
-    int ks = a.sums ? 1 : ksplit_for(w, a, vrows(variant), cap);  // the sums come from the unsplit epilogue
+    // the sums come from the unsplit epilogue; stacked row phases write directly from the epilogue
+    int ks = a.sums || a.phase_stack ? 1 : ksplit_for(w, a, vrows(variant), cap);
     if (ks > 1 && (!a.ws || (size_t)ks * a.nb * a.H * a.W * w.cout_pad > a.ws_floats)) ks = 1;
     const gdev::GParams p = params(w, a, ks, cap);
     cudaError_t r = e->fn[variant % kGShapes](p, (w.cout_pad / w.coutp) * ks, s);
@@ -435,32 +446,41 @@ cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStre
 
 RowPhasePlan gplan_row_phases(const GWeights &w, const GConvArgs &a, int variant, size_t available)
 {
-    // The measured specialization is NHWC -> phase scatter, four warps, one row per warp.
-    if (variant % kGShapes != 1 || a.R != 4 || a.nchw || a.stride != 1 || a.nb != 1 ||
-        a.acc32 || a.out_f32 || a.sums || w.coutp != 64 || kch_for(w, a, vcap(variant)) != 32)
+    // The measured specialization is NHWC -> phase scatter, one row per warp.
+    // F=16 lastconvs (coutp 64) use 4 warps and KCH 32; F=8 lastconvs (coutp 32) use KCH 32 or 64
+    // with the 4-warp or 2-warp one-row-per-warp variant (variants 1 and 2).
+    if ((variant % kGShapes != 1 && variant % kGShapes != 2) || a.R != 4 || a.nchw || a.stride != 1 ||
+        a.nb != 1 || a.acc32 || a.out_f32 || a.sums || (w.coutp != 64 && w.coutp != 32))
         return {};
-    const int splits = ksplit_for(w, a, 4, vcap(variant));
-    return row_phase_plan(splits, size_t(a.H) * a.W, w.cout_pad, std::min(available, a.ws_floats));
+    const int kch = kch_for(w, a, vcap(variant));
+    if (kch != 32 && !(kch == 64 && w.coutp == 32)) return {};
+    const int warps = vrows(variant);
+    if (w.coutp == 64 && (warps != 4 || kch != 32)) return {};
+    const int splits = ksplit_for(w, a, warps, vcap(variant));
+    RowPhasePlan plan = row_phase_plan(splits, size_t(a.H) * a.W, w.cout_pad, std::min(available, a.ws_floats));
+    plan.kch = kch;
+    plan.warps = warps;
+    return plan;
 }
 
 namespace {
 using gdev::RowPhases;
 
-template<int N>
+template<int N, int KCH, int COUTP, int WARPS>
 cudaError_t launch_phases(const GWeights *const weights[4], const GConvArgs &a, const RowPhasePlan &plan, cudaStream_t s)
 {
     const GWeights &w = *weights[0];
-    const dim3 grid((a.W + gdev::TW - 1) / gdev::TW, (a.H + 3) / 4, N * (w.cout_pad / w.coutp) * plan.splits);
-    constexpr int smem = gdev::gconv_smem_bytes<32, 64, 1, 4, 1>();
+    const dim3 grid((a.W + gdev::TW - 1) / gdev::TW, (a.H + WARPS - 1) / WARPS, N * (w.cout_pad / w.coutp) * plan.splits);
+    const int smem = gdev::gconv_smem_bytes<KCH, COUTP, 1, WARPS, 1>(KCH <= 32 && w.cin_pad / KCH > 1 && plan.splits == 1);
     for (int first = 0; first < 4; first += N) {
         RowPhases<N> phases{};
         for (int j = 0; j < N; ++j) {
             auto &row = phases.row[j];
-            row = params(*weights[first + j], a, plan.splits, 32);
+            row = params(*weights[first + j], a, plan.splits, KCH);
             row.sy = first + j;
             if (plan.phase_floats) row.ws += j * plan.phase_floats;
         }
-        gdev::k_row_phases<<<grid, 128, smem, s>>>(phases);
+        gdev::k_row_phases<N, KCH, COUTP, WARPS><<<grid, WARPS * 32, smem, s>>>(phases);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return err;
         if (plan.splits > 1) {
@@ -476,7 +496,17 @@ cudaError_t launch_phases(const GWeights *const weights[4], const GConvArgs &a, 
 
 cudaError_t glaunch_row_phases(const GWeights *const weights[4], const GConvArgs &a, const RowPhasePlan &plan, cudaStream_t s)
 {
-    return plan.batch == 4 ? launch_phases<4>(weights, a, plan, s) : launch_phases<2>(weights, a, plan, s);
+    const int coutp = weights[0]->coutp;
+    if (coutp == 64)
+        return plan.batch == 4 ? launch_phases<4, 32, 64, 4>(weights, a, plan, s) : launch_phases<2, 32, 64, 4>(weights, a, plan, s);
+    if (plan.warps == 2) {
+        if (plan.kch == 64)
+            return plan.batch == 4 ? launch_phases<4, 64, 32, 2>(weights, a, plan, s) : launch_phases<2, 64, 32, 2>(weights, a, plan, s);
+        return plan.batch == 4 ? launch_phases<4, 32, 32, 2>(weights, a, plan, s) : launch_phases<2, 32, 32, 2>(weights, a, plan, s);
+    }
+    if (plan.kch == 64)
+        return plan.batch == 4 ? launch_phases<4, 64, 32, 4>(weights, a, plan, s) : launch_phases<2, 64, 32, 4>(weights, a, plan, s);
+    return plan.batch == 4 ? launch_phases<4, 32, 32, 4>(weights, a, plan, s) : launch_phases<2, 32, 32, 4>(weights, a, plan, s);
 }
 
 int gpick(const GWeights &w, const GConvArgs &a, cudaStream_t s, float *best_ms)

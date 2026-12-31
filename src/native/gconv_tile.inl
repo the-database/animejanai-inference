@@ -36,48 +36,108 @@
         for (int k = 0; k < 4; k++) accf[n][k] = 0.f;
     }
 
+    // Halo buffers: when a 32-channel-chunk convolution has several K chunks (and no K split) the next
+    // chunk's cp.async is issued before the current chunk's MMAs (two buffers, alternating), so the
+    // global load overlaps compute. 64-channel chunks keep one buffer: doubling their halo would halve
+    // the CTAs per SM.
+    constexpr int HALO = TR * TC * CP;  // halfs per halo buffer
+    const int c0 = u0 / 9, c1 = min(p.nchunks, (u1 + 8) / 9);
+    const bool dbl = KCH <= 32 && p.nchunks > 1 && p.ksplit == 1;  // next chunk's halo overlaps this chunk's MMAs
+    // Weight block of one tap: p.kct 16-channel K chunks, each NJ vectors per lane. A tap's base is a
+    // constant offset from the previous tap's, so the per-load address arithmetic is immediate-only.
+    auto weight_tap = [&](int c, int t) {
+        return wt + ((size_t)t * p.kct + c * KCK) * (NJ * 32) + lane;
+    };
+    auto load_chunk = [&](int c, half *dst) {
+        for (int i = tid; i < TR * TC * VPP; i += WARPS * 32) {
+            const int px = i / VPP, v = i % VPP, r = px / TC, col = px % TC;
+            const int gc = S == 1 ? col : (col < TW + 1 ? 2 * col : 2 * (col - (TW + 1)) + 1);
+            const int yy = iy0 + r, xx = ix0 + gc;
+            const bool ok = yy >= 0 && yy < p.IH && xx >= 0 && xx < p.IW;
+            const size_t sp = p.up2 ? (size_t)(yy >> 1) * (p.IW >> 1) + (xx >> 1) : (size_t)yy * p.IW + xx;
+            g_cp16(dst + px * CP + v * 8, ok ? p.src + sp * p.sstride + c * KCH + v * 8 : p.src, ok ? 16 : 0);
+        }
+    };
+    if constexpr (IN == 0) {
+        if (dbl && c0 < c1) {
+            load_chunk(c0, sm + (c0 & 1 ? HALO : 0));
+            g_cp_commit();
+        }
+    }
 #pragma unroll 1
-    for (int c = u0 / 9; c < p.nchunks && c * 9 < u1; c++) {
+    for (int c = c0; c < c1; c++) {
+        half *buf = sm + (dbl && (c & 1) ? HALO : 0);
+        const int t0 = max(u0 - c * 9, 0), t1 = min(u1 - c * 9, 9);
         if constexpr (IN == 0) {
-            for (int i = tid; i < TR * TC * VPP; i += WARPS * 32) {
-                const int px = i / VPP, v = i % VPP, r = px / TC, col = px % TC;
-                const int gc = S == 1 ? col : (col < TW + 1 ? 2 * col : 2 * (col - (TW + 1)) + 1);
-                const int yy = iy0 + r, xx = ix0 + gc;
-                const bool ok = yy >= 0 && yy < p.IH && xx >= 0 && xx < p.IW;
-                const size_t sp = p.up2 ? (size_t)(yy >> 1) * (p.IW >> 1) + (xx >> 1) : (size_t)yy * p.IW + xx;
-                g_cp16(sm + px * CP + v * 8, ok ? p.src + sp * p.sstride + c * KCH + v * 8 : p.src, ok ? 16 : 0);
-            }
-            g_cp_wait();
-        } else {
-            for (int px = tid; px < TR * TC; px += WARPS * 32) {
-                const int r = px / TC, col = px % TC;
-                const int gc = S == 1 ? col : (col < TW + 1 ? 2 * col : 2 * (col - (TW + 1)) + 1);
-                const int yy = iy0 + r, xx = ix0 + gc;
-                __align__(16) half v[16];
-#pragma unroll
-                for (int k = 0; k < 16; k++) v[k] = __float2half(0.f);
-                if (yy >= 0 && yy < p.IH && xx >= 0 && xx < p.IW) {
-#pragma unroll
-                    for (int k = 0; k < 3; k++) v[k] = p.src[(size_t)k * p.sstride + (size_t)yy * p.IW + xx];
+            if (dbl) {
+                if (c + 1 < c1) {
+                    load_chunk(c + 1, sm + (!(c & 1) ? HALO : 0));
+                    g_cp_commit();
+                    g_cp_wait_group<1>();
+                } else {
+                    g_cp_wait_all();
                 }
-                reinterpret_cast<uint4 *>(sm + px * CP)[0] = reinterpret_cast<uint4 *>(v)[0];
-                reinterpret_cast<uint4 *>(sm + px * CP)[1] = reinterpret_cast<uint4 *>(v)[1];
+            } else {
+                load_chunk(c, sm);
+                g_cp_commit();
+                g_cp_wait_all();
+            }
+        } else {
+            // NCHW 3-channel input at stride 2: one aligned 4-byte load per (row, column pair) covers
+            // the even column (high half) and the odd column to its left (low half), so consecutive
+            // threads read consecutive words instead of striding over every other pixel.
+            static_assert(S == 2, "NCHW input is stride 2");
+            constexpr int PAIRS = TW + 1;
+            auto store_vec = [&](int px, half a, half b, half c2, bool ok) {
+                uint4 *o = reinterpret_cast<uint4 *>(buf + px * CP);
+                o[0] = ok ? make_uint4((uint32_t)__half_as_ushort(a) | ((uint32_t)__half_as_ushort(b) << 16),
+                                       (uint32_t)__half_as_ushort(c2), 0u, 0u)
+                          : make_uint4(0u, 0u, 0u, 0u);
+                o[1] = make_uint4(0u, 0u, 0u, 0u);
+            };
+            for (int i = tid; i < TR * PAIRS; i += WARPS * 32) {
+                const int r = i / PAIRS, c = i % PAIRS;
+                const int yy = iy0 + r;
+                const int xe = ix0 + 2 * c;  // even tile column c
+                const int xo = xe - 1;       // odd tile column TW + 1 + (c - 1)
+                const bool row_ok = yy >= 0 && yy < p.IH;
+                half he[3] = {__float2half(0.f), __float2half(0.f), __float2half(0.f)};
+                half ho[3] = {__float2half(0.f), __float2half(0.f), __float2half(0.f)};
+                const bool word_ok = row_ok && xo >= 0 && xo + 1 < p.IW;
+                if (word_ok) {
+#pragma unroll
+                    for (int k = 0; k < 3; k++) {
+                        const half2 w = *reinterpret_cast<const half2 *>(p.src + (size_t)k * p.sstride + (size_t)yy * p.IW + xo);
+                        ho[k] = __low2half(w);
+                        he[k] = __high2half(w);
+                    }
+                } else if (row_ok) {
+                    const bool e_ok = xe >= 0 && xe < p.IW, o_ok = xo >= 0 && xo < p.IW;
+#pragma unroll
+                    for (int k = 0; k < 3; k++) {
+                        const half *pl = p.src + (size_t)k * p.sstride + (size_t)yy * p.IW;
+                        if (e_ok) he[k] = pl[xe];
+                        if (o_ok) ho[k] = pl[xo];
+                    }
+                }
+                store_vec(r * TC + c, he[0], he[1], he[2], row_ok && xe >= 0 && xe < p.IW);
+                if (c > 0) store_vec(r * TC + TW + 1 + (c - 1), ho[0], ho[1], ho[2], row_ok && xo >= 0 && xo < p.IW);
             }
         }
         __syncthreads();
-        const int t0 = max(u0 - c * 9, 0), t1 = min(u1 - c * 9, 9);
-#pragma unroll 1
-        for (int t = t0; t < t1; t++) {
+        auto tap = [&](int t) {
             const int dy = t / 3, dx = t % 3, px = lane & 15;
             const int row = S == 1 ? warp + dy : 2 * warp + dy;
             const int col = S == 1 ? px + dx : ((dx & 1) ? TW + 1 + px : px + (dx >> 1));
-            const half *ab = sm + (row * TC + col) * CP + (lane >> 4) * 8;
+            const half *ab = buf + (row * TC + col) * CP + (lane >> 4) * 8;
+            const uint4 *wb = weight_tap(c, t);
 #pragma unroll
             for (int kc = 0; kc < KCK; kc++) {
-                const int kk = c * KCK + kc;
                 uint4 b[NJ];
 #pragma unroll
-                for (int j = 0; j < NJ; j++) b[j] = __ldg(wt + ((t * p.kct + kk) * NJ + j) * 32 + lane);
+                for (int j = 0; j < NJ; j++) {
+                    b[j] = g_ldg_w(wb + kc * (NJ * 32) + j * 32);
+                }
                 uint32_t a[4];
                 g_ldsm_x4(a, ab + kc * 16);
 #pragma unroll
@@ -91,6 +151,14 @@
                     }
                 }
             }
+        };
+        if (t0 == 0 && t1 == 9) {
+            // full unroll lets ptxas hoist the next tap's weight loads above this tap's MMAs
+#pragma unroll
+            for (int t = 0; t < 9; t++) tap(t);
+        } else {
+#pragma unroll 1
+            for (int t = t0; t < t1; t++) tap(t);
         }
         __syncthreads();
     }
@@ -145,6 +213,9 @@
     GParams q = p;
     if (q.r1) q.r1 += och * COUTP;
     if (q.r2) q.r2 += och * COUTP;
+    // OUT==0 stores raw values in the staging buffer when the epilogue can run in the flatten loop:
+    // there the residual loads are 16-byte and coalesced, with the activation applied after them.
+    const bool late = OUT == 0 && !SUMS && p.act != 3 && (!p.r1 || p.r1s % 8 == 0) && (!p.r2 || p.r2s % 8 == 0);
 #pragma unroll
     for (int n = 0; n < NT; n++) {
         const half2 bb = __ldg(bias + n * 4 + tq);
@@ -158,7 +229,7 @@
             } else {
                 v = __hadd2(u2h(acc[n][h]), bb);
             }
-            if (oy < p.H && ox < p.W) v = g_epi(q, v, oy, ox, n * 8 + tq * 2);
+            if (!late && oy < p.H && ox < p.W) v = g_epi(q, v, oy, ox, n * 8 + tq * 2);
             *reinterpret_cast<half2 *>(sm + (warp * TW + g + h * 8) * SP + n * 8 + tq * 2) = v;
         }
     }
@@ -170,8 +241,9 @@
         for (int q2 = tid; q2 < TH * VPR; q2 += WARPS * 32) {
             const int r = q2 / VPR, w = q2 % VPR, px = w / VO, v = w % VO, yy = ty0 + r, xx = tx0 + px;
             if (yy >= p.H || xx >= p.W) continue;
-            *reinterpret_cast<uint4 *>(dst + ((size_t)yy * p.W + xx) * p.dstride + v * 8) =
-                *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
+            uint4 o = *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
+            if (late) o = g_epi_vec(p, o, yy, xx, och * COUTP + v * 8);
+            *reinterpret_cast<uint4 *>(dst + ((size_t)yy * p.W + xx) * p.dstride + v * 8) = o;
         }
         if constexpr (SUMS) {
             // the tile's channel sums of the stored (fp16) values, one atomic per channel per CTA
@@ -186,14 +258,18 @@
     } else {
         // phase scatter: channel sx*CHP + c of all output channels -> dst[R*y + sy][R*x + sx][c]; this CTA
         // holds channels [och*COUTP, och*COUTP + COUTP) (CHP a multiple of 8, so no vector straddles sx)
-        const int R = p.R, CHP = p.coutp_all / R, OW = R * p.W;
+        // phase_stack: both row phases are stacked in the channels (CHP = coutp_all / (R*R)), so the
+        // sub-pixel row py comes from the channel group and one launch writes both rows
+        const int R = p.R, OW = R * p.W;
+        const int CHP = p.pstack ? p.coutp_all / (R * R) : p.coutp_all / R;
         constexpr int VO = COUTP / 8;
         for (int q2 = tid; q2 < TH * TW * VO; q2 += WARPS * 32) {
             const int v = q2 % VO, px = (q2 / VO) % TW, r = q2 / (VO * TW);
             const int yy = ty0 + r, xx = tx0 + px;
             if (yy >= p.H || xx >= p.W) continue;
-            const int gc = och * COUTP + v * 8, sx = gc / CHP, ch = gc % CHP;
-            *reinterpret_cast<uint4 *>(p.dst + ((size_t)(R * yy + p.sy) * OW + R * xx + sx) * p.dstride + ch) =
+            const int gc = och * COUTP + v * 8, gi = gc / CHP, sx = gi % R, ch = gc % CHP;
+            const int py = p.pstack ? gi / R : p.sy;
+            *reinterpret_cast<uint4 *>(p.dst + ((size_t)(R * yy + py) * OW + R * xx + sx) * p.dstride + ch) =
                 *reinterpret_cast<const uint4 *>(sm + (r * TW + px) * SP + v * 8);
         }
     }

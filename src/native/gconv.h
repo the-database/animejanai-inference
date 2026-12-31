@@ -59,6 +59,9 @@ struct GConvArgs {
     bool up2 = false;            // input is nearest-upsampled by 2 on the fly (IH, IW: the upsampled size)
     bool acc32 = false;          // fp32 accumulation (stride 1, NHWC output): deep sums that fp16 loses
     int R = 0, sy = 0;           // phase scatter when R > 0 (2 or 4); dst is (R*H) x (R*W)
+    // two row phases stacked in the output channels (R = 2): channels [py*2*CHP + sx*CHP, +CHP) go to
+    // sub-pixel (py, sx) of the R x R block, where CHP = cout_pad / (R*R); one launch does both rows
+    int phase_stack = 0;
     float *ws = nullptr;         // split-K workspace (gworkspace floats); null: no split
     size_t ws_floats = 0;
     // fp32 output (dst float NHWC, dst_stride in floats) for sums that outgrow fp16: needs acc32; unsplit
