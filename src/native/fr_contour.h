@@ -24,6 +24,10 @@ cudaError_t fr_contour_codes(void *nat, const void *mix, int w, int h, cudaStrea
 // out (NCHW RGB, 2w x 2h) = bicubic 2x of the input + the colour transport of the commands q [E][sq] fp16 (136 used).
 cudaError_t fr_contour_out(const void *q, int sq, const void *in, bool in_f32, int w, int h, const ContourBasis &cb, void *out, bool out_f32,
                            cudaStream_t s);
+// The transport's luma alone, with a free colour residual of no luma (traiNNer-redux's chroma_path "only"): q [E][sq] holds the commands
+// 0..67 and, at 68, 70; cc [Hp*Wp][16] fp16: R - G at the 4 phases, then B - G (Wp: its width).
+cudaError_t fr_contour_out_y(const void *q, int sq, const void *cc, int Wp, const void *in, bool in_f32, int w, int h, const ContourBasis &cb, void *out,
+                             bool out_f32, cudaStream_t s);
 // One head's stored q (24 columns at q of [h*w][sq] fp16) blended with its mean over the token's 32 x 32 window (mirrored
 // past the bottom and right): q += lam (mean - q), lam = sigmoid(LN(x) . g + b). a [128] = the LayerNorm's gain times g
 // (device), asum its sum, b0 = b + (the LayerNorm's bias) . g; x [h*w][sx] fp16, 128 channels.

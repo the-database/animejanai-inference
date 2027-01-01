@@ -126,6 +126,30 @@ __device__ __forceinline__ float cub(float p0, float p1, float p2, float p3, flo
 }
 __device__ __forceinline__ float ramp(float dy, float dx, int p) { return -0.019136638615493578f * ((p >= 2 ? dy : -dy) + (p & 1 ? dx : -dx)); }
 
+// out = the bicubic 2x of the input's tile t at (sy, sx) + dl, LR pixel (X, Y)
+__device__ __forceinline__ void store2x(const float (*t)[TH + 6][TW + 6], int sy, int sx, const float (&dl)[3][4], void *out, bool of32, size_t plane, int w, int X,
+                                            int Y)
+{
+    const size_t oplane = 4 * plane, o0 = (size_t)(2 * Y) * 2 * w + 2 * X;
+#pragma unroll
+    for (int d = 0; d < 3; d++) {
+        float a[5], b[5];
+#pragma unroll
+        for (int j = 0; j < 5; j++) {
+            const float *r = &t[d][sy + j - 2][sx - 2];
+            a[j] = cub(r[0], r[1], r[2], r[3], r[4], 0);
+            b[j] = cub(r[0], r[1], r[2], r[3], r[4], 1);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const float v0 = cub(a[0], a[1], a[2], a[3], a[4], j) + dl[d][2 * j], v1 = cub(b[0], b[1], b[2], b[3], b[4], j) + dl[d][2 * j + 1];
+            const size_t i = d * oplane + o0 + (size_t)j * 2 * w;
+            if (of32) *reinterpret_cast<float2 *>((float *)out + i) = make_float2(v0, v1);
+            else *reinterpret_cast<half2 *>((half *)out + i) = __floats2half2_rn(v0, v1);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128) k_contour_out(const half *qm, int sq, const void *in, bool f32, int w, int h, const __grid_constant__ ContourBasis cb,
                                                      void *out, bool of32)
 {
@@ -245,24 +269,79 @@ __global__ void __launch_bounds__(128) k_contour_out(const half *qm, int sq, con
         dl[1][p] = g;
         dl[2][p] = g + bb;
     }
-    const size_t oplane = 4 * plane, o0 = (size_t)(2 * Y) * 2 * w + 2 * X;
-#pragma unroll
-    for (int d = 0; d < 3; d++) {
-        float a[5], b[5];
-#pragma unroll
-        for (int j = 0; j < 5; j++) {
-            const float *r = &t[d][sy + j - 2][sx - 2];
-            a[j] = cub(r[0], r[1], r[2], r[3], r[4], 0);
-            b[j] = cub(r[0], r[1], r[2], r[3], r[4], 1);
-        }
-#pragma unroll
-        for (int j = 0; j < 2; j++) {
-            const float v0 = cub(a[0], a[1], a[2], a[3], a[4], j) + dl[d][2 * j], v1 = cub(b[0], b[1], b[2], b[3], b[4], j) + dl[d][2 * j + 1];
-            const size_t i = d * oplane + o0 + (size_t)j * 2 * w;
-            if (of32) *reinterpret_cast<float2 *>((float *)out + i) = make_float2(v0, v1);
-            else *reinterpret_cast<half2 *>((half *)out + i) = __floats2half2_rn(v0, v1);
-        }
+    store2x(t, sy, sx, dl, out, of32, plane, w, X, Y);
+}
+
+// k_contour_out's luma alone (its luma is dy, whatever the colour transport), plus the free colour residual cc ([Hp*Wp][16]: R - G, then
+// B - G, at the 4 phases), which has no luma. q [E][80]: the commands 0..67 and 70 (at 68).
+__global__ void __launch_bounds__(128) k_contour_out_y(const half *qm, int sq, const half *cc, int Wp, const void *in, bool f32, int w, int h,
+                                                       const __grid_constant__ ContourBasis cb, void *out, bool of32)
+{
+    constexpr int R0 = 3, SW = TW + 2 * R0, SH = TH + 2 * R0;
+    __shared__ float t[4][SH][SW];
+    const int tid = threadIdx.x, x0 = blockIdx.x * TW, y0 = blockIdx.y * TH;
+    const size_t plane = (size_t)w * h;
+    for (int i = tid; i < SW * SH; i += 128) {
+        const int sy = i / SW, sx = i % SW;
+        const size_t p = (size_t)clampi(y0 + sy - R0, h) * w + clampi(x0 + sx - R0, w);
+        const float r = ldin(in, f32, p), g = ldin(in, f32, p + plane), b = ldin(in, f32, p + 2 * plane);
+        t[0][sy][sx] = r, t[1][sy][sx] = g, t[2][sy][sx] = b;
+        t[3][sy][sx] = 0.299f * r + 0.587f * g + 0.114f * b;
     }
+    __syncthreads();
+    const int X = x0 + tid % TW, Y = y0 + tid / TW;
+    if (X >= w || Y >= h) return;
+    const int sx = tid % TW + R0, sy = tid / TW + R0;
+    float Ym[18] = {};
+    const float c = t[3][sy][sx];
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const float dy = t[3][sy + site_y(j)][sx + site_x(j)] - c;
+#pragma unroll
+        for (int k = j < 8 ? 0 : 8; k < 16; k++) Ym[k] += dy * cb.b[j][k];
+    }
+    float h2 = 0.f, w2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int dy = site_y(j), dx = site_x(j);
+        const float v = t[3][sy + 2 * dy][sx + 2 * dx] - c;
+        h2 += (float)dy * v;
+        w2 += (float)dx * v;
+    }
+    Ym[16] = (2.0412414523193152f * h2 - 10.f * Ym[0] - 9.4868329805051381f * Ym[8]) * 0.16903085094570331f;
+    Ym[17] = (2.0412414523193152f * w2 - 10.f * Ym[1] - 9.4868329805051381f * Ym[9]) * 0.16903085094570331f;
+    uint4 qu[9];
+    {
+        const uint4 *p = reinterpret_cast<const uint4 *>(qm + ((size_t)(Y + 1) * (w + 2) + X + 1) * sq);
+#pragma unroll
+        for (int k = 0; k < 9; k++) qu[k] = __ldg(p + k);
+    }
+    const half *q = reinterpret_cast<const half *>(qu);
+    auto Q = [&](int i) { return __half2float(q[i]); };
+    const uint4 cu = __ldg(reinterpret_cast<const uint4 *>(cc + ((size_t)Y * Wp + X) * 16));
+    const half *cr = reinterpret_cast<const half *>(&cu);
+    const float ay = sigmoid(Q(68));
+    float ey = 0.f;
+#pragma unroll
+    for (int k = 2; k < 18; k++) ey += Ym[k] * Ym[k];
+    const float by = sqrtf(1.f + 16.f * ey * ey);
+    float dl[3][4];
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        float nn = 0.f, dn = 0.f, df = 0.f;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            const float a = Q(4 + 16 * p + k);
+            nn += a * a;
+            (k < 6 ? dn : df) += a * Ym[2 + k];
+        }
+        const float dr = __half2float(cr[p]), db = __half2float(cr[4 + p]);
+        const float g = (dn + ay * df) * rsqrtf(by + nn * (1.f / 12.f)) + ramp(Ym[0], Ym[1], p) + Q(p) - 0.299f * dr - 0.114f * db;
+        dl[0][p] = g + dr;
+        dl[1][p] = g;
+        dl[2][p] = g + db;
+    }
+    store2x(t, sy, sx, dl, out, of32, plane, w, X, Y);
 }
 
 // ---- the smoothed query: a CTA per window, each thread a token at a time in 8 passes of 128 (8 lanes a token's LayerNorm
@@ -352,6 +431,13 @@ cudaError_t fr_contour_out(const void *q, int sq, const void *in, bool in_f32, i
 {
     const dim3 g((unsigned)((w + TW - 1) / TW), (unsigned)((h + TH - 1) / TH));
     k_contour_out<<<g, 128, 0, s>>>((const half *)q, sq, in, in_f32, w, h, cb, out, out_f32);
+    return cudaGetLastError();
+}
+cudaError_t fr_contour_out_y(const void *q, int sq, const void *cc, int Wp, const void *in, bool in_f32, int w, int h, const ContourBasis &cb, void *out,
+                             bool out_f32, cudaStream_t s)
+{
+    const dim3 g((unsigned)((w + TW - 1) / TW), (unsigned)((h + TH - 1) / TH));
+    k_contour_out_y<<<g, 128, 0, s>>>((const half *)q, sq, (const half *)cc, Wp, in, in_f32, w, h, cb, out, out_f32);
     return cudaGetLastError();
 }
 cudaError_t fr_smooth_q(void *q, int sq, const void *x, int sx, const float *a, float asum, float b0, float eps, int w, int h, cudaStream_t s, int C)

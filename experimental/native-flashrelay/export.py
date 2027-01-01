@@ -9,7 +9,8 @@ for libaji's native path.
       gives every branch an O(1) share of the output, for parity tests. A checkpoint's version (v1 or v2) is
       detected; --arch-version (default 1) picks the seeded model's. A v2 export carries upstream's
       _flashrelay_schema marker, by which native/flashrelay.cpp runs v2. 12 is upstream e5c2fa6's schema (the contour
-      head; flashrelay_contour_arch.py), also detected from a checkpoint.
+      head; flashrelay_contour_arch.py), also detected from a checkpoint, as is traiNNer-redux's colour path (chroma_path
+      "only"; --chroma for a seeded model).
   python export.py OUT.onnx ... --ref IN.f16 W H OUT.f16
       Also writes the PyTorch fp32 reference output (TF32 off) for a raw fp16 NCHW RGB input.
   python export.py --make-input OUT.f16 W H [--seed N]
@@ -67,7 +68,7 @@ def randomise(model: torch.nn.Module, seed: int, strong: bool = False) -> None:
                 b.add_(torch.randn(b.shape, generator=g) * (0.3 if strong else 0.02))
 
 
-def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int = 1) -> torch.nn.Module:
+def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int = 1, chroma: bool = False) -> torch.nn.Module:
     torch.manual_seed(seed)
     if ckpt:
         if ckpt.endswith(".safetensors"):
@@ -81,9 +82,13 @@ def build(ckpt: str | None, seed: int, strong: bool = False, arch_version: int =
                     sd = sd[k]
                     break
         sd = normalize_state_dict(sd)
-        m = (contour if "finish.context.coeff" in sd else base).FlashRelay.from_state_dict(sd)
+        if "chroma.out.weight" in sd:  # traiNNer-redux's chroma_path "only" ("add" has the same tensors and isn't supported)
+            m = contour.FlashRelay(chroma_path="only")
+            m.load_state_dict(sd)
+        else:
+            m = (contour if "finish.context.coeff" in sd else base).FlashRelay.from_state_dict(sd)
     else:
-        m = contour.flashrelay(2) if arch_version == 12 else base.flashrelay(2, arch_version=arch_version)
+        m = contour.FlashRelay(chroma_path="only" if chroma else "") if arch_version == 12 else base.flashrelay(2, arch_version=arch_version)
         randomise(m, seed, strong)
     m = copy.deepcopy(m).eval()
     m.prepare_for_export()
@@ -109,6 +114,8 @@ def write_onnx(m: torch.nn.Module, out: str) -> None:
             ("contour.control.weight", qw), ("contour.control.bias", qb), ("contour.basis", f.sample.basis[1:]),
         ):
             inits.append(numpy_helper.from_array(v.detach().float().cpu().numpy().astype(np.float32), name=k))
+    if head and m.chroma is not None:
+        inits.append(numpy_helper.from_array(np.ones(1, np.float32), name="_chroma_only"))
     for k in ("mean",) if head else ("perm_idx", "perm_sgn", "mean"):
         v = getattr(m, k)
         if k not in names:
@@ -166,6 +173,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--strong", action="store_true", help="random weights with every branch O(1) (parity tests)")
     p.add_argument("--arch-version", type=int, default=1, choices=(1, 2, 12), help="the seeded model's version (a checkpoint's is detected)")
+    p.add_argument("--chroma", action="store_true", help="with --arch-version 12: a seeded model with the colour path")
     p.add_argument("--qk-scale", type=float, default=1.0, help="scale q / k content (a small value makes the position lanes dominate)")
     p.add_argument("--ref", nargs=4, metavar=("IN", "W", "H", "OUT"))
     p.add_argument("--make-input", nargs=3, metavar=("OUT", "W", "H"))
@@ -173,7 +181,7 @@ def main() -> None:
     if a.make_input:
         make_input(a.make_input[0], int(a.make_input[1]), int(a.make_input[2]), a.seed)
         return
-    m = build(a.ckpt, a.seed, a.strong, a.arch_version)
+    m = build(a.ckpt, a.seed, a.strong, a.arch_version, a.chroma)
     print(f"FlashRelay v{getattr(m, 'arch_version', 12)}")
     if a.qk_scale != 1.0:
         with torch.no_grad():

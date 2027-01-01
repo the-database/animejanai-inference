@@ -54,6 +54,10 @@ cudaError_t fr_out(const void *to, int st, int Wp, const void *in, bool in_f32, 
 // rep: the border replicated instead of zero padding.
 cudaError_t fr_conv128(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,
                        cudaStream_t s, bool gelu_in = false, int kin = 128, const float *rs = nullptr, bool rep = false);
+// out = x sigmoid(x G + g), x = conv3x3(in) + bias (32 -> 128 channels, zero padding, fp16 sums): wfrag in fr_conv128's layout, gfrag
+// pack_fragments' of G [128][128], biases half2[64]. shuf: out is the pixel shuffle by 2 of that, [2h * 2w][32], else [h * w][128].
+cudaError_t fr_convgate128(const void *wfrag, const void *bias, const void *gfrag, const void *gbias, const void *in, int sin, void *out, int so, int w, int h,
+                           bool shuf, cudaStream_t s);
 // Half of a 192 -> 192 conv3x3 with the RMS conditioning (FlashRelayFull): 96 output channels, wfrag [k16 (12)][tap][n16 pair (6)][lane],
 // otherwise as fr_conv128 with rs.
 cudaError_t fr_conv96(const void *wfrag, const void *bias, const void *in, int sin, void *out, int so, const void *r1, int s1, int w, int h, bool acc32,

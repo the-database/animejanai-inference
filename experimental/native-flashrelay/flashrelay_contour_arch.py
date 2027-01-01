@@ -1727,6 +1727,48 @@ class _CommandRead(SpectralConv2d):
         return _spectral_bound_weight(torch.cat((other, ink)), self.spectral_rho)
 
 
+# PixelAttention, ChromaPath and chroma_path: traiNNer-redux (3154c3dc)
+class PixelAttention(nn.Module):
+    """Per-pixel gate before a pixel shuffle."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.gate = nn.Conv2d(dim, dim, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x * torch.sigmoid(self.gate(x))
+
+
+class ChromaPath(nn.Module):
+    """Free colour residual from the body features: R-G and B-G with zero luma, so it can't put a pattern
+    into the luma. `NativeTransport` can only move or scale colour differences of the LR.
+    With `rgb` it writes R, G and B, as upstream Details' `plus.up` does."""
+
+    def __init__(self, rgb: bool = False) -> None:
+        super().__init__()
+        self.up = nn.Sequential(
+            nn.Conv2d(128, 32, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, 128, 3, padding=1),
+            PixelAttention(128),
+            nn.PixelShuffle(2),
+            nn.Conv2d(32, 128, 3, padding=1),
+            PixelAttention(128),
+            nn.PixelShuffle(2),
+        )
+        self.rgb = rgb
+        self.out = nn.Conv2d(32, 3 if rgb else 2, 3, padding=1, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, body: Tensor, h: int, w: int) -> Tensor:
+        x = self.out(self.up(body))[..., :h, :w].float()
+        if self.rgb:
+            return x
+        dr, db = x.unbind(1)
+        dg = -0.299 * dr - 0.114 * db
+        return torch.stack((dg + dr, dg, dg + db), 1)
+
+
 class ContourHead(nn.Module):
     """Single native-lattice reconstruction head; attention steers local color transport."""
 
@@ -2002,7 +2044,7 @@ class FlashRelay(nn.Module):
     def compile_cache_key_tag(self) -> str:
         return "flashrelay-" + ("check" if self.use_check else "full")
 
-    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
+    def __init__(self, scale: int = 2, use_check: bool = False, chroma_path: str = "") -> None:
         super().__init__()
         if scale != 2:
             raise ValueError("FlashRelay supports scale=2 only")
@@ -2106,6 +2148,8 @@ class FlashRelay(nn.Module):
 
         # Native-lattice reconstruction head (constructed after trunk conditioning)
         self.finish = ContourHead()
+        self.chroma_only = chroma_path == "only"  # drop the transport's colour, keep its luma
+        self.chroma = ChromaPath(rgb=chroma_path == "rgb") if chroma_path else None
 
         # Keep both side-to-primary returns and regional ATD gate open on the first backward.
         with torch.no_grad():
@@ -2394,6 +2438,7 @@ class FlashRelay(nn.Module):
             )
         g, full, first = self._features(xp, fast, grad and self.use_check)
         body = self.conv_after(_rms_cond_nhwc(g).permute(0, 3, 1, 2)) + first
+        colour = None if self.chroma is None else self.chroma(body, h * 2, w * 2)
         body = body.permute(0, 2, 3, 1).contiguous()
         for blk in self.refine:
             assert isinstance(blk, BifocalBlock)
@@ -2401,7 +2446,13 @@ class FlashRelay(nn.Module):
         detail = self.finish(_rms_cond_nhwc(body).permute(0, 3, 1, 2), full, x)
         with torch.autocast(x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=2, mode="bicubic", align_corners=False)
-            return (base + detail.float()).to(x.dtype)
+            detail = detail.float()
+            if colour is not None:
+                if self.chroma_only:
+                    luma = 0.299 * detail[:, :1] + 0.587 * detail[:, 1:2] + 0.114 * detail[:, 2:]
+                    detail = luma.expand(-1, 3, -1, -1)
+                detail = detail + colour
+            return (base + detail).to(x.dtype)
 
 
 # ---------------------------------------------------------------------------

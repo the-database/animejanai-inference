@@ -136,6 +136,14 @@ private:
     GOp context, mix, control;
     ContourBasis basis;
     void *NAT = nullptr, *MIX = nullptr, *CMD = nullptr;
+    // traiNNer-redux's chroma_path "only": the head's luma, and the colour from a path of its own off conv_after:
+    // gelu(conv 128 -> 32), twice conv 32 -> 128 with a pixel gate and a pixel shuffle, conv 32 -> 2. The last shuffle is
+    // folded into that conv (128 -> 8 on the LR grid).
+    bool chroma = false;
+    GOp ch_in, ch_up[2], ch_out;
+    void *ch_gate[2] = {}, *ch_gbias[2] = {};
+    void *C1 = nullptr, *C2 = nullptr, *C3 = nullptr, *CC = nullptr;
+    bool load_chroma(Loader &L);
     bool load_contour(Loader &L);
     bool load_phase_head(Loader &L);
     float *atd_dk = nullptr, *atd_dv = nullptr, *atd_g = nullptr, spool = 0.f, sread = 0.f;
@@ -238,7 +246,7 @@ struct Loader {
             for (int i = 0; i < I; i++)
                 for (int k = 0; k < 9; k++) t[((size_t)k * I + i) * Oo + o] = hb(ww[((size_t)o * I + i) * 9 + k]);
         op->w = r.gup(t, bb, I, ipad, Oo, opad);
-        if (op->w && ((I == 128 && ipad == 128) || ipad == 80) && Oo == 128 && opad == 128) {  // 128 -> 128, the stem (76 -> 128)
+        if (op->w && ((I == 128 && ipad == 128) || ipad == 80 || ipad == 32) && Oo == 128 && opad == 128) {  // 128 -> 128, the stem (76 -> 128)
             // fr_conv128's weights: pack_fragments' [tap][k16][n16 pair][lane] reordered to [k16][tap][n16 pair][lane]
             const int nk = ipad / 16;
             const std::vector<uint32_t> f = pack_fragments(t.data(), 9, I, ipad, 128, 128);
@@ -403,13 +411,47 @@ bool FlashRelay::load_phase_head(Loader &L)
     return true;
 }
 
+bool FlashRelay::load_chroma(Loader &L)
+{
+    std::vector<float> sel(69 * 136, 0.f);  // the luma's commands
+    for (int i = 0; i < 69; i++) sel[(size_t)i * 136 + (i < 68 ? i : 70)] = 1.f;
+    if (!L.conv("contour.control", 64, 136, 64, 80, &control, &sel) || !L.conv("chroma.up.0", C, 32, C, 32, &ch_in)) return false;
+    for (int i = 0; i < 2; i++) {
+        const std::string P = "chroma.up." + std::to_string(2 + 3 * i), G = "chroma.up." + std::to_string(3 + 3 * i) + ".gate";
+        std::vector<float> w, b;
+        if (!L.conv(P, 32, C, 32, C, &ch_up[i]) || !L.get(G + ".weight", {C, C, 1, 1}, &w) || !L.get(G + ".bias", {C}, &b)) return false;
+        std::vector<uint16_t> t((size_t)C * C), tb(C);
+        for (int o = 0; o < C; o++) {
+            tb[o] = hb(b[o]);
+            for (int k = 0; k < C; k++) t[(size_t)k * C + o] = hb(w[(size_t)o * C + k]);
+        }
+        const std::vector<uint32_t> f = pack_fragments(t.data(), 1, C, C, C, C);
+        std::vector<uint16_t> g(f.size() * 2);
+        std::memcpy(g.data(), f.data(), f.size() * 4);
+        if (!(ch_gate[i] = L.upload16(g)) || !(ch_gbias[i] = L.upload16(tb))) return false;
+    }
+    std::vector<float> w;
+    if (!L.get("chroma.out.weight", {2, 32, 3, 3}, &w)) return false;
+    // output 4 q + p (colour q, phase p) from channel 4 i + s (channel i at phase s) of the LR pixel it falls in
+    std::vector<uint16_t> t((size_t)9 * C * 8, 0);
+    for (int q = 0; q < 2; q++)
+        for (int p = 0; p < 4; p++)
+            for (int k = 0; k < 9; k++) {
+                const int y = (p >> 1) + k / 3 + 1, x = (p & 1) + k % 3 + 1;  // + 2: in the 3 x 3 LR pixels' 6 x 6
+                const int tap = y / 2 * 3 + x / 2, ph = (y & 1) * 2 + (x & 1);
+                for (int i = 0; i < 32; i++) t[((size_t)tap * C + 4 * i + ph) * 8 + 4 * q + p] = hb(w[((size_t)q * 32 + i) * 9 + k]);
+            }
+    ch_out.w = L.r.gup(t, std::vector<float>(8, 0.f), C, C, 8, 16);
+    return ch_out.w != nullptr;
+}
+
 // upstream e5c2fa6's (schema 12): two refinement blocks on the joint state, then the native-lattice contour head
 // (its folded kernels and sampling basis written by export.py)
 bool FlashRelay::load_contour(Loader &L)
 {
     if (!L.block("refine.0.", {2, 0, false}, STD, &refine[0]) || !L.block("refine.1.", {2, 4, true}, STD, &refine[1]) ||
         !L.conv("contour.context", C, C, C, C, &context) || !L.conv("contour.mix", 64, 96, 64, 96, &mix) ||
-        !L.conv("contour.control", 64, 136, 64, 144, &control))
+        !(chroma ? load_chroma(L) : L.conv("contour.control", 64, 136, 64, 144, &control)))
         return false;
     std::vector<float> v, ln_g, ln_b, gw, gb;
     if (!L.get("contour.basis", {16, 16}, &v)) return false;
@@ -445,6 +487,8 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
         if (ver != 1 && ver != 2 && ver != 12) return refuse(why, "FlashRelay: unsupported version " + std::to_string(ver)), nullptr;
         f->v2 = ver != 1;
         f->contour = ver == 12;
+        f->chroma = rd.tensor("chroma.out.weight") != nullptr;
+        if (f->chroma && (!f->contour || !rd.tensor("_chroma_only"))) return refuse(why, "FlashRelay: only the colour path \"only\" is supported"), nullptr;
     }
     if (cudaStreamCreateWithFlags(&f->side, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&f->fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&f->join, cudaEventDisableTiming) != cudaSuccess)
@@ -554,7 +598,13 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
         lt.add(&f->GS, M * C * 2, {{8, 9}});
         lt.add(&f->NAT, E * 128, {{12, 15}});
         lt.add(&f->MIX, E * 192, {{13, 14}});
-        lt.add(&f->CMD, E * 288, {{15, 16}});
+        lt.add(&f->CMD, E * (f->chroma ? 160 : 288), {{15, 16}});
+        if (f->chroma) {
+            lt.add(&f->C1, M * 64, {{9, 9}});
+            lt.add(&f->C2, LM * 64, {{9, 9}});
+            lt.add(&f->C3, LM * 256, {{9, 9}});
+            lt.add(&f->CC, LM * 32, {{9, 16}});
+        }
     } else {
         lt.add(&f->XF, LM * 64, {{1, 18}});
         lt.add(&f->P00, M * 160, {{2, 6}});  // also chart_e's input (z0)
@@ -606,7 +656,7 @@ std::unique_ptr<ImgNet> FlashRelay::build(const OnnxGraph &g, int max_w, int max
     f->exec(nullptr, false, nullptr, false, max_w, max_h, s, &ops);
     if (!gprepare(ops, s, why)) return nullptr;
     if (cudaStreamSynchronize(s) != cudaSuccess) return refuse(why, "CUDA error during setup"), nullptr;
-    f->what = std::string(f->contour ? "FlashRelay contour" : f->v2 ? "FlashRelay v2" : "FlashRelay") + " 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, " + (f->contour ? "contour" : "Haar phase") + " head, fp16 streams";
+    f->what = std::string(f->contour ? "FlashRelay contour" : f->v2 ? "FlashRelay v2" : "FlashRelay") + " 2x, 48 bifocal blocks (W8 + W32 / tile-routed), Flash-ATD, " + (f->chroma ? "contour luma + colour path" : f->contour ? "contour" : "Haar phase") + " head, fp16 streams";
     return std::unique_ptr<ImgNet>(f.release());
 }
 
@@ -937,6 +987,13 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
     if (contour) {
         xs = XA;
         CK(conv16(conv_after, GS, C, xs, C, h, w, GAct::None, FIRST, C, true, true, true));
+        if (chroma) {
+            CK(conv16(ch_in, xs, C, C1, 32, h, w, GAct::Gelu, nullptr, 0, !acc16));
+            K(fr_convgate128(ch_up[0].frag128, ch_up[0].w->bias, ch_gate[0], ch_gbias[0], C1, 32, C2, 32, w, h, true, s));
+            K(fr_convgate128(ch_up[1].frag128, ch_up[1].w->bias, ch_gate[1], ch_gbias[1], C2, 32, C3, C, Wp, Hp, false, s));
+            CK(conv16(ch_out, C3, C, CC, 16, Hp, Wp, GAct::None, nullptr, 0, false));
+            pr.mark(P_CONV);
+        }
         CK(block(refine[0], xs));
         CK(block(refine[1], xs));
         CK(conv16(context, xs, C, XB, C, h, w, GAct::None, nullptr, 0, true, true, true, true));
@@ -947,8 +1004,10 @@ cudaError_t FlashRelay::exec(const void *in, bool in_f32, void *out, bool out_f3
         K(fr_contour_weave(XB, XF, Wp, in, in_f32, w_in, h_in, basis, NAT, s));
         CK(conv16(mix, NAT, 64, MIX, 96, EH, EW, GAct::None, nullptr, 0, false));
         K(fr_contour_codes(NAT, MIX, w_in, h_in, s));
-        CK(conv16(control, NAT, 64, CMD, 144, EH, EW, GAct::None, nullptr, 0, false));
-        K(fr_contour_out(CMD, 144, in, in_f32, w_in, h_in, basis, out, out_f32, s));
+        const int SC = chroma ? 80 : 144;
+        CK(conv16(control, NAT, 64, CMD, SC, EH, EW, GAct::None, nullptr, 0, false));
+        if (chroma) K(fr_contour_out_y(CMD, SC, CC, Wp, in, in_f32, w_in, h_in, basis, out, out_f32, s));
+        else K(fr_contour_out(CMD, SC, in, in_f32, w_in, h_in, basis, out, out_f32, s));
         pr.mark(P_UP);
         if (!collect) {
             char label[48];

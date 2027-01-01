@@ -1103,7 +1103,154 @@ __global__ void __launch_bounds__(512, 1) k_conv128f(const uint4 *wf, const half
     }
 }
 
+// A 3x3 conv (16 KS -> 128 channels, zero padding) and the pixel gate on its output, x sigmoid(x G + g), in one kernel: 16 x 16
+// pixel tiles and fp16 sums as k_conv128; the tile's 128 channels then stay on chip as the gate GEMM's A. shuf: stored as their
+// pixel shuffle by 2 ([2H * 2W][32]). Shared memory: the conv's stages, then the tile (64 KB, a pixel's 16-byte chunks permuted
+// by its column: conflict-free ldmatrix) and the gate's weights (32 KB).
+constexpr int CG_T = 256 * 128 * 2, CG_W = 8 * 8 * 32 * 16, CG_SMEM = CG_T + CG_W;
+static_assert(CG_SMEM >= C128_SMEM, "k_convgate128: shared memory");
+__device__ __forceinline__ int cg_at(int px, int c) { return px * 256 + ((c ^ (px & 7)) << 4); }
+template <int KS>
+__global__ void __launch_bounds__(256, 1) k_convgate128(const uint4 *wf, const half2 *bias, const uint4 *gf, const half2 *gbias, const half *in, int sin,
+                                                        half *out, int so, int W, int H, bool shuf)
+{
+    extern __shared__ __align__(128) unsigned char csm[];
+    const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(csm);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rg = warp >> 1, ch = warp & 1;
+    const int tx0 = (int)blockIdx.x * 16, ty0 = (int)blockIdx.y * 16;
+    auto stage = [&](int ks, int buf) {
+        const uint32_t hb = sbase + buf * C128_STAGE, wb = hb + C128_HALO;
+        for (int i = tid; i < C128_HP * 2; i += 256) {
+            const int px = i >> 1, c = i & 1, gy = ty0 - 1 + px / 18, gx = tx0 - 1 + px % 18;
+            const bool ok = gy >= 0 && gy < H && gx >= 0 && gx < W;
+            c_cp16(hb + px * 32 + ((c ^ ((px >> 2) & 1)) << 4), ok ? in + ((size_t)gy * W + gx) * sin + ks * 16 + c * 8 : in, ok ? 16 : 0);
+        }
+        const uint4 *src = wf + (size_t)ks * (9 * 8 * 32);
+        for (int j = tid; j < 9 * 8 * 32; j += 256) c_cp16(wb + j * 16, src + j, 16);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    uint32_t x[4][8][2], acc[4][8][2];
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+#pragma unroll
+        for (int n = 0; n < 8; n++) x[r][n][0] = x[r][n][1] = acc[r][n][0] = acc[r][n][1] = 0u;
+    stage(0, 0);
+    const int apx = lane & 15, ach = lane >> 4;
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ks++) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (ks + 1 < KS) stage(ks + 1, (ks + 1) & 1);
+        const uint32_t hb = sbase + (ks & 1) * C128_STAGE, wb = hb + C128_HALO;
+#pragma unroll
+        for (int tap = 0; tap < 9; tap++) {
+            const int dy = tap / 3, dx = tap % 3;
+            uint4 b[4];
+#pragma unroll
+            for (int np = 0; np < 4; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(wb + ((tap * 8 + ch * 4 + np) * 32 + lane) * 16));
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int px = (rg * 4 + r + dy) * 18 + apx + dx;
+                uint32_t a[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(hb + px * 32 + ((ach ^ ((px >> 2) & 1)) << 4)));
+#pragma unroll
+                for (int np = 0; np < 4; np++) {
+                    c_mma16(x[r][2 * np], a, b[np].x, b[np].y);
+                    c_mma16(x[r][2 * np + 1], a, b[np].z, b[np].w);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int j = tid; j < CG_W / 16; j += 256) c_cp16(sbase + CG_T + j * 16, gf + j, 16);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int n = 0; n < 8; n++) {
+        const int col = ch * 64 + n * 8 + 2 * t;
+        const uint32_t bb = *reinterpret_cast<const uint32_t *>(bias + col / 2);
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                x[r][n][hh] = c_hadd2(x[r][n][hh], bb);
+                *reinterpret_cast<uint32_t *>(csm + cg_at((rg * 4 + r) * 16 + g + hh * 8, col >> 3) + t * 4) = x[r][n][hh];
+            }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+#pragma unroll 1
+    for (int ks = 0; ks < 8; ks++) {
+        uint4 b[4];
+#pragma unroll
+        for (int np = 0; np < 4; np++) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[np].x), "=r"(b[np].y), "=r"(b[np].z), "=r"(b[np].w) : "r"(sbase + CG_T + ((ks * 8 + ch * 4 + np) * 32 + lane) * 16));
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            uint32_t a[4];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(sbase + cg_at((rg * 4 + r) * 16 + apx, ks * 2 + ach)));
+#pragma unroll
+            for (int np = 0; np < 4; np++) {
+                c_mma16(acc[r][2 * np], a, b[np].x, b[np].y);
+                c_mma16(acc[r][2 * np + 1], a, b[np].z, b[np].w);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < 8; n++) {
+        const int col = ch * 64 + n * 8 + 2 * t;
+        const float2 bb = __half22float2(gbias[col / 2]);
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&x[r][n][hh])), q = __half22float2(*reinterpret_cast<const half2 *>(&acc[r][n][hh]));
+                *reinterpret_cast<half2 *>(csm + cg_at((rg * 4 + r) * 16 + g + hh * 8, col >> 3) + t * 4) =
+                    __floats2half2_rn(v.x / (1.f + __expf(-(q.x + bb.x))), v.y / (1.f + __expf(-(q.y + bb.y))));
+            }
+    }
+    __syncthreads();
+    // a thread's (pixel, 32 channels) units: 4 chunks as they are, or 8 channels at each of the 4 phases
+#pragma unroll
+    for (int i = tid; i < 1024; i += 256) {
+        const int px = i >> 2, k4 = (i & 3) * 4, gy = ty0 + (px >> 4), gx = tx0 + (px & 15);
+        if (gy >= H || gx >= W) continue;
+        uint4 u[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) u[k] = *reinterpret_cast<const uint4 *>(csm + cg_at(px, k4 + k));
+        if (!shuf) {
+            uint4 *d = reinterpret_cast<uint4 *>(out + ((size_t)gy * W + gx) * so) + k4;
+#pragma unroll
+            for (int k = 0; k < 4; k++) d[k] = u[k];
+            continue;
+        }
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            uint32_t v[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const uint32_t a = p >> 1 ? u[k].y : u[k].x, b = p >> 1 ? u[k].w : u[k].z;
+                v[k] = p & 1 ? (a >> 16) | (b & 0xffff0000u) : (a & 0xffffu) | (b << 16);
+            }
+            *reinterpret_cast<uint4 *>(out + ((size_t)(2 * gy + (p >> 1)) * 2 * W + 2 * gx + (p & 1)) * so + (k4 >> 2) * 8) = make_uint4(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
 }  // namespace
+
+cudaError_t fr_convgate128(const void *wfrag, const void *bias, const void *gfrag, const void *gbias, const void *in, int sin, void *out, int so, int w, int h,
+                           bool shuf, cudaStream_t s)
+{
+    if (sin % 8 || so % 8 || ((uintptr_t)in | (uintptr_t)out) % 16 || sin < 32 || so < (shuf ? 32 : 128)) return cudaErrorNotSupported;
+    static const cudaError_t attr = cudaFuncSetAttribute(k_convgate128<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, CG_SMEM);
+    if (attr != cudaSuccess) return attr;
+    k_convgate128<2><<<dim3((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16)), 256, CG_SMEM, s>>>(
+        (const uint4 *)wfrag, (const half2 *)bias, (const uint4 *)gfrag, (const half2 *)gbias, (const half *)in, sin, (half *)out, so, w, h, shuf);
+    return cudaGetLastError();
+}
 
 cudaError_t fr_stem_pack(const void *in, bool in_f32, int w, int h, int Wp, int Hp, const StemW &sw, void *xf, void *p00, void *p11, cudaStream_t s)
 {
